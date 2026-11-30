@@ -43,6 +43,9 @@ struct DirectConnect {
 struct DirectRetry {
     session_password: Option<SecretString>,
     last_attempt_failed: bool,
+    /// A connect on startup, which nobody waits for: a passphrase it lacks
+    /// is reported instead of asked for.
+    from_startup: bool,
 }
 
 /// The SSH tunnel a failed passphrase belongs to, for the passphrase modal.
@@ -107,6 +110,7 @@ impl Sidebar {
         profile_id: Uuid,
         override_passphrase: Option<String>,
         last_attempt_failed: bool,
+        from_startup: bool,
         password: Option<SecretString>,
         cx: &mut Context<Self>,
     ) {
@@ -169,6 +173,7 @@ impl Sidebar {
         let retry = DirectRetry {
             session_password: retry_password,
             last_attempt_failed,
+            from_startup,
         };
 
         cx.spawn(async move |_this, cx| {
@@ -359,6 +364,11 @@ impl ConnectRun {
             .then(|| self.evict_passphrase_and_find_tunnel(cx))
             .flatten();
 
+        if is_passphrase_error && retry.from_startup {
+            self.fail_startup_passphrase(&error, cx);
+            return;
+        }
+
         let Some(prompt) = prompt else {
             let mut failure =
                 ConnectFailure::new(ErrorKind::Driver, error).at(ConnectStage::ConnectingDriver);
@@ -397,6 +407,33 @@ impl ConnectRun {
                     user: prompt.user,
                     last_attempt_failed: retry.last_attempt_failed,
                 });
+                sidebar.refresh_tree(cx);
+            });
+        });
+    }
+
+    /// Settles a startup connect whose tunnel needs a passphrase that is not
+    /// saved. The modal holds one profile at a time, so the profile is marked
+    /// failed instead and its Retry asks.
+    fn fail_startup_passphrase(&self, error: &str, cx: &mut gpui::AsyncApp) {
+        let profile_id = self.profile_id;
+        let message = crate::labels::startup_needs_passphrase_label(&self.profile_name);
+
+        cx.update(|cx| {
+            self.app_state.update(cx, |state, cx| {
+                self.attempt.finish(
+                    state,
+                    ConnectOutcome::Failed {
+                        error,
+                        stage: Some(ConnectStage::ConnectingDriver),
+                    },
+                );
+                state.record_connect_failure(profile_id, message.clone());
+                cx.emit(AppStateChanged);
+            });
+
+            self.sidebar.update(cx, |sidebar, cx| {
+                sidebar.push_startup_toast(message);
                 sidebar.refresh_tree(cx);
             });
         });

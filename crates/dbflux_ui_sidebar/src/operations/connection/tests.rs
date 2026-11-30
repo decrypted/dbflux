@@ -1468,3 +1468,266 @@ fn a_direct_connect_preparation_failure_is_reported_through_the_error_seam(
         "no plain toast is queued besides the report"
     );
 }
+
+/// Adds a profile the fixture driver connects, with a saved password so
+/// it needs no prompt.
+fn add_saved_profile(
+    fixture: &PasswordFixture,
+    name: &str,
+    connect_on_startup: bool,
+    cx: &mut VisualTestContext,
+) -> Uuid {
+    let mut profile =
+        dbflux_core::ConnectionProfile::new(name, dbflux_core::DbConfig::default_postgres());
+    profile.connect_on_startup = connect_on_startup;
+    let profile_id = profile.id;
+
+    fixture.state.update(cx, |state, _| {
+        state.profiles_mut().push(profile);
+        state
+            .connection_tree_mut()
+            .add_node(dbflux_core::ConnectionTreeNode::new_connection_ref(
+                profile_id, None, 1000,
+            ));
+    });
+
+    profile_id
+}
+
+#[gpui::test]
+fn startup_connects_exactly_the_profiles_marked_to_connect_on_startup(cx: &mut TestAppContext) {
+    let (fixture, cx) = password_fixture(true, cx);
+    let unmarked = fixture.profile_id;
+    let marked = add_saved_profile(&fixture, "marked", true, cx);
+    let also_marked = add_saved_profile(&fixture, "also-marked", true, cx);
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_profiles_on_startup(cx));
+    cx.run_until_parked();
+
+    fixture.state.read_with(cx, |state, _| {
+        assert!(state.connections().contains_key(&marked));
+        assert!(state.connections().contains_key(&also_marked));
+        assert!(
+            !state.connections().contains_key(&unmarked),
+            "a profile without the flag waits for a click"
+        );
+    });
+    assert_eq!(
+        recorded(&fixture.passwords).len(),
+        2,
+        "one connect per marked profile"
+    );
+    assert!(fixture.prompts.lock().expect("prompts").is_empty());
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_profiles_on_startup(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        recorded(&fixture.passwords).len(),
+        2,
+        "connected profiles are not connected again"
+    );
+}
+
+#[gpui::test]
+fn startup_marks_an_unsaved_password_profile_failed_instead_of_prompting(cx: &mut TestAppContext) {
+    let (fixture, cx) = password_fixture(false, cx);
+    let profile_id = fixture.profile_id;
+    fixture.state.update(cx, |state, _| {
+        if let Some(profile) = state
+            .profiles_mut()
+            .iter_mut()
+            .find(|profile| profile.id == profile_id)
+        {
+            profile.connect_on_startup = true;
+        }
+    });
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_profiles_on_startup(cx));
+    cx.run_until_parked();
+
+    assert!(
+        fixture.prompts.lock().expect("prompts").is_empty(),
+        "startup does not open the password prompt"
+    );
+    assert!(recorded(&fixture.passwords).is_empty());
+    fixture.state.read_with(cx, |state, _| {
+        assert!(!state.connections().contains_key(&profile_id));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
+        assert!(
+            state
+                .connect_failure(profile_id)
+                .is_some_and(|failure| failure.contains("orders")),
+            "the profile is marked failed so its Retry prompts"
+        );
+    });
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        *fixture.prompts.lock().expect("prompts"),
+        vec![profile_id],
+        "a click afterwards asks for the password as usual"
+    );
+}
+
+/// The messages of the toasts shown so far, plus one not drawn yet.
+fn shown_toasts(fixture: &PasswordFixture, cx: &mut VisualTestContext) -> Vec<String> {
+    let mut toasts = cx.update(|_, cx| {
+        cx.global::<dbflux_ui_base::toast::ToastGlobal>()
+            .host
+            .read(cx)
+            .toast_titles()
+    });
+    if let Some(pending) = fixture.sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .pending_toast
+            .as_ref()
+            .map(|toast| toast.message.clone())
+    }) {
+        toasts.push(pending);
+    }
+    toasts
+}
+
+fn mark_connect_on_startup(
+    fixture: &PasswordFixture,
+    profile_id: Uuid,
+    cx: &mut VisualTestContext,
+) {
+    fixture.state.update(cx, |state, _| {
+        if let Some(profile) = state
+            .profiles_mut()
+            .iter_mut()
+            .find(|profile| profile.id == profile_id)
+        {
+            profile.connect_on_startup = true;
+        }
+    });
+}
+
+#[gpui::test]
+fn startup_names_every_unsaved_password_profile_in_one_toast(cx: &mut TestAppContext) {
+    let (fixture, cx) = password_fixture(false, cx);
+    let orders = fixture.profile_id;
+    mark_connect_on_startup(&fixture, orders, cx);
+    let billing = add_saved_profile(&fixture, "billing", true, cx);
+    fixture.state.update(cx, |state, _| {
+        if let Some(profile) = state
+            .profiles_mut()
+            .iter_mut()
+            .find(|profile| profile.id == billing)
+        {
+            profile.save_password = false;
+        }
+    });
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_profiles_on_startup(cx));
+    cx.run_until_parked();
+
+    assert!(fixture.prompts.lock().expect("prompts").is_empty());
+    assert!(recorded(&fixture.passwords).is_empty());
+    fixture.state.read_with(cx, |state, _| {
+        for (profile_id, name) in [(orders, "orders"), (billing, "billing")] {
+            assert!(
+                state
+                    .connect_failure(profile_id)
+                    .is_some_and(|failure| failure.contains(name)),
+                "{name} is marked failed so its Retry prompts"
+            );
+        }
+    });
+
+    let toasts = shown_toasts(&fixture, cx);
+    assert_eq!(toasts.len(), 1, "one toast for all of them: {toasts:?}");
+    assert!(
+        toasts[0].contains("'orders'") && toasts[0].contains("'billing'"),
+        "the toast names every profile: {}",
+        toasts[0]
+    );
+}
+
+#[gpui::test]
+fn startup_reports_a_tunnel_passphrase_instead_of_asking_for_it(cx: &mut TestAppContext) {
+    let (fixture, cx) = password_fixture(true, cx);
+    *fixture
+        .script
+        .on_connect
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(|| {
+        Err("SSH tunnel: Unable to extract public key from private key file".to_string())
+    }));
+    let first = add_saved_profile(&fixture, "locked-key-a", true, cx);
+    let second = add_saved_profile(&fixture, "locked-key-b", true, cx);
+
+    let tunnel_requests = Arc::new(Mutex::new(Vec::new()));
+    cx.update(|_, cx| {
+        let tunnel_requests = tunnel_requests.clone();
+        cx.subscribe(
+            &fixture.sidebar,
+            move |_, event: &crate::SidebarEvent, _| {
+                if let crate::SidebarEvent::RequestTunnelAuth { profile_id, .. } = event {
+                    tunnel_requests
+                        .lock()
+                        .expect("tunnel requests")
+                        .push(*profile_id);
+                }
+            },
+        )
+        .detach();
+    });
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_profiles_on_startup(cx));
+    cx.run_until_parked();
+
+    assert!(
+        tunnel_requests.lock().expect("tunnel requests").is_empty(),
+        "startup does not open the passphrase modal"
+    );
+    let startup_failure_for = |name: &str| crate::labels::startup_needs_passphrase_label(name);
+    fixture.state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.connect_failure(first),
+            Some(startup_failure_for("locked-key-a").as_str())
+        );
+        assert_eq!(
+            state.connect_failure(second),
+            Some(startup_failure_for("locked-key-b").as_str())
+        );
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(first)));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(second)));
+    });
+
+    let toasts = shown_toasts(&fixture, cx).join("\n");
+    assert!(
+        toasts.contains("'locked-key-a'") && toasts.contains("'locked-key-b'"),
+        "every profile is named in a toast: {toasts}"
+    );
+    fixture.sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.startup_connects.is_empty());
+        assert_eq!(sidebar.pending_tunnel_auth_profile_id, None);
+    });
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(first, cx));
+    cx.run_until_parked();
+    fixture.state.read_with(cx, |state, _| {
+        assert_ne!(
+            state.connect_failure(first),
+            Some(startup_failure_for("locked-key-a").as_str()),
+            "a later click is not treated as a startup connect"
+        );
+    });
+}

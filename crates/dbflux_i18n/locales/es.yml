@@ -4359,6 +4359,9 @@ form:
     detached_hook_cleanup_failed: "No se pudieron liberar las tareas de hook de prueba independientes para el perfil '%{profile_name}' (%{profile_id}); IDs de tarea con alcance [%{task_ids}]: %{error}"
     aws_credentials_missing: "No se pudieron resolver las credenciales de AWS para el perfil '%{name}'. Agrega las credenciales a ~/.aws/credentials (o usa variables de entorno / rol de IAM) y vuelve a intentarlo. DBFlux no almacena claves de acceso de AWS: las credenciales se leen directamente desde el SDK de AWS."
     pipeline_stage_failed: "Etapa de la canalización '%{stage}': %{source}"
+  task:
+    test_connection: "Probar conexión — %{name}"
+    test_connection_point_of_no_return: "El intento de conexión ya está en curso y ya no se puede interrumpir."
 hooks:
   kind:
     lua: "Lua"
@@ -6087,6 +6090,14 @@ sidebar:
         opening_access: "Pipeline: abriendo acceso (%{method})"
         connecting: "Pipeline: conectando el driver (%{driver})"
         fetching_schema: "Pipeline: obteniendo el esquema"
+      step:
+        pre_connect_hooks: "Hooks previos a la conexión"
+        authenticating: "Autenticando con %{provider}"
+        resolving_values: "Resolviendo valores"
+        opening_access: "Abriendo túnel"
+        connecting: "Conectando el driver"
+        fetching_schema: "Obteniendo el esquema"
+        post_connect_hooks: "Hooks posteriores a la conexión"
     listing_secret_paths: "Listando rutas de secretos: %{name}"
   toast:
     edit_reconnect_updated: "'%{name}' actualizado"
@@ -6094,7 +6105,7 @@ sidebar:
     edit_reconnect_now: Reconectar ahora
     edit_reconnect_later: Más tarde
     connection_already_pending: Ya hay una conexión pendiente
-    operation_started_elsewhere: Otro proceso ya inició la operación
+    drop_target_busy: "Otra operación sobre esta base de datos sigue en curso. Espera a que termine antes de eliminar."
     background_task_limit: Hay demasiadas tareas en segundo plano, espera un momento
     connection_cancelled_by_hook: Conexión cancelada por un hook
     connection_cancelled_by_post_connect_hook: Conexión cancelada por el hook posterior a la conexión
@@ -6103,6 +6114,7 @@ sidebar:
     disconnected_hook_error: "Desconectado de %{name}, pero %{error}"
     profile_not_found: Perfil no encontrado
     schema_drop_cancelled: Eliminación de esquema cancelada
+    schema_drop_cancelled_after_release: "Se canceló la eliminación de \"%{database}\" y no se eliminó nada, pero DBFlux ya había liberado su conexión. Selecciona la base de datos en la barra lateral para conectarte de nuevo."
     drop_failed: "Error al eliminar: %{error}"
     reveal_failed: "Error al mostrar en el explorador de archivos: %{error}"
     schema_snapshot_failed: "Error al capturar la instantánea del esquema: %{error}"
@@ -6302,6 +6314,7 @@ status_bar:
   ready: "Listo"
   connected_to: "Conectado a %{name}"
   tasks_failed: "%{count} con error"
+  tasks_cancelling: "%{count} cancelando"
   background_tasks:
     one: "1 tarea en segundo plano"
     many: "%{count} tareas en segundo plano"
@@ -6332,6 +6345,51 @@ tasks_panel:
   collapse: "Ocultar el panel de tareas"
   empty: No hay tareas en segundo plano
   output_truncated: "… salida truncada en el panel"
+  query_cancel_unsupported: "%{driver} no admite cancelar un comando en ejecución."
+  query_cancel_not_sent: "No se pudo enviar la solicitud de cancelación a %{driver}: %{error}. Intenta cancelar de nuevo."
+  query_cancel_rejected: "%{driver} no aceptó la solicitud de cancelación: %{error}. La consulta sigue en ejecución hasta que termine."
+  drop_point_of_no_return: "El DROP llegó a la etapa de envío y ya no se puede cancelar."
+  mutation_point_of_no_return: "Los cambios se aplican sin transacción y ya no se pueden cancelar."
+  cancelling_count: "%{count} cancelando"
+  cancelling_badge: "Cancelando…"
+  cancelling_reason_query: "Cancelación solicitada. Esperando a que el servidor confirme que la consulta se detuvo."
+  cancelling_reason: "Cancelación solicitada. Esperando a que el trabajo confirme que se detuvo."
+  stage_waiting: "En espera"
+  stage_not_started: "No iniciada"
+  stage_cancelled: "Cancelada"
+  stage_failed: "Con error"
+  cancelled_with_stages: "Cancelada junto con sus etapas."
+  cancelled_with_stages_stopped: "Cancelada junto con sus etapas. %{stage} se detuvo; las etapas posteriores no se iniciaron."
+  kind_with_database: "%{kind}: %{database}"
+  kind_mcp_tool: "MCP · %{tool}"
+  mcp_client_details: "Cliente MCP: %{client}"
+  mcp_point_of_no_return: "La llamada ya envió su sentencia y no se puede cancelar."
+  mcp_cancel_not_tracked: "DBFlux dejó de seguir esta llamada, así que no puede cancelarla."
+  mcp_execution_failed: "La llamada a la herramienta MCP falló."
+  mcp_execution_failed_after_cancel: "La llamada a la herramienta MCP terminó con un error después de pedir la cancelación."
+  mcp_cancel_already_finished: "La llamada a la herramienta MCP ya terminó."
+  mcp_execution_lost: "El proceso MCP dejó de informar sobre esta llamada, así que su resultado es desconocido."
+  kind:
+    query: "Consulta"
+    connect: "Conectar"
+    disconnect: "Desconectar"
+    switch_database: "Cambiar de base de datos"
+    load_schema: "Cargar esquema"
+    schema_refresh: "Actualizar esquema"
+    schema_drop: "Eliminar"
+    export: "Exportar"
+    import: "Importar"
+    migrate: "Migrar"
+    key_scan: "Escaneo de claves"
+    key_get: "Lectura de clave"
+    key_mutation: "Modificación de clave"
+    dump_analysis: "Análisis de volcado"
+    test_connection: "Probar conexión"
+    mcp: "MCP"
+    hook_pre_connect: "Hook previo a la conexión"
+    hook_post_connect: "Hook posterior a la conexión"
+    hook_pre_disconnect: "Hook previo a la desconexión"
+    hook_post_disconnect: "Hook posterior a la desconexión"
 toast:
   action:
     copy: Copiar

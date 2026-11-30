@@ -43,6 +43,39 @@ enum DatabaseRefreshExecutionOutcome {
     },
 }
 
+/// Starts the task of a database switch. The blocking connect cannot be
+/// interrupted, so a cancel only asks for the stop: the task reads
+/// `Cancelling` until [`resolve_finished_switch`] acknowledges it.
+fn start_database_switch_task(
+    state: &mut AppStateEntity,
+    profile_id: Uuid,
+    database: &str,
+) -> Result<dbflux_core::TaskHandle, dbflux_core::TaskBusy> {
+    state.try_start_task(
+        dbflux_core::TaskRequest::new(
+            TaskKind::SwitchDatabase,
+            crate::labels::connecting_to_database_task_label(database),
+        )
+        .target(TaskTarget {
+            profile_id,
+            database: Some(database.to_string()),
+        })
+        .policy(dbflux_core::CancelPolicy::WorkerAcknowledged)
+        .claims_target(),
+    )
+}
+
+/// Runs once the blocking connect returned. Returns `None` when a cancel was
+/// requested: the worker stopped, the task is acknowledged `Cancelled` and
+/// the result must be dropped.
+fn resolve_finished_switch<T>(state: &mut AppStateEntity, task_id: TaskId, result: T) -> Option<T> {
+    if state.acknowledge_task_cancelled(task_id) {
+        None
+    } else {
+        Some(result)
+    }
+}
+
 impl Sidebar {
     pub(crate) fn handle_database_click(&mut self, item_id: &str, cx: &mut Context<Self>) {
         let Some(SchemaNodeId::Database {
@@ -152,7 +185,7 @@ impl Sidebar {
             .collect();
 
         let held_state = self.app_state.update(cx, |state, _cx| {
-            if state.is_operation_pending(profile_id, Some(database)) {
+            if state.is_task_target_claimed(&TaskTarget::database(profile_id, database)) {
                 return Err("Database refresh already pending".to_string());
             }
             let cached_schema = state.invalidate_database_schema_target(profile_id, database);
@@ -361,40 +394,29 @@ impl Sidebar {
         root_expanded: bool,
         cx: &mut Context<Self>,
     ) -> Option<(TaskId, CancelToken)> {
-        let started = self.app_state.update(cx, |state, cx| {
-            if state.is_operation_pending(profile_id, Some(database)) {
-                return false;
-            }
+        let task_target = TaskTarget::database(profile_id, database);
 
-            let started = state.start_pending_operation(profile_id, Some(database));
-            if started {
-                cx.emit(AppStateChanged);
-            }
-            started
-        });
-
-        if !started {
-            return None;
-        }
+        let handle = self.app_state.update(cx, |state, cx| {
+            let handle = state
+                .try_start_task(
+                    dbflux_core::TaskRequest::new(
+                        TaskKind::SchemaRefresh,
+                        crate::labels::refreshing_database_task_label(database),
+                    )
+                    .target(task_target)
+                    .policy(dbflux_core::CancelPolicy::WorkerAcknowledged)
+                    .claims_target(),
+                )
+                .ok()?;
+            cx.emit(AppStateChanged);
+            Some(handle)
+        })?;
 
         self.expansion_overrides
             .insert(item_id.to_string(), root_expanded);
         self.loading_items.insert(item_id.to_string());
 
-        let task_target = TaskTarget {
-            profile_id,
-            database: Some(database.to_string()),
-        };
-
-        Some(self.app_state.update(cx, |state, cx| {
-            let task = state.start_task_for_target(
-                TaskKind::SchemaRefresh,
-                crate::labels::refreshing_database_task_label(database),
-                Some(task_target),
-            );
-            cx.emit(AppStateChanged);
-            task
-        }))
+        Some((handle.id(), handle.token().clone()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -417,14 +439,7 @@ impl Sidebar {
             .database_refresh_guard_is_current(refresh_guard)
         {
             app_state.update(cx, |state, cx| {
-                state.tasks_mut().cancel(task_id);
-                // The pending marker is unique per profile/target in one
-                // session: until this operation releases it, a second
-                // same-session refresh cannot acquire it. A replacement
-                // session may own the same key and must remain untouched.
-                if state.database_refresh_guard_is_same_session(refresh_guard) {
-                    state.finish_pending_operation(profile_id, Some(database));
-                }
+                state.settle_task_discarded(task_id);
                 cx.emit(AppStateChanged);
             });
             sidebar.refresh_tree(cx);
@@ -438,7 +453,6 @@ impl Sidebar {
             } => {
                 app_state.update(cx, |state, cx| {
                     state.complete_task(task_id);
-                    state.finish_pending_operation(profile_id, Some(database));
 
                     if let Some(database_schema) = database_schema {
                         state.set_database_schema(
@@ -476,7 +490,6 @@ impl Sidebar {
                         schema,
                     );
                     state.complete_task(task_id);
-                    state.finish_pending_operation(profile_id, Some(database));
                     cx.emit(AppStateChanged);
                 });
                 sidebar
@@ -488,7 +501,6 @@ impl Sidebar {
 
                 app_state.update(cx, |state, cx| {
                     state.fail_task(task_id, error.clone());
-                    state.finish_pending_operation(profile_id, Some(database));
                     Self::restore_database_refresh_state(state, profile_id, held_state);
                     cx.emit(AppStateChanged);
                 });
@@ -506,8 +518,7 @@ impl Sidebar {
                 let subtree_overrides = held_state.subtree_expansion_overrides.clone();
 
                 app_state.update(cx, |state, cx| {
-                    state.tasks_mut().cancel(task_id);
-                    state.finish_pending_operation(profile_id, Some(database));
+                    state.settle_task_discarded(task_id);
                     Self::restore_database_refresh_state(state, profile_id, held_state);
                     cx.emit(AppStateChanged);
                 });
@@ -900,35 +911,7 @@ impl Sidebar {
             return;
         }
 
-        let (params, guard) = match self.app_state.update(cx, |state, cx| {
-            if state.is_operation_pending(profile_id, Some(db_name)) {
-                return Err("Operation already pending".to_string());
-            }
-
-            let params = state.prepare_database_connection_guarded(profile_id, db_name)?;
-            let guard = state
-                .capture_database_refresh_guard(profile_id, db_name)
-                .ok_or_else(|| "Database connection target changed".to_string())?;
-            if !state.start_pending_operation(profile_id, Some(db_name)) {
-                return Err("Operation started by another thread".to_string());
-            }
-
-            cx.notify();
-            Ok((params, guard))
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                log::info!("Database connection skipped: {}", e);
-                return;
-            }
-        };
-
         if self.app_state.read(cx).is_background_task_limit_reached() {
-            self.app_state.update(cx, |state, _cx| {
-                if state.database_refresh_guard_is_current(&guard) {
-                    state.finish_pending_operation(profile_id, Some(db_name));
-                }
-            });
             self.pending_toast = Some(PendingToast {
                 message: crate::labels::background_task_limit_toast_label(),
                 is_error: true,
@@ -938,14 +921,28 @@ impl Sidebar {
             return;
         }
 
-        let (task_id, cancel_token) = self.app_state.update(cx, |state, cx| {
-            let result = state.start_task(
-                TaskKind::SwitchDatabase,
-                crate::labels::connecting_to_database_task_label(db_name),
-            );
+        let (params, guard, task_id) = match self.app_state.update(cx, |state, cx| {
+            if state.is_task_target_claimed(&TaskTarget::database(profile_id, db_name)) {
+                return Err("Operation already pending".to_string());
+            }
+
+            let params = state.prepare_database_connection_guarded(profile_id, db_name)?;
+            let guard = state
+                .capture_database_refresh_guard(profile_id, db_name)
+                .ok_or_else(|| "Database connection target changed".to_string())?;
+            let handle = start_database_switch_task(state, profile_id, db_name)
+                .map_err(|busy| format!("Operation started by another task: {busy}"))?;
+
             cx.emit(AppStateChanged);
-            result
-        });
+            cx.notify();
+            Ok((params, guard, handle.id()))
+        }) {
+            Ok(started) => started,
+            Err(error) => {
+                log::info!("Database connection skipped: {}", error);
+                return;
+            }
+        };
 
         self.refresh_tree(cx);
 
@@ -962,28 +959,20 @@ impl Sidebar {
             cx.update(|cx| {
                 if !app_state.read(cx).database_refresh_guard_is_current(&guard) {
                     app_state.update(cx, |state, cx| {
-                        state.tasks_mut().cancel(task_id);
-                        if state.database_refresh_guard_is_same_session(&guard) {
-                            state.finish_pending_operation(profile_id, Some(&db_name_owned));
-                        }
+                        state.settle_task_discarded(task_id);
                         cx.emit(AppStateChanged);
                     });
                     sidebar.update(cx, |sidebar, cx| sidebar.refresh_tree(cx));
                     return;
                 }
-                if cancel_token.is_cancelled() {
-                    log::info!("Database connection task was cancelled, discarding result");
-                    app_state.update(cx, |state, cx| {
-                        state.finish_pending_operation(profile_id, Some(&db_name_owned));
-                        cx.emit(AppStateChanged);
-                    });
-                    sidebar.update(cx, |sidebar, cx| {
-                        sidebar.refresh_tree(cx);
-                    });
-                    return;
-                }
 
                 let toast = app_state.update(cx, |state, cx| {
+                    let Some(result) = resolve_finished_switch(state, task_id, result) else {
+                        log::info!("Database connection task was cancelled, discarding result");
+                        cx.emit(AppStateChanged);
+                        return None;
+                    };
+
                     let toast = match result {
                         Ok(installed) => match state.apply_guarded_database_connection(installed) {
                             dbflux_core::InstallDatabaseConnectionOutcome::Installed => {
@@ -992,7 +981,7 @@ impl Sidebar {
                                 None
                             }
                             dbflux_core::InstallDatabaseConnectionOutcome::Rejected(_) => {
-                                state.tasks_mut().cancel(task_id);
+                                state.settle_task_discarded(task_id);
                                 None
                             }
                         },
@@ -1004,7 +993,6 @@ impl Sidebar {
                             })
                         }
                     };
-                    state.finish_pending_operation(profile_id, Some(&db_name_owned));
                     cx.emit(AppStateChanged);
                     cx.notify();
                     toast
@@ -1145,13 +1133,14 @@ impl Sidebar {
             database: parts.database.clone().or_else(|| Some(cache_db.clone())),
         };
         let (task_id, cancel_token) = self.app_state.update(cx, |state, cx| {
-            let task = state.start_task_for_target(
+            let handle = crate::table_loading::start_schema_task(
+                state,
                 TaskKind::SchemaRefresh,
                 crate::labels::refreshing_schema_object_task_label(&parts.object_name),
-                Some(target),
+                target,
             );
             cx.emit(AppStateChanged);
-            task
+            (handle.id(), handle.token().clone())
         });
         self.loading_items.insert(item_id.to_string());
         self.view_refresh_tasks.insert(
@@ -1191,7 +1180,7 @@ impl Sidebar {
                             .refresh_views_request_is_current(&request)
                     {
                         app_state.update(cx, |state, cx| {
-                            state.tasks_mut().cancel(task_id);
+                            state.settle_task_discarded(task_id);
                             cx.emit(AppStateChanged);
                         });
                         sidebar.refresh_tree(cx);
@@ -1205,7 +1194,7 @@ impl Sidebar {
                                         state.complete_task(task_id)
                                     }
                                     dbflux_core::ApplyFetchOutcome::Rejected(_) => {
-                                        state.tasks_mut().cancel(task_id);
+                                        state.settle_task_discarded(task_id);
                                     }
                                 }
                                 cx.emit(AppStateChanged);
@@ -1229,3 +1218,6 @@ impl Sidebar {
         self.track_operation_task(task_id, operation_task);
     }
 }
+
+#[cfg(test)]
+mod tests;

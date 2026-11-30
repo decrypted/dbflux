@@ -35,6 +35,7 @@ dbflux_approval = { workspace = true }
 dbflux_audit = { workspace = true }
 dbflux_storage = { workspace = true }
 dbflux_ipc = { workspace = true, features = ["app-control-client"] }
+dbflux_ssh = { workspace = true }
 # The app-control client, which shows and cancels executions in the running GUI,
 # is core behaviour and not part of the `telemetry` feature.
 interprocess = { workspace = true }

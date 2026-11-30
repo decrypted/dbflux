@@ -19,6 +19,8 @@ mod secret_store;
 mod selection;
 mod style_guardrails;
 mod table_loading;
+#[cfg(test)]
+mod test_claims;
 mod tree_builder;
 
 use dbflux_app::AppState;
@@ -179,6 +181,7 @@ pub enum SidebarEvent {
     },
     /// Pipeline connect started.
     PipelineStarted {
+        profile_id: uuid::Uuid,
         profile_name: String,
         watcher: dbflux_core::StateWatcher,
     },
@@ -1083,8 +1086,15 @@ pub struct Sidebar {
     pending_actions: HashMap<String, PendingAction>,
     table_details_requests: HashMap<String, SessionRequest>,
     table_refresh_tasks: HashMap<String, (TaskId, dbflux_core::CancelToken)>,
+    /// Table-details refresh tasks whose request was abandoned (retired as
+    /// stale or replaced) while its coordinator worker may still run. Each
+    /// reads `Cancelling` until that work has returned.
+    abandoned_table_refreshes: Vec<(TaskId, SessionRequest)>,
     superseded_details_cancellations: HashSet<SessionRequest>,
     table_details_actions: HashMap<String, PendingAction>,
+    /// Items whose current queued action was requested after their refresh
+    /// task was cancelled, so it must survive that cancellation.
+    table_details_post_cancel_actions: HashSet<String>,
     table_details_retry: std::cell::RefCell<HashMap<String, TableDetailsRetry>>,
     table_details_recovery: HashMap<String, SessionRequest>,
     recovered_table_databases: HashMap<(Uuid, String), (String, u64)>,
@@ -1309,17 +1319,35 @@ impl Sidebar {
 
         let object_tree_subscription = cx.subscribe(
             &app_state,
-            |this, _, event: &dbflux_ui_base::object_tree::ObjectTreeEvent, cx| match event.key {
-                dbflux_ui_base::object_tree::ObjectTreeRequestKey::TableDetails { .. } => {
-                    this.settle_table_details(event, cx)
+            |this, _, event: &dbflux_ui_base::object_tree::ObjectTreeEvent, cx| {
+                // An abandoned attempt's worker returning changes no state: it
+                // applies no result and records no outcome. Only the
+                // table-details settle reacts (it releases the tasks waiting
+                // for exactly that return); every other request has nothing to
+                // re-project, so it must not rebuild the tree for it.
+                if matches!(
+                    event.outcome,
+                    dbflux_ui_base::object_tree::ObjectTreeOutcome::WorkerReturned
+                ) && !matches!(
+                    event.key,
+                    dbflux_ui_base::object_tree::ObjectTreeRequestKey::TableDetails { .. }
+                ) {
+                    return;
                 }
-                dbflux_ui_base::object_tree::ObjectTreeRequestKey::DatabaseSchema { .. } => {
-                    this.settle_details_recovery_schema(event, cx);
-                    this.rebuild_tree_with_overrides(cx);
-                }
-                dbflux_ui_base::object_tree::ObjectTreeRequestKey::DatabaseList { .. } => {
-                    this.reconcile_known_databases(this.app_state.read(cx));
-                    this.rebuild_tree_with_overrides(cx);
+                match event.key {
+                    dbflux_ui_base::object_tree::ObjectTreeRequestKey::TableDetails { .. } => {
+                        this.settle_table_details(event, cx)
+                    }
+                    dbflux_ui_base::object_tree::ObjectTreeRequestKey::DatabaseSchema {
+                        ..
+                    } => {
+                        this.settle_details_recovery_schema(event, cx);
+                        this.rebuild_tree_with_overrides(cx);
+                    }
+                    dbflux_ui_base::object_tree::ObjectTreeRequestKey::DatabaseList { .. } => {
+                        this.reconcile_known_databases(this.app_state.read(cx));
+                        this.rebuild_tree_with_overrides(cx);
+                    }
                 }
             },
         );
@@ -1451,8 +1479,10 @@ impl Sidebar {
             pending_actions: HashMap::new(),
             table_details_requests: HashMap::new(),
             table_refresh_tasks: HashMap::new(),
+            abandoned_table_refreshes: Vec::new(),
             superseded_details_cancellations: HashSet::new(),
             table_details_actions: HashMap::new(),
+            table_details_post_cancel_actions: HashSet::new(),
             table_details_retry: std::cell::RefCell::new(HashMap::new()),
             table_details_recovery: HashMap::new(),
             recovered_table_databases: HashMap::new(),

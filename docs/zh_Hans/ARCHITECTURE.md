@@ -768,6 +768,37 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - 失败策略：`Disconnect`（中止流程）、`Warn`（继续但给出警告）、`Ignore`（仅记日志）。
 - 设置界面：全局定义在 `crates/dbflux_ui_windows/src/settings/hooks.rs`；按配置文件的阶段绑定在 `crates/dbflux_ui_windows/src/connection_manager/hooks_tab.rs`。
 
+### Background Tasks
+
+`TaskManager`（`crates/dbflux_core/src/core/task/`）是所有可取消或长时间运行操作的唯一所有者：查询、连接阶段与钩子、架构加载、删除、导出和连接测试。任务面板和状态栏只读取它的快照；不要在旁边再加一个“是否在运行”的集合或单独的取消令牌。
+
+- **启动**：构造 `TaskRequest`（类型、描述、可选的 `TaskTarget`，以及尚未保存的连接使用的 `target_label`）并启动。`start_handle` 返回 `TaskHandle`，其中包含任务 id 和工作线程轮询的 `CancelToken`。
+- **目标占用**：用 `claims_target()` 创建的请求在 `Running` 或 `Cancelling` 期间占用其目标（连接占用连接，数据库切换或刷新占用该数据库）。`try_start` 会拒绝同一目标上任何类型的第二个占用任务，侧边栏的加载指示和重试保护读取 `TaskManager::is_target_claimed`。不再有单独的待处理操作集合：已请求取消但尚未停止的任务仍占用目标，同一目标上已有 DROP 进行时，另一个 DROP 会被拒绝。
+- **去重与替换**：当同一类型组（所有钩子阶段算一组）的任务已在同一目标上进行时，`try_start` 以 `TaskBusy` 拒绝，且与注册原子完成。`supersede_key` 则会取消带有相同键的较早任务。`TestConnection` 任务与查询、导出一样是交互式的，不计入后台任务上限。
+- **取消策略**：`CancelPolicy::Immediate` 在请求取消时立即把任务置为 `Cancelled`。`CancelPolicy::WorkerAcknowledged` 把任务转为 `Cancelling`，只有工作线程的 `acknowledge_cancelled` 才会把它置为 `Cancelled`。
+- **取消钩子**：可选的 `CancelHook` 在 `request_cancel` 内运行（不得阻塞），返回 `CancelOutcome`：`Stopped`（工作已停止）、`Requested`（已请求停止，由工作线程确认）或 `NotSupported { reason }`（任务保持 `Running`，面板显示原因，例如驱动无法取消正在运行的命令）。
+- **不可回退点**：工作线程在执行无法撤销的步骤（如发送 DDL）之前调用 `enter_point_of_no_return(id, reason)`。此后取消被拒绝，面板会禁用取消并显示原因。
+- **阶段**：带有 `parent` 的 `TaskRequest` 会注册子任务；`pending()` 将其注册为 `Pending`，直到 `activate`。取消父任务会取消其子任务，从未开始的子任务以 `Skipped` 结束，显示为“未开始”。
+- **MCP 执行**：窗口打开期间，独立的 `dbflux mcp` 进程通过 app control 注册每个正在运行的调用（`crates/dbflux_ui/src/ipc_server/mcp_executions/`）。IPC 循环为每次调用持有一个 `TaskKind::McpTool` 任务（`MCP · select_data`），其取消钩子请求进程停止该调用。从请求取消到进程报告取消结果期间，该行显示 `Cancelling`，即使进程将拒绝停止该调用也是如此：进程拒绝的取消——所有请求共享的连接、已越过不可回退点的调用，或无法投递的请求——会把该行连同原因恢复为 `Running`，调用继续运行；只有进程报告调用在发送任何内容之前结束时才显示 `Cancelled`。轮询中断的调用会以该原因标记为失败，而不会一直列为运行中。注册是尽力而为的：只有打开的窗口接受注册时才会出现该行，而在注册到达之前就结束的短调用根本没有行；无论哪种情况，调用的执行都完全相同。
+- **规则**：在 `WorkerAcknowledged` 下，只有当工作确实停止时，任务才显示为 `Cancelled`；工作可能仍在运行时，状态是 `Cancelling`，或带原因的 `Running`，绝不是 `Cancelled`。`Immediate` 是旧策略：它立即显示为 `Cancelled`，并不确认工作已停止，因此只用于工作会被丢弃或无人观察的场景，或尚未迁移到 `WorkerAcknowledged` 的任务。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: stage registered with pending()
+    [*] --> Running: start / try_start
+    Pending --> Running: activate
+    Pending --> Skipped: parent cancelled
+    Running --> Completed
+    Running --> Failed
+    Running --> Cancelled: Immediate, or hook reports Stopped
+    Running --> Cancelling: WorkerAcknowledged, or hook reports Requested
+    Running --> Running: NotSupported or point of no return (cancel refused with a reason)
+    Cancelling --> Running: the work refuses the cancel, with the reason
+    Cancelling --> Cancelled: worker acknowledges
+    Cancelling --> Completed: work finished anyway
+    Cancelling --> Failed
+```
+
 ### 设置窗口
 
 - 设置划分为以下各节：常规、外观、键盘快捷键、认证配置文件、代理、SSH 隧道、服务、Hooks、驱动程序、审计与关于。MCP 各节（受信客户端、角色、策略）在 `mcp` feature 下按 feature 门控。

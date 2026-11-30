@@ -707,7 +707,9 @@ mod statement_outcome;
 mod value_panel_images;
 
 #[cfg(feature = "telemetry")]
-pub(super) use builder_usage::run_builder_fixture_worker;
+pub(super) use builder_usage::{
+    next_builder_fixture_sequence, run_builder_fixture_worker, run_sequenced_builder_fixture_worker,
+};
 
 fn reload_columns(names: &[&str]) -> Vec<ColumnMeta> {
     names

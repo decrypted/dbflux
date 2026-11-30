@@ -68,17 +68,16 @@ pub use connection::{
     HookFailureMode, HookKind, HookPhase, HookPhaseOutcome, HookResult, HookRunner, Identifiable,
     InfluxVersion, InstallDatabaseConnectionOutcome, ItemManager, LuaCapabilities,
     MetricQuerySeries, MutationPolicy, NavigatorView, OffRuntimeDrop, OutputEvent, OutputReceiver,
-    OutputSender, OutputStreamKind, OwnedCacheEntry, PendingOperation, PrepareConnectError,
-    ProcessContainment, ProcessExecutionError, ProcessExecutor, ProfileManager,
-    ProfilePolicyResolver, ProxyAuth, ProxyKind, ProxyManager, ProxyProfile, ReadOnlyReason,
-    RedisKeyCache, RedisKeyCacheEntry, RefreshViewsParams, RefreshedViews, ResolvedProxy,
-    SchemaCacheKey, ScriptLanguage, ScriptSource, SshAuthMethod, SshTunnelConfig, SshTunnelManager,
-    SshTunnelProfile, SslInfo, SslMode, StaleFetchReason, StaleInstallReason, SwitchDatabaseParams,
-    SwitchDatabaseResult, SwitchRegionParams, SwitchRegionResult, TableDetailsPrepareError,
-    TestConnectionResult, TreeLoadResult, TreeStore, WritePrivilege, compose_mutation_policy,
-    detached_process_channel, execute_streaming_process, host_matches_no_proxy, output_channel,
-    ssl_mode_from_id, ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert,
-    ssl_mode_requires_root_cert,
+    OutputSender, OutputStreamKind, OwnedCacheEntry, PrepareConnectError, ProcessContainment,
+    ProcessExecutionError, ProcessExecutor, ProfileManager, ProfilePolicyResolver, ProxyAuth,
+    ProxyKind, ProxyManager, ProxyProfile, ReadOnlyReason, RedisKeyCache, RedisKeyCacheEntry,
+    RefreshViewsParams, RefreshedViews, ResolvedProxy, SchemaCacheKey, ScriptLanguage,
+    ScriptSource, SshAuthMethod, SshTunnelConfig, SshTunnelManager, SshTunnelProfile, SslInfo,
+    SslMode, StaleFetchReason, StaleInstallReason, SwitchDatabaseParams, SwitchDatabaseResult,
+    SwitchRegionParams, SwitchRegionResult, TableDetailsPrepareError, TestConnectionResult,
+    TreeLoadResult, TreeStore, WritePrivilege, compose_mutation_policy, detached_process_channel,
+    execute_streaming_process, host_matches_no_proxy, output_channel, ssl_mode_from_id,
+    ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert, ssl_mode_requires_root_cert,
 };
 
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
@@ -121,7 +120,8 @@ pub use connection::{
 
 pub use core::{
     BucketCreateOptions, BucketCreateOutcome, BucketDetails, BucketEncryption, BucketInfo,
-    BucketSizeEstimate, CancelToken, CodeGenScope, CodeGeneratorInfo, Connection,
+    BucketSizeEstimate, CancelAllSummary, CancelHook, CancelOutcome, CancelPolicy,
+    CancelRequestOutcome, CancelToken, CodeGenScope, CodeGeneratorInfo, Connection,
     ConnectionErrorFormatter, ConnectionExt, ConnectionOverrides, DbDriver, DbError,
     DefaultErrorFormatter, DeletePrefixOutcome, DocumentConnection, ErrorLocation,
     EventStreamTarget, ExecutionSession, ExecutionSessionFactory, ExecutionSessionScope,
@@ -130,9 +130,10 @@ pub use core::{
     PublicAccessStatus, QueryCancelHandle, QueryErrorFormatter, RelationalConnection,
     SchemaDropTarget, SchemaFeatures, SchemaLoadingStrategy, SchemaObjectKind,
     SchemaSnapshotAuthority, ShutdownCoordinator, ShutdownPhase, SourceContextSpec,
-    SourceQueryMode, StatementLocator, TaskId, TaskKind, TaskManager, TaskSlot, TaskSnapshot,
-    TaskStatus, TaskTarget, TransactionStateNote, Value, VersioningStatus,
-    byte_offset_to_line_column, char_position_to_byte_offset, redact_uri_credentials, sanitize_uri,
+    SourceQueryMode, StatementLocator, TaskBusy, TaskHandle, TaskId, TaskKind, TaskManager,
+    TaskRequest, TaskSlot, TaskSnapshot, TaskStatus, TaskTarget, TransactionStateNote, Value,
+    VersioningStatus, byte_offset_to_line_column, char_position_to_byte_offset,
+    redact_uri_credentials, sanitize_uri,
 };
 
 pub use data::{AggregatePipelineError, CollectionAggregateRequest, parse_aggregate_pipeline};
@@ -191,8 +192,8 @@ pub use facade::{DangerousQuerySuppressions, SessionFacade};
 pub use query::types::ReadOnlyEnforcement;
 
 pub use query::{
-    AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin, Assignment,
-    AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
+    ActiveQuery, AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin,
+    Assignment, AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
     CollectionBrowseRequest, CollectionCountEstimate, CollectionCountRequest, CollectionRef,
     CollectionTemplateRequest, ColumnKind, ColumnMeta, ColumnOrigin, ColumnRef, Comparator,
     CountSpec, CreateTableSpec, DangerousQueryKind, DescribeRequest, Diagnostic,

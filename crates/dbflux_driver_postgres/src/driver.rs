@@ -1,15 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use dbflux_core::OffRuntimeDrop;
 use dbflux_core::ServerNotice;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
-    AddColumnRequest, AddEnumValueRequest, AddForeignKeyRequest, AlterColumnRequest,
+    ActiveQuery, AddColumnRequest, AddEnumValueRequest, AddForeignKeyRequest, AlterColumnRequest,
     CodeGenCapabilities, CodeGenScope, CodeGenerator, CodeGeneratorInfo, ColumnInfo, ColumnKind,
     ColumnMeta, Connection, ConnectionErrorFormatter, ConnectionExt, ConnectionProfile,
     ConstraintInfo, ConstraintKind, CreateIndexRequest, CreateTypeRequest, CrudResult,
@@ -33,6 +33,10 @@ use dbflux_core::{
     generate_update_template, render_semantic_filter_sql, sanitize_uri, ssh_tab,
     strip_leading_comments, validate_ddl_fragment, when_checked, when_unchecked, with_default,
     with_help,
+};
+use dbflux_core::{
+    StatementLocator, char_position_to_byte_offset, decode_uri_component, split_uri_host_port,
+    uri_host,
 };
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use half::f16;
@@ -131,6 +135,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         supports_window_functions: true,
         supports_ctes: true,
         supports_explain: true,
+        supports_explain_analyze: true,
         max_query_parameters: 32767,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -230,6 +235,21 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
 pub struct PostgresDialect;
 
 impl SqlDialect for PostgresDialect {
+    fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
+        use dbflux_core::TypeFamily;
+
+        match dbflux_core::type_family(type_name) {
+            Some(TypeFamily::Timestamp) => vec!["now()", "CURRENT_TIMESTAMP"],
+            Some(TypeFamily::Date) => vec!["CURRENT_DATE"],
+            Some(TypeFamily::Time) => vec!["CURRENT_TIME"],
+            Some(TypeFamily::Boolean) => vec!["TRUE", "FALSE"],
+            Some(TypeFamily::Numeric) => vec!["0"],
+            Some(TypeFamily::Text) => vec!["''"],
+            Some(TypeFamily::Uuid) => vec!["gen_random_uuid()"],
+            None => Vec::new(),
+        }
+    }
+
     fn quote_identifier(&self, name: &str) -> String {
         pg_quote_ident(name)
     }
@@ -302,7 +322,7 @@ impl SqlDialect for PostgresDialect {
             .join(", ");
         let values = assignments
             .iter()
-            .map(|a| self.value_to_literal_typed(&a.value, a.type_name.as_deref()))
+            .map(|a| self.assignment_to_sql(a))
             .collect::<Vec<_>>()
             .join(", ");
         let conflict_columns = conflict_columns
@@ -324,7 +344,7 @@ impl SqlDialect for PostgresDialect {
                 format!(
                     "{} = {}",
                     self.quote_identifier(&a.name),
-                    self.value_to_literal_typed(&a.value, a.type_name.as_deref())
+                    self.assignment_to_sql(a)
                 )
             })
             .collect::<Vec<_>>()
@@ -885,7 +905,10 @@ impl DbDriver for PostgresDriver {
 
         Some(format!(
             "postgresql://{}{}:{}/{}",
-            credentials, host, port, database
+            credentials,
+            uri_host(host),
+            port,
+            urlencoding::encode(database)
         ))
     }
 
@@ -940,6 +963,10 @@ impl DbDriver for PostgresDriver {
                     .unwrap_or_default()
                     .into_owned();
                 values.insert("user".to_string(), user);
+                let password = decode_uri_component(&credentials[colon + 1..]);
+                if !password.is_empty() {
+                    values.insert("password".to_string(), password);
+                }
             } else {
                 let user = urlencoding::decode(credentials)
                     .unwrap_or_default()
@@ -955,15 +982,11 @@ impl DbDriver for PostgresDriver {
         };
 
         let database = database.split('?').next().unwrap_or(database);
-        values.insert("database".to_string(), database.to_string());
+        values.insert("database".to_string(), decode_uri_component(database));
 
-        if let Some(colon) = host_port.rfind(':') {
-            values.insert("host".to_string(), host_port[..colon].to_string());
-            values.insert("port".to_string(), host_port[colon + 1..].to_string());
-        } else {
-            values.insert("host".to_string(), host_port.to_string());
-            values.insert("port".to_string(), "5432".to_string());
-        }
+        let (host, port) = split_uri_host_port(host_port);
+        values.insert("host".to_string(), host.to_string());
+        values.insert("port".to_string(), port.unwrap_or("5432").to_string());
 
         Some(values)
     }
@@ -1248,12 +1271,12 @@ impl PostgresDriver {
             log::info!("[CONNECT] PostgreSQL connection established via URI");
 
             return Ok(Box::new(PostgresConnection {
-                client: Arc::new(Mutex::new(client)),
+                client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
                 notices,
                 ssh_tunnel: None,
                 cancel_token,
                 active_query: Arc::new(RwLock::new(None)),
-                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel_state: Arc::default(),
             }));
         }
 
@@ -1276,12 +1299,12 @@ impl PostgresDriver {
         log::info!("[CONNECT] PostgreSQL connection established via URI");
 
         Ok(Box::new(PostgresConnection {
-            client: Arc::new(Mutex::new(client)),
+            client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: None,
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_state: Arc::default(),
         }))
     }
 
@@ -1304,12 +1327,12 @@ impl PostgresDriver {
         log::info!("Successfully connected to {}:{}", params.host, params.port);
 
         Ok(Box::new(PostgresConnection {
-            client: Arc::new(Mutex::new(client)),
+            client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: None,
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_state: Arc::default(),
         }))
     }
 
@@ -1365,12 +1388,12 @@ impl PostgresDriver {
         );
 
         Ok(Box::new(PostgresConnection {
-            client: Arc::new(Mutex::new(client)),
+            client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: Some(tunnel),
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_state: Arc::default(),
         }))
     }
 }
@@ -1473,7 +1496,7 @@ fn parse_pg_uri_sslmode(uri: &str) -> PgSslMode {
 }
 
 pub struct PostgresConnection {
-    client: Arc<Mutex<Client>>,
+    client: Arc<Mutex<OffRuntimeDrop<Client>>>,
     /// Notices the server sent on `client`. Only read under the `client`
     /// lock, so a drain sees exactly the notices of the calls made while it
     /// was held.
@@ -1482,35 +1505,33 @@ pub struct PostgresConnection {
     ssh_tunnel: Option<SshTunnel>,
     cancel_token: PgCancelToken,
     active_query: Arc<RwLock<Option<Uuid>>>,
-    cancelled: Arc<AtomicBool>,
+    cancel_state: Arc<CancelState>,
 }
 
 struct PostgresCancelHandle {
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_token: PgCancelToken,
-    cancelled: Arc<AtomicBool>,
+    cancel_state: Arc<CancelState>,
 }
 
 impl QueryCancelHandle for PostgresCancelHandle {
     fn cancel(&self) -> Result<(), DbError> {
-        self.cancelled.store(true, Ordering::SeqCst);
-
-        if !has_active_query(&self.active_query)? {
+        let Some(query_id) = running_query_id(&self.active_query)? else {
             log::debug!("[CANCEL] No query is running, no cancel request sent");
             return Ok(());
-        }
+        };
 
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel query: {}", e);
-            DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-        })?;
-
-        log::info!("[CANCEL] PostgreSQL cancel request sent");
-        Ok(())
+        // Checked again under the marker: the statement read above may have
+        // ended, and a later one must not be cancelled in its place.
+        cancel_while_running(&self.active_query, &QueryHandle { id: query_id }, || {
+            send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
+            log::info!("[CANCEL] PostgreSQL cancel request sent");
+            Ok(())
+        })
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancel_state.owes_rollback()
     }
 }
 
@@ -1520,12 +1541,185 @@ impl QueryCancelHandle for PostgresCancelHandle {
 /// when it arrives, so a cancel is only sent while the marker is set. Other
 /// calls that hold the client mutex, such as `ping` or schema loads, never
 /// set it and are therefore never cancelled.
-fn has_active_query(active_query: &RwLock<Option<Uuid>>) -> Result<bool, DbError> {
+fn running_query_id(active_query: &RwLock<Option<Uuid>>) -> Result<Option<Uuid>, DbError> {
     let active = active_query
         .read()
         .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
 
-    Ok(active.is_some())
+    Ok(*active)
+}
+
+/// Sends a server cancel for `query_id` through `state`.
+///
+/// The send counts as in flight before the request goes out, so the cleanup
+/// that follows the cancelled statement always sees it. Only a send that
+/// succeeded is recorded; a failed one just leaves the in-flight set, so it
+/// can never erase what another sender recorded. An idle cancel never calls
+/// this, so it can never make a later cleanup roll back a transaction no
+/// cancel touched.
+fn send_cancel(
+    cancel_token: &PgCancelToken,
+    state: &CancelState,
+    query_id: Uuid,
+) -> Result<(), DbError> {
+    let send = state.begin_send(query_id);
+    let sent = cancel_token.cancel_query(NoTls);
+    state.finish_send(send, sent.is_ok());
+
+    sent.map_err(|e| {
+        log::error!("[CANCEL] Failed to cancel query: {}", e);
+        DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
+    })
+}
+
+impl PostgresConnection {
+    /// Called when a statement succeeded, after its active-query marker is
+    /// cleared and while the client is still held.
+    ///
+    /// A successful statement means the session is not in an aborted
+    /// transaction, so a cancel sent earlier no longer owes a `ROLLBACK`,
+    /// even when its caller never ran `cleanup_after_cancel`. Clearing the
+    /// marker waits for every cancel being sent for this statement, so none
+    /// can begin after this settles; holding the client keeps the next
+    /// statement, and any cancel for it, from starting before it does.
+    fn settle_owed_rollback(&self) {
+        self.cancel_state.settle();
+    }
+}
+
+/// What the cancels sent on a connection still owe.
+///
+/// Statement loops stop only for a cancel aimed at their own query, so a
+/// cancel of an earlier query never aborts the one that ran after it. A
+/// `ROLLBACK` is owed while a cancel is being sent or after one was sent,
+/// until a statement succeeds or `cleanup_after_cancel` runs. A send that
+/// started before that point owes nothing even when it finishes after it:
+/// the statement it targeted succeeded, so the cancel aborted nothing.
+#[derive(Default)]
+struct CancelState(Mutex<CancelRecord>);
+
+#[derive(Default)]
+struct CancelRecord {
+    in_flight: Vec<CancelSend>,
+    sent_for: Option<Uuid>,
+    rollback_owed: bool,
+    settlements: u64,
+}
+
+/// One cancel request being sent, and how many times the obligation had
+/// been settled when it started.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CancelSend {
+    query_id: Uuid,
+    settlements: u64,
+}
+
+impl CancelState {
+    fn record(&self) -> std::sync::MutexGuard<'_, CancelRecord> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin_send(&self, query_id: Uuid) -> CancelSend {
+        let mut record = self.record();
+        let send = CancelSend {
+            query_id,
+            settlements: record.settlements,
+        };
+        record.in_flight.push(send);
+        send
+    }
+
+    fn finish_send(&self, send: CancelSend, sent: bool) {
+        let mut record = self.record();
+        if let Some(position) = record.in_flight.iter().position(|entry| *entry == send) {
+            record.in_flight.swap_remove(position);
+        }
+        if sent {
+            record.sent_for = Some(send.query_id);
+            if send.settlements == record.settlements {
+                record.rollback_owed = true;
+            }
+        }
+    }
+
+    fn targets(&self, query_id: Uuid) -> bool {
+        let record = self.record();
+        record.sent_for == Some(query_id)
+            || record
+                .in_flight
+                .iter()
+                .any(|send| send.query_id == query_id)
+    }
+
+    fn owes_rollback(&self) -> bool {
+        let record = self.record();
+        record.rollback_owed
+            || record
+                .in_flight
+                .iter()
+                .any(|send| send.settlements == record.settlements)
+    }
+
+    /// Records a `ROLLBACK` owed by a statement loop that stopped itself
+    /// inside the user's transaction and could not roll it back, whatever
+    /// becomes of the cancel send.
+    fn owe_rollback(&self) {
+        self.record().rollback_owed = true;
+    }
+
+    fn settle(&self) {
+        let mut record = self.record();
+        record.rollback_owed = false;
+        record.settlements += 1;
+    }
+}
+
+/// The statement `execute` is running, as a cancel request records it.
+///
+/// Called on the UI thread, so it never waits for the marker. The marker is
+/// busy only while a statement starts or ends, or while an earlier cancel is
+/// being sent with a statement waiting to end; none of those leaves a
+/// statement for this cancel to stop.
+fn recorded_active_query(active_query: &RwLock<Option<Uuid>>) -> ActiveQuery {
+    match active_query.try_read() {
+        Ok(active) => match *active {
+            Some(id) => ActiveQuery::Running(QueryHandle { id }),
+            None => ActiveQuery::Idle,
+        },
+        Err(TryLockError::WouldBlock) => ActiveQuery::Idle,
+        Err(TryLockError::Poisoned(error)) => {
+            log::warn!("[CANCEL] Failed to read the active PostgreSQL query: {error}");
+            ActiveQuery::Untracked
+        }
+    }
+}
+
+/// Calls `send` only while `query` is the statement `execute` is running.
+///
+/// The marker's read lock stays held while `send` runs. `execute` clears the
+/// marker before it releases the client, so the next statement cannot start
+/// until the cancel request is sent, and no request is sent for a statement
+/// that already finished.
+fn cancel_while_running(
+    active_query: &RwLock<Option<Uuid>>,
+    query: &QueryHandle,
+    send: impl FnOnce() -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    let active = active_query
+        .read()
+        .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
+
+    if *active != Some(query.id) {
+        log::debug!(
+            "[CANCEL] PostgreSQL query {} is no longer running, no cancel request sent",
+            query.id
+        );
+        return Ok(());
+    }
+
+    let sent = send();
+    drop(active);
+    sent
 }
 
 fn postgres_code_generators() -> Vec<CodeGeneratorInfo> {
@@ -1690,6 +1884,70 @@ impl Drop for ActiveQueryGuard<'_> {
     }
 }
 
+/// The `GENERATED ALWAYS AS IDENTITY` columns of a table, in column order.
+/// `BY DEFAULT` identity and serial columns accept explicit values, so a
+/// script needs no special handling for them.
+fn postgres_identity_columns_sql(schema: Option<&str>, table: &str) -> String {
+    postgres_column_lookup_sql(schema, table, "a.attidentity = 'a'")
+}
+
+/// The columns a sequence feeds, in column order: identity columns of either
+/// kind and serial columns. Explicit values do not advance the sequence, so a
+/// script resyncs these after replaying. `pg_get_serial_sequence` is the one
+/// signal that covers all three, since it answers for any sequence the column
+/// owns.
+fn postgres_sequence_columns_sql(schema: Option<&str>, table: &str) -> String {
+    postgres_column_lookup_sql(
+        schema,
+        table,
+        "pg_get_serial_sequence(a.attrelid::regclass::text, a.attname) IS NOT NULL",
+    )
+}
+
+/// The generated columns of a table (`GENERATED ALWAYS AS (...) STORED`, and
+/// PostgreSQL 18's virtual ones), in column order. They accept only `DEFAULT`.
+fn postgres_generated_columns_sql(schema: Option<&str>, table: &str) -> String {
+    postgres_column_lookup_sql(schema, table, "a.attgenerated IN ('s', 'v')")
+}
+
+/// The names of the table's columns matching `predicate`. With a schema the
+/// table is found by name inside it; without one the relation is resolved the
+/// way the server resolves an unqualified name, through `search_path`, rather
+/// than assuming `current_schema()`.
+fn postgres_column_lookup_sql(schema: Option<&str>, table: &str, predicate: &str) -> String {
+    let relation = match schema {
+        Some(schema) => format!(
+            "JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = {} AND c.relname = {}",
+            pg_quote_string(schema),
+            pg_quote_string(table)
+        ),
+        None => format!(
+            "WHERE a.attrelid = to_regclass({})",
+            pg_quote_string(&pg_quote_ident(table))
+        ),
+    };
+
+    format!(
+        "SELECT a.attname::text FROM pg_attribute a {relation} \
+         AND {predicate} AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY a.attnum"
+    )
+}
+
+/// The text values of a result's first column.
+fn first_column_text(result: QueryResult) -> Vec<String> {
+    result
+        .rows
+        .into_iter()
+        .filter_map(|row| match row.into_iter().next() {
+            Some(dbflux_core::Value::Text(name)) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
 fn plan_postgres_describe(request: &DescribeRequest) -> SemanticPlan {
     let schema = request.table.schema.as_deref().unwrap_or("public");
     let escaped_schema = schema.replace('\'', "''");
@@ -1846,8 +2104,6 @@ impl Connection for PostgresConnection {
             ensure_no_transaction_control(&req.sql)?;
         }
 
-        self.cancelled.store(false, Ordering::SeqCst);
-
         let start = Instant::now();
         let query_id = Uuid::new_v4();
 
@@ -1904,7 +2160,7 @@ impl Connection for PostgresConnection {
                 req.limit,
                 query_id,
                 start,
-                &self.cancelled,
+                &self.cancel_state,
             ))
         } else if req.limit.is_none() && QueryLanguage::Sql.statement_count(&req.sql) > 1 {
             // A multi-statement batch cannot use the extended (prepared)
@@ -1927,13 +2183,17 @@ impl Connection for PostgresConnection {
                     query_id,
                     start,
                     limit,
-                    &self.cancelled,
+                    &self.cancel_state,
                 )
             })
         };
 
         if let Some(outcome) = routed {
             let notices = self.notices.take();
+            drop(active_query_guard);
+            if outcome.is_ok() {
+                self.settle_owed_rollback();
+            }
             return outcome.map(|mut result| {
                 result.set_server_notices(notices);
                 result
@@ -1947,7 +2207,7 @@ impl Connection for PostgresConnection {
                     log::info!("[QUERY] Query {} was cancelled during prepare", query_id);
                     DbError::Cancelled
                 } else {
-                    format_pg_statement_error(&e)
+                    format_pg_statement_error(&e, SentStatement::whole(&req.sql))
                 }
             })?;
 
@@ -1970,7 +2230,7 @@ impl Connection for PostgresConnection {
                     log::info!("[QUERY] Query {} was cancelled", query_id);
                     DbError::Cancelled
                 } else {
-                    format_pg_statement_error(&e)
+                    format_pg_statement_error(&e, SentStatement::whole(&req.sql))
                 }
             })?;
 
@@ -1979,6 +2239,7 @@ impl Connection for PostgresConnection {
 
         let notices = self.notices.take();
         drop(active_query_guard);
+        self.settle_owed_rollback();
         drop(client);
 
         let query_time = start.elapsed();
@@ -2011,68 +2272,66 @@ impl Connection for PostgresConnection {
     }
 
     fn cancel(&self, handle: &QueryHandle) -> Result<(), DbError> {
-        let active = self
-            .active_query
-            .read()
-            .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
-
-        if *active != Some(handle.id) {
+        if running_query_id(&self.active_query)? != Some(handle.id) {
             return Err(DbError::QueryFailed(
                 "No matching active query to cancel".to_string().into(),
             ));
         }
 
-        drop(active);
-
-        log::info!("[CANCEL] Sending cancel request for query {}", handle.id);
-
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel query: {}", e);
-            DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-        })?;
-
-        log::info!("[CANCEL] Cancel request sent successfully");
-        Ok(())
+        // Sent through the shared cancel state so the ROLLBACK it owes is
+        // recorded, and checked again under the marker in case the query
+        // ended after the check above.
+        self.cancel_if_running(handle)
     }
 
     fn cancel_active(&self) -> Result<(), DbError> {
-        self.cancelled.store(true, Ordering::SeqCst);
-
-        if !has_active_query(&self.active_query)? {
+        let Some(query_id) = running_query_id(&self.active_query)? else {
             log::debug!("[CANCEL] No query is running, no cancel request sent");
             return Ok(());
-        }
+        };
 
-        log::info!("[CANCEL] Sending cancel request for the running query");
+        // Checked again under the marker: the statement read above may have
+        // ended, and a later one must not be cancelled in its place.
+        self.cancel_if_running(&QueryHandle { id: query_id })
+    }
 
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel query: {}", e);
-            DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-        })?;
+    fn active_query(&self) -> ActiveQuery {
+        recorded_active_query(&self.active_query)
+    }
 
-        log::info!("[CANCEL] Cancel request sent successfully");
-        Ok(())
+    fn cancel_if_running(&self, query: &QueryHandle) -> Result<(), DbError> {
+        cancel_while_running(&self.active_query, query, || {
+            log::info!("[CANCEL] Sending cancel request for query {}", query.id);
+
+            send_cancel(&self.cancel_token, &self.cancel_state, query.id)
+        })
     }
 
     fn cancel_handle(&self) -> Arc<dyn QueryCancelHandle> {
         Arc::new(PostgresCancelHandle {
             active_query: self.active_query.clone(),
             cancel_token: self.cancel_token.clone(),
-            cancelled: self.cancelled.clone(),
+            cancel_state: self.cancel_state.clone(),
         })
     }
 
     fn cleanup_after_cancel(&self) -> Result<(), DbError> {
-        if !self.cancelled.load(Ordering::SeqCst) {
+        if !self.cancel_state.owes_rollback() {
             return Ok(());
         }
-
-        log::info!("[CLEANUP] Running ROLLBACK after cancelled query");
 
         let mut client = self
             .client
             .lock()
             .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
+
+        // A request that ran while this waited for the client may have
+        // settled the cancel; rolling back now would discard its work.
+        if !self.cancel_state.owes_rollback() {
+            return Ok(());
+        }
+
+        log::info!("[CLEANUP] Running ROLLBACK after cancelled query");
 
         if let Err(e) = client.simple_query("ROLLBACK") {
             log::warn!(
@@ -2081,7 +2340,7 @@ impl Connection for PostgresConnection {
             );
         }
 
-        self.cancelled.store(false, Ordering::SeqCst);
+        self.cancel_state.settle();
 
         log::info!("[CLEANUP] Connection cleanup complete");
         Ok(())
@@ -2680,6 +2939,29 @@ impl Connection for PostgresConnection {
         self.execute(&QueryRequest::new(sql))
     }
 
+    fn query_plan(
+        &self,
+        request: &dbflux_core::QueryPlanRequest,
+    ) -> Result<dbflux_core::QueryPlan, DbError> {
+        let query_request = match request.mode {
+            dbflux_core::QueryPlanMode::Estimate => {
+                QueryRequest::new(crate::plan::explain_statement(&request.query)?)
+            }
+            dbflux_core::QueryPlanMode::Analyze => {
+                // The statement runs, so the server must refuse writes even
+                // when the classifier missed one (a volatile function):
+                // `execute` runs a `read_only` request inside `BEGIN READ
+                // ONLY` and always rolls it back.
+                let mut query_request =
+                    QueryRequest::new(crate::plan::analyze_explain_statement(&request.query)?);
+                query_request.read_only = dbflux_core::ReadOnlyEnforcement::Required;
+                query_request
+            }
+        };
+        let result = self.execute(&query_request)?;
+        crate::plan::parse_explain_json(&crate::plan::raw_plan_from_result(&result)?)
+    }
+
     fn describe_table(&self, request: &DescribeRequest) -> Result<QueryResult, DbError> {
         let schema = request.table.schema.as_deref().unwrap_or("public");
         let escaped_schema = schema.replace('\'', "''");
@@ -2721,6 +3003,27 @@ impl Connection for PostgresConnection {
 
     fn query_generator(&self) -> Option<&dyn QueryGenerator> {
         Some(&crate::vector::POSTGRES_QUERY_GENERATOR)
+    }
+
+    fn identity_columns(&self, schema: Option<&str>, table: &str) -> Result<Vec<String>, DbError> {
+        let result = self.execute(&QueryRequest::new(postgres_identity_columns_sql(
+            schema, table,
+        )))?;
+        Ok(first_column_text(result))
+    }
+
+    fn sequence_columns(&self, schema: Option<&str>, table: &str) -> Result<Vec<String>, DbError> {
+        let result = self.execute(&QueryRequest::new(postgres_sequence_columns_sql(
+            schema, table,
+        )))?;
+        Ok(first_column_text(result))
+    }
+
+    fn generated_columns(&self, schema: Option<&str>, table: &str) -> Result<Vec<String>, DbError> {
+        let result = self.execute(&QueryRequest::new(postgres_generated_columns_sql(
+            schema, table,
+        )))?;
+        Ok(first_column_text(result))
     }
 
     fn plan_semantic_request(&self, request: &SemanticRequest) -> Result<SemanticPlan, DbError> {
@@ -5129,8 +5432,61 @@ fn format_pg_error(e: &postgres::Error, host: &str, port: u16) -> DbError {
     formatted.into_connection_error()
 }
 
+/// A statement the driver sent and where it starts in the request.
+///
+/// The server reports an error position as a 1-based character index into the
+/// statement it parsed, and `FormattedError::position` is a byte offset into
+/// the request. The formatter only sees the error, so the call site that knows
+/// the sent text converts the character index (`char_position_to_byte_offset`)
+/// and adds the statement start.
+#[derive(Clone, Copy)]
+struct SentStatement<'a> {
+    text: &'a str,
+    start: usize,
+}
+
+impl<'a> SentStatement<'a> {
+    /// The whole request, parsed as one text.
+    fn whole(text: &'a str) -> Option<Self> {
+        Some(Self { text, start: 0 })
+    }
+
+    /// One statement of `request`, `None` when it cannot be located there.
+    fn within(locator: &mut StatementLocator<'_>, text: &'a str) -> Option<Self> {
+        Some(Self {
+            text,
+            start: locator.locate(text)?,
+        })
+    }
+}
+
+/// The byte offset of the failing token in the request. Only
+/// `ErrorPosition::Original` points into the sent text; an `Internal`
+/// position points into a query the server generated, such as a PL/pgSQL
+/// body, and is ignored.
+fn pg_error_position(e: &postgres::Error, sent: Option<SentStatement<'_>>) -> Option<usize> {
+    sent_byte_position(sent?, e.as_db_error()?.position()?)
+}
+
+fn sent_byte_position(
+    sent: SentStatement<'_>,
+    position: &postgres::error::ErrorPosition,
+) -> Option<usize> {
+    let postgres::error::ErrorPosition::Original(characters) = position else {
+        return None;
+    };
+    let offset = char_position_to_byte_offset(sent.text, usize::try_from(*characters).ok()?)?;
+
+    Some(sent.start + offset)
+}
+
 pub(crate) fn format_pg_query_error(e: &postgres::Error) -> DbError {
-    let formatted = PostgresErrorFormatter::format_postgres_error(e);
+    format_pg_query_error_at(e, None)
+}
+
+fn format_pg_query_error_at(e: &postgres::Error, sent: Option<SentStatement<'_>>) -> DbError {
+    let mut formatted = PostgresErrorFormatter::format_postgres_error(e);
+    formatted.position = pg_error_position(e, sent);
     let message = formatted.to_display_string();
     log::error!("PostgreSQL query failed: {}", message);
     formatted.into_query_error()
@@ -5142,8 +5498,8 @@ pub(crate) fn format_pg_query_error(e: &postgres::Error) -> DbError {
 /// earlier execution opened and the server already aborted, so the error tells
 /// the user the session needs a ROLLBACK. The driver does not roll it back: the
 /// user may still want `ROLLBACK TO SAVEPOINT`.
-fn format_pg_statement_error(e: &postgres::Error) -> DbError {
-    let error = format_pg_query_error(e);
+fn format_pg_statement_error(e: &postgres::Error, sent: Option<SentStatement<'_>>) -> DbError {
+    let error = format_pg_query_error_at(e, sent);
 
     if is_in_failed_transaction(e) {
         error.with_transaction_note(TransactionStateNote::Aborted)
@@ -5168,8 +5524,13 @@ fn is_in_failed_transaction(e: &postgres::Error) -> bool {
 /// Only a transaction the script opened is rolled back. A batch whose own
 /// error is 25P02 ran inside a transaction that was already aborted, so that
 /// transaction predates the script and is left for the user to end.
-fn recover_from_failed_batch(client: &mut Client, sql: &str, e: &postgres::Error) -> DbError {
-    let error = format_pg_query_error(e);
+fn recover_from_failed_batch(
+    client: &mut Client,
+    sql: &str,
+    failed: Option<SentStatement<'_>>,
+    e: &postgres::Error,
+) -> DbError {
+    let error = format_pg_query_error_at(e, failed);
 
     if !session_in_aborted_transaction(client) {
         return error;
@@ -5333,7 +5694,7 @@ fn execute_read_only_request(
     limit: Option<u32>,
     query_id: Uuid,
     start: Instant,
-    cancelled: &AtomicBool,
+    cancelled: &CancelState,
 ) -> Result<QueryResult, DbError> {
     ensure_outside_transaction_block(client)?;
 
@@ -5420,7 +5781,14 @@ fn execute_statement_batch(
             log::info!("[QUERY] Batch query {} was cancelled", query_id);
             return Err(DbError::Cancelled);
         }
-        Err(e) => return Err(recover_from_failed_batch(client, sql, &e)),
+        Err(e) => {
+            return Err(recover_from_failed_batch(
+                client,
+                sql,
+                SentStatement::whole(sql),
+                &e,
+            ));
+        }
     };
 
     let total_time = start.elapsed();
@@ -5500,7 +5868,7 @@ fn execute_bounded_request(
     query_id: Uuid,
     start: Instant,
     limit: u32,
-    cancelled: &AtomicBool,
+    cancelled: &CancelState,
 ) -> Result<QueryResult, DbError> {
     let statements: Vec<String> = QueryLanguage::Sql
         .split_statements(sql)
@@ -5510,7 +5878,7 @@ fn execute_bounded_request(
 
     let (initial_block, prepared) = if statements.len() > 1 {
         prepare_batch_candidate(client, sql)
-            .map_err(|error| bounded_statement_error(&error, query_id))?
+            .map_err(|error| bounded_statement_error(&error, query_id, None))?
     } else {
         (BatchBlock::None, client.prepare(sql))
     };
@@ -5532,7 +5900,13 @@ fn execute_bounded_request(
                 cancelled,
             );
         }
-        Err(error) => return Err(bounded_statement_error(&error, query_id)),
+        Err(error) => {
+            return Err(bounded_statement_error(
+                &error,
+                query_id,
+                SentStatement::whole(sql),
+            ));
+        }
     };
 
     // A procedure that commits or rolls back fails inside the transaction
@@ -5541,14 +5915,14 @@ fn execute_bounded_request(
         && !statement.columns().is_empty()
         && !split_leading_keyword(sql).0.eq_ignore_ascii_case("CALL")
         && let Some(result) = fetch_first_page(client, &statement, limit, start)
-            .map_err(|error| bounded_statement_error(&error, query_id))?
+            .map_err(|error| bounded_statement_error(&error, query_id, SentStatement::whole(sql)))?
     {
         return Ok(result);
     }
 
     let mut remaining_rows = limit as usize;
     stream_bounded_statement(client, &statement, &mut remaining_rows, start)
-        .map_err(|error| bounded_statement_error(&error, query_id))
+        .map_err(|error| bounded_statement_error(&error, query_id, SentStatement::whole(sql)))
 }
 
 /// Fetches at most `limit` rows of a row-returning statement through a
@@ -5663,12 +6037,16 @@ fn prepare_batch_candidate(
     Ok((BatchBlock::Explicit, prepared))
 }
 
-fn bounded_statement_error(error: &postgres::Error, query_id: Uuid) -> DbError {
+fn bounded_statement_error(
+    error: &postgres::Error,
+    query_id: Uuid,
+    sent: Option<SentStatement<'_>>,
+) -> DbError {
     if error.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
         log::info!("[QUERY] Query {} was cancelled", query_id);
         DbError::Cancelled
     } else {
-        format_pg_statement_error(error)
+        format_pg_statement_error(error, sent)
     }
 }
 
@@ -5859,7 +6237,7 @@ fn execute_bounded_batch(
     query_id: Uuid,
     start: Instant,
     limit: u32,
-    cancelled: &AtomicBool,
+    cancelled: &CancelState,
 ) -> Result<QueryResult, DbError> {
     let controls: Vec<TransactionControl> = statements
         .iter()
@@ -5871,12 +6249,28 @@ fn execute_bounded_batch(
     let mut block = initial_block;
     let mut remaining_rows = limit as usize;
     let mut results = Vec::with_capacity(statements.len());
+    let mut locator = StatementLocator::new(sql);
 
     for ((statement, control), opens) in statements.iter().zip(&controls).zip(opens_implicit_block)
     {
-        if cancelled.load(Ordering::SeqCst) {
-            if block == BatchBlock::Implicit {
-                rollback_implicit_block(client);
+        if cancelled.targets(query_id) {
+            match block {
+                BatchBlock::Implicit => rollback_implicit_block(client),
+                // The stop leaves the user's block healthy with the batch's
+                // partial work in it, and the cancel that caused it may never
+                // reach the server. Rolling back here, while the client is
+                // still held, keeps a queued request from settling it and a
+                // later COMMIT from keeping that work.
+                BatchBlock::Explicit => {
+                    if let Err(error) = client.batch_execute("ROLLBACK") {
+                        log::warn!(
+                            "[QUERY] ROLLBACK of a cancelled bounded batch failed: {}",
+                            error
+                        );
+                        cancelled.owe_rollback();
+                    }
+                }
+                BatchBlock::None => {}
             }
             log::info!("[QUERY] Batch query {} was cancelled", query_id);
             return Err(DbError::Cancelled);
@@ -5903,10 +6297,11 @@ fn execute_bounded_batch(
         if opens {
             client
                 .batch_execute("BEGIN")
-                .map_err(|error| recover_from_failed_batch(client, sql, &error))?;
+                .map_err(|error| recover_from_failed_batch(client, sql, None, &error))?;
             block = BatchBlock::Implicit;
         }
 
+        let sent = SentStatement::within(&mut locator, statement);
         let outcome = client.prepare(statement).and_then(|prepared| {
             stream_bounded_statement(client, &prepared, &mut remaining_rows, start)
         });
@@ -5921,7 +6316,7 @@ fn execute_bounded_batch(
                     log::info!("[QUERY] Batch query {} was cancelled", query_id);
                     return Err(DbError::Cancelled);
                 }
-                return Err(recover_from_failed_batch(client, sql, &error));
+                return Err(recover_from_failed_batch(client, sql, sent, &error));
             }
         }
 
@@ -5931,7 +6326,7 @@ fn execute_bounded_batch(
     if block == BatchBlock::Implicit {
         client
             .batch_execute("COMMIT")
-            .map_err(|error| recover_from_failed_batch(client, sql, &error))?;
+            .map_err(|error| recover_from_failed_batch(client, sql, None, &error))?;
     }
 
     let mut result_sets = results.into_iter();
@@ -6540,6 +6935,92 @@ fn get_schema_routines(
 
 #[cfg(test)]
 mod tests {
+    use super::{SentStatement, sent_byte_position};
+    use postgres::error::ErrorPosition;
+
+    #[test]
+    fn an_original_position_becomes_a_byte_offset_in_the_sent_text() {
+        // `é` takes two bytes, so character 13 (1-based) starts at byte 13.
+        let sql = "SELECT 'é', FROM t";
+        let sent = SentStatement::whole(sql).expect("whole request");
+
+        let position = sent_byte_position(sent, &ErrorPosition::Original(13));
+
+        assert_eq!(position, Some(13));
+        assert_eq!(sql.chars().nth(12), Some('F'));
+        assert_eq!(
+            position.map(|offset| &sql[offset..offset + 4]),
+            Some("FROM")
+        );
+    }
+
+    #[test]
+    fn a_statement_position_is_shifted_by_the_statement_start() {
+        let sent = SentStatement {
+            text: "SELECT FROM",
+            start: 20,
+        };
+
+        assert_eq!(
+            sent_byte_position(sent, &ErrorPosition::Original(8)),
+            Some(27)
+        );
+    }
+
+    #[test]
+    fn an_internal_position_is_ignored() {
+        let sent = SentStatement::whole("SELECT f()").expect("whole request");
+        let internal = ErrorPosition::Internal {
+            position: 3,
+            query: "SELECT 1 +".to_string(),
+        };
+
+        assert_eq!(sent_byte_position(sent, &internal), None);
+    }
+
+    #[test]
+    fn a_position_past_the_sent_text_is_dropped() {
+        let sent = SentStatement::whole("SELECT").expect("whole request");
+
+        assert_eq!(sent_byte_position(sent, &ErrorPosition::Original(40)), None);
+    }
+
+    #[test]
+    fn postgres_type_value_expressions() {
+        use dbflux_core::SqlDialect as _;
+
+        let dialect = &super::POSTGRES_DIALECT;
+        assert_eq!(
+            dialect.type_value_expressions("timestamptz"),
+            vec!["now()", "CURRENT_TIMESTAMP"]
+        );
+        assert_eq!(
+            dialect.type_value_expressions("timestamp(3) with time zone"),
+            vec!["now()", "CURRENT_TIMESTAMP"]
+        );
+        assert_eq!(
+            dialect.type_value_expressions("uuid"),
+            vec!["gen_random_uuid()"]
+        );
+        assert_eq!(dialect.type_value_expressions("date"), vec!["CURRENT_DATE"]);
+        assert_eq!(dialect.type_value_expressions("int4"), vec!["0"]);
+        assert_eq!(
+            dialect.type_value_expressions("bool"),
+            vec!["TRUE", "FALSE"]
+        );
+        assert_eq!(dialect.type_value_expressions("varchar(255)"), vec!["''"]);
+        assert_eq!(dialect.type_value_expressions("numeric(12,2)"), vec!["0"]);
+        assert_eq!(dialect.type_value_expressions("_text"), Vec::<&str>::new());
+        assert_eq!(
+            dialect.type_value_expressions("interval"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            dialect.type_value_expressions("geometry"),
+            Vec::<&str>::new()
+        );
+    }
+
     use super::{
         NUMERIC_SIGN_NAN, NUMERIC_SIGN_NEGATIVE, NUMERIC_SIGN_NEGATIVE_INFINITY,
         NUMERIC_SIGN_POSITIVE, NUMERIC_SIGN_POSITIVE_INFINITY, POSTGRES_DIALECT, PgAnyValue,
@@ -6571,17 +7052,216 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn has_active_query_reports_false_when_nothing_is_running() {
+    fn running_query_id_reports_none_when_nothing_is_running() {
         let marker = RwLock::new(None);
 
-        assert!(!super::has_active_query(&marker).expect("read marker"));
+        assert_eq!(super::running_query_id(&marker).expect("read marker"), None);
     }
 
     #[test]
-    fn has_active_query_reports_true_while_a_query_is_marked() {
-        let marker = RwLock::new(Some(Uuid::new_v4()));
+    fn running_query_id_reports_the_marked_query() {
+        let query_id = Uuid::new_v4();
+        let marker = RwLock::new(Some(query_id));
 
-        assert!(super::has_active_query(&marker).expect("read marker"));
+        assert_eq!(
+            super::running_query_id(&marker).expect("read marker"),
+            Some(query_id)
+        );
+    }
+
+    #[test]
+    fn cancel_state_targets_only_the_query_a_cancel_was_sent_for() {
+        let state = super::CancelState::default();
+        let cancelled_query = Uuid::new_v4();
+        let next_query = Uuid::new_v4();
+
+        assert!(!state.targets(cancelled_query));
+        assert!(!state.owes_rollback());
+
+        let send = state.begin_send(cancelled_query);
+        assert!(state.targets(cancelled_query), "an in-flight cancel counts");
+        assert!(state.owes_rollback(), "an in-flight cancel counts");
+
+        state.finish_send(send, true);
+        assert!(state.targets(cancelled_query));
+        assert!(state.owes_rollback());
+        assert!(
+            !state.targets(next_query),
+            "a cancel of an earlier query must not stop the next one"
+        );
+    }
+
+    #[test]
+    fn cancel_state_forgets_a_failed_send() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let send = state.begin_send(query);
+        state.finish_send(send, false);
+
+        assert!(!state.targets(query));
+        assert!(!state.owes_rollback());
+    }
+
+    #[test]
+    fn cancel_state_keeps_a_sent_cancel_when_an_overlapping_send_fails() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let failing = state.begin_send(query);
+        let succeeding = state.begin_send(query);
+        state.finish_send(succeeding, true);
+        state.finish_send(failing, false);
+
+        assert!(state.targets(query), "the failed send erased the sent one");
+        assert!(
+            state.owes_rollback(),
+            "the failed send erased the obligation"
+        );
+    }
+
+    #[test]
+    fn cancel_state_settle_clears_the_obligation_only() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let send = state.begin_send(query);
+        state.finish_send(send, true);
+        state.settle();
+
+        assert!(!state.owes_rollback());
+        assert!(state.targets(query));
+    }
+
+    #[test]
+    fn cancel_state_owes_nothing_for_a_send_its_statement_outlived() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let send = state.begin_send(query);
+        state.settle();
+        assert!(
+            !state.owes_rollback(),
+            "the statement succeeded while the cancel was being sent"
+        );
+
+        state.finish_send(send, true);
+        assert!(
+            !state.owes_rollback(),
+            "a cancel that reached an idle session must not owe a ROLLBACK"
+        );
+        assert!(state.targets(query));
+    }
+
+    #[test]
+    fn cancel_state_owes_nothing_for_a_cancel_sent_while_its_statement_ran() {
+        let state = super::CancelState::default();
+        let marker = RwLock::new(None);
+        let query_id = Uuid::new_v4();
+        let guard = super::ActiveQueryGuard::activate(&marker, query_id).expect("activate");
+
+        super::cancel_while_running(&marker, &dbflux_core::QueryHandle { id: query_id }, || {
+            let send = state.begin_send(query_id);
+            state.finish_send(send, true);
+            Ok(())
+        })
+        .expect("send");
+        drop(guard);
+        state.settle();
+
+        assert!(
+            !state.owes_rollback(),
+            "the statement succeeded after the cancel, so it aborted nothing"
+        );
+        assert!(
+            super::cancel_while_running(
+                &marker,
+                &dbflux_core::QueryHandle { id: query_id },
+                || { panic!("no cancel may be sent once the marker is cleared") }
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn cancel_state_keeps_a_local_stop_owed_when_the_send_fails() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let send = state.begin_send(query);
+        assert!(state.targets(query));
+        state.owe_rollback();
+        state.finish_send(send, false);
+
+        assert!(
+            state.owes_rollback(),
+            "a batch stopped inside the user's transaction must still be rolled back"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Docker daemon"]
+    fn local_cancel_stop_rolls_back_the_users_block_before_releasing_the_client() {
+        dbflux_test_support::containers::with_postgres_url(|url| {
+            let mut client = postgres::Client::connect(&url, postgres::NoTls)
+                .map_err(|e| DbError::ConnectionFailed(e.to_string().into()))?;
+            let setup = |client: &mut postgres::Client, sql: &str| {
+                client
+                    .batch_execute(sql)
+                    .map_err(|e| DbError::QueryFailed(e.to_string().into()))
+            };
+            setup(&mut client, "CREATE TABLE stopped_batch (id int)")?;
+            setup(&mut client, "BEGIN; INSERT INTO stopped_batch VALUES (1)")?;
+
+            let state = super::CancelState::default();
+            let query_id = Uuid::new_v4();
+            let _in_flight = state.begin_send(query_id);
+            let sql = "INSERT INTO stopped_batch VALUES (2); SELECT 1";
+            let statements = vec![
+                "INSERT INTO stopped_batch VALUES (2)".to_string(),
+                "SELECT 1".to_string(),
+            ];
+
+            let outcome = super::execute_bounded_batch(
+                &mut client,
+                sql,
+                &statements,
+                super::BatchBlock::Explicit,
+                query_id,
+                std::time::Instant::now(),
+                10,
+                &state,
+            );
+            assert!(matches!(outcome, Err(DbError::Cancelled)), "{outcome:?}");
+
+            setup(&mut client, "COMMIT")?;
+            let count: i64 = client
+                .query_one("SELECT count(*) FROM stopped_batch", &[])
+                .map_err(|e| DbError::QueryFailed(e.to_string().into()))?
+                .get(0);
+            assert_eq!(
+                count, 0,
+                "the stopped block was committed instead of rolled back"
+            );
+            Ok::<_, DbError>(())
+        })
+        .expect("live test");
+    }
+
+    #[test]
+    fn cancel_state_owes_for_a_send_started_after_a_settle() {
+        let state = super::CancelState::default();
+        let earlier = Uuid::new_v4();
+        let later = Uuid::new_v4();
+
+        let first = state.begin_send(earlier);
+        state.finish_send(first, true);
+        state.settle();
+
+        let second = state.begin_send(later);
+        state.finish_send(second, true);
+
+        assert!(state.owes_rollback());
     }
 
     #[test]
@@ -6594,6 +7274,127 @@ mod tests {
 
         drop(guard);
         assert_eq!(*marker.read().expect("read marker"), None);
+    }
+
+    #[test]
+    fn cancel_while_running_sends_the_cancel_for_the_running_query() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(Some(query.id));
+        let mut sent = false;
+
+        super::cancel_while_running(&marker, &query, || {
+            sent = true;
+            Ok(())
+        })
+        .expect("cancel");
+
+        assert!(sent);
+    }
+
+    #[test]
+    fn cancel_while_running_sends_nothing_once_the_query_finished() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(None);
+
+        super::cancel_while_running(&marker, &query, || {
+            panic!("no cancel may be sent for a finished query")
+        })
+        .expect("a finished query is not an error");
+    }
+
+    #[test]
+    fn cancel_while_running_never_cancels_the_next_query() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(Some(Uuid::new_v4()));
+
+        super::cancel_while_running(&marker, &query, || {
+            panic!("the cancel would stop the next query")
+        })
+        .expect("a superseded query is not an error");
+
+        assert!(marker.read().expect("read marker").is_some());
+    }
+
+    #[test]
+    fn cancel_while_running_holds_the_marker_until_the_cancel_is_sent() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(Some(query.id));
+
+        super::cancel_while_running(&marker, &query, || {
+            assert!(
+                matches!(marker.try_write(), Err(std::sync::TryLockError::WouldBlock)),
+                "the query must not clear its marker, and so release the connection, mid-cancel"
+            );
+            Ok(())
+        })
+        .expect("cancel");
+
+        assert!(marker.try_write().is_ok());
+    }
+
+    #[test]
+    fn cancel_while_running_returns_the_send_failure() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(Some(query.id));
+
+        let result = super::cancel_while_running(&marker, &query, || {
+            Err(DbError::QueryFailed("unreachable".to_string().into()))
+        });
+
+        assert!(matches!(result, Err(DbError::QueryFailed(_))));
+    }
+
+    #[test]
+    fn recorded_active_query_reports_the_running_query_or_idle() {
+        let query_id = Uuid::new_v4();
+
+        assert!(matches!(
+            super::recorded_active_query(&RwLock::new(Some(query_id))),
+            dbflux_core::ActiveQuery::Running(handle) if handle.id == query_id
+        ));
+        assert!(matches!(
+            super::recorded_active_query(&RwLock::new(None)),
+            dbflux_core::ActiveQuery::Idle
+        ));
+    }
+
+    #[test]
+    fn recorded_active_query_does_not_wait_behind_a_queued_writer() {
+        let marker = std::sync::Arc::new(RwLock::new(Some(Uuid::new_v4())));
+        let reader = marker.read().expect("read marker");
+        let writer = std::thread::spawn({
+            let marker = marker.clone();
+            move || *marker.write().expect("write marker") = None
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let (sender, received) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let marker = marker.clone();
+            move || {
+                sender
+                    .send(super::recorded_active_query(&marker))
+                    .expect("send recorded query")
+            }
+        });
+        let recorded = received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("recorded_active_query must not wait for the marker");
+
+        assert!(!matches!(recorded, dbflux_core::ActiveQuery::Untracked));
+        drop(reader);
+        writer.join().expect("writer");
+    }
+
+    #[test]
+    fn recorded_active_query_does_not_wait_for_a_busy_marker() {
+        let marker = RwLock::new(Some(Uuid::new_v4()));
+        let _writer = marker.write().expect("write marker");
+
+        assert!(matches!(
+            super::recorded_active_query(&marker),
+            dbflux_core::ActiveQuery::Idle
+        ));
     }
 
     fn sparsevec_payload(dimension: i32, indices: &[i32], values: &[f32]) -> Vec<u8> {
@@ -7329,6 +8130,34 @@ mod tests {
             uri,
             "postgresql://test%20user:p%40ss%3Aword@localhost:5432/dbflux"
         );
+    }
+
+    #[test]
+    fn parse_uri_handles_ipv6_hosts_encoded_databases_and_passwords() {
+        let driver = PostgresDriver::new();
+
+        let parsed = driver
+            .parse_uri("postgresql://alice:p%40ss@[::1]:5432/my%20db")
+            .expect("IPv6 URI should parse");
+        assert_eq!(parsed.get("host").map(String::as_str), Some("::1"));
+        assert_eq!(parsed.get("port").map(String::as_str), Some("5432"));
+        assert_eq!(parsed.get("database").map(String::as_str), Some("my db"));
+        assert_eq!(parsed.get("user").map(String::as_str), Some("alice"));
+        assert_eq!(parsed.get("password").map(String::as_str), Some("p@ss"));
+
+        let without_port = driver
+            .parse_uri("postgresql://[2001:db8::7]/app")
+            .expect("IPv6 URI without port should parse");
+        assert_eq!(
+            without_port.get("host").map(String::as_str),
+            Some("2001:db8::7")
+        );
+        assert_eq!(without_port.get("port").map(String::as_str), Some("5432"));
+
+        let mut values = parsed.clone();
+        values.remove("password");
+        let built = driver.build_uri(&values, "p@ss").expect("URI should build");
+        assert_eq!(built, "postgresql://alice:p%40ss@[::1]:5432/my%20db");
     }
 
     #[test]
@@ -8361,6 +9190,232 @@ mod tests {
         );
     }
 
+    #[test]
+    fn postgres_identity_columns_query_names_the_table_and_defaults_the_schema() {
+        let sql = super::postgres_identity_columns_sql(Some("app"), "it's");
+        assert!(
+            sql.contains("n.nspname = 'app' AND c.relname = 'it''s'"),
+            "{sql}"
+        );
+        assert!(sql.contains("a.attidentity = 'a'"));
+    }
+
+    #[test]
+    fn postgres_column_lookups_resolve_an_unqualified_table_through_the_search_path() {
+        for sql in [
+            super::postgres_identity_columns_sql(None, "users"),
+            super::postgres_generated_columns_sql(None, "users"),
+        ] {
+            assert!(
+                sql.contains("a.attrelid = to_regclass('\"users\"')"),
+                "{sql}"
+            );
+            assert!(!sql.contains("current_schema"), "{sql}");
+            assert!(!sql.contains("pg_namespace"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn postgres_column_lookups_quote_hostile_names() {
+        let hostile = "a\"b'c; DROP TABLE x --";
+        let sql = super::postgres_generated_columns_sql(None, hostile);
+        assert!(
+            sql.contains("to_regclass('\"a\"\"b''c; DROP TABLE x --\"')"),
+            "{sql}"
+        );
+
+        let qualified = super::postgres_generated_columns_sql(Some("s'x"), hostile);
+        assert!(
+            qualified.contains("n.nspname = 's''x' AND c.relname = 'a\"b''c; DROP TABLE x --'"),
+            "{qualified}"
+        );
+    }
+
+    #[test]
+    fn postgres_generated_columns_query_selects_stored_and_virtual_generated_columns() {
+        let sql = super::postgres_generated_columns_sql(Some("app"), "users");
+        assert!(sql.contains("a.attgenerated IN ('s', 'v')"), "{sql}");
+        assert!(!sql.contains("attidentity"), "{sql}");
+        assert!(
+            sql.contains("n.nspname = 'app' AND c.relname = 'users'"),
+            "{sql}"
+        );
+        assert!(sql.ends_with("ORDER BY a.attnum"), "{sql}");
+    }
+
+    #[test]
+    fn postgres_sequence_columns_query_selects_every_column_a_sequence_feeds() {
+        let sql = super::postgres_sequence_columns_sql(Some("app"), "it's");
+        assert!(
+            sql.contains(
+                "pg_get_serial_sequence(a.attrelid::regclass::text, a.attname) IS NOT NULL"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("n.nspname = 'app' AND c.relname = 'it''s'"),
+            "{sql}"
+        );
+        assert!(!sql.contains("attidentity"), "{sql}");
+        assert!(sql.ends_with("ORDER BY a.attnum"), "{sql}");
+
+        let unqualified = super::postgres_sequence_columns_sql(None, "users");
+        assert!(
+            unqualified.contains("a.attrelid = to_regclass('\"users\"')"),
+            "{unqualified}"
+        );
+    }
+
+    fn resync(schema: Option<&str>, table: &str, columns: &[&str]) -> Option<String> {
+        use dbflux_core::QueryGenerator;
+
+        let columns: Vec<String> = columns.iter().map(|name| name.to_string()).collect();
+        crate::vector::POSTGRES_QUERY_GENERATOR
+            .script_table_sequence_resync(schema, table, &columns)
+    }
+
+    #[test]
+    fn postgres_sequence_resync_sets_the_sequence_to_the_exported_maximum() {
+        assert_eq!(
+            resync(Some("app"), "users", &["id"]).as_deref(),
+            Some(
+                "SELECT setval(seq.seqrelid, (CASE WHEN seq.seqincrement > 0 THEN LEAST(GREATEST(MAX(src.\"id\"), seq.seqmin), seq.seqmax) ELSE LEAST(GREATEST(MIN(src.\"id\"), seq.seqmin), seq.seqmax) END)::bigint, CASE WHEN seq.seqincrement > 0 THEN MAX(src.\"id\") >= seq.seqmin ELSE MIN(src.\"id\") <= seq.seqmax END) FROM \"app\".\"users\" AS src CROSS JOIN pg_catalog.pg_sequence AS seq WHERE seq.seqrelid = pg_get_serial_sequence('\"app\".\"users\"', 'id')::regclass GROUP BY seq.seqrelid, seq.seqincrement, seq.seqmin, seq.seqmax;"
+            )
+        );
+        assert_eq!(
+            resync(None, "users", &["id"]).as_deref(),
+            Some(
+                "SELECT setval(seq.seqrelid, (CASE WHEN seq.seqincrement > 0 THEN LEAST(GREATEST(MAX(src.\"id\"), seq.seqmin), seq.seqmax) ELSE LEAST(GREATEST(MIN(src.\"id\"), seq.seqmin), seq.seqmax) END)::bigint, CASE WHEN seq.seqincrement > 0 THEN MAX(src.\"id\") >= seq.seqmin ELSE MIN(src.\"id\") <= seq.seqmax END) FROM \"users\" AS src CROSS JOIN pg_catalog.pg_sequence AS seq WHERE seq.seqrelid = pg_get_serial_sequence('\"users\"', 'id')::regclass GROUP BY seq.seqrelid, seq.seqincrement, seq.seqmin, seq.seqmax;"
+            )
+        );
+    }
+
+    #[test]
+    fn postgres_sequence_resync_writes_one_statement_per_column() {
+        let text = resync(Some("app"), "users", &["id", "ticket"]).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].contains("'id'") && lines[0].contains("MAX(src.\"id\")"),
+            "{text}"
+        );
+        assert!(
+            lines[1].contains("'ticket'") && lines[1].contains("MAX(src.\"ticket\")"),
+            "{text}"
+        );
+        assert!(lines.iter().all(|line| line.ends_with(';')), "{text}");
+    }
+
+    #[test]
+    fn postgres_sequence_resync_quotes_hostile_names() {
+        let text = resync(Some("s\"x'y"), "t\"a'b", &["c\"d'e"]).unwrap();
+
+        assert_eq!(
+            text,
+            "SELECT setval(seq.seqrelid, (CASE WHEN seq.seqincrement > 0 THEN LEAST(GREATEST(MAX(src.\"c\"\"d'e\"), seq.seqmin), seq.seqmax) ELSE LEAST(GREATEST(MIN(src.\"c\"\"d'e\"), seq.seqmin), seq.seqmax) END)::bigint, CASE WHEN seq.seqincrement > 0 THEN MAX(src.\"c\"\"d'e\") >= seq.seqmin ELSE MIN(src.\"c\"\"d'e\") <= seq.seqmax END) FROM \"s\"\"x'y\".\"t\"\"a'b\" AS src CROSS JOIN pg_catalog.pg_sequence AS seq WHERE seq.seqrelid = pg_get_serial_sequence('\"s\"\"x''y\".\"t\"\"a''b\"', 'c\"d''e')::regclass GROUP BY seq.seqrelid, seq.seqincrement, seq.seqmin, seq.seqmax;"
+        );
+    }
+
+    /// The clamped value is cast to `bigint`, because a sequence owned by a
+    /// `numeric` column would otherwise hand `setval` a `numeric`.
+    #[test]
+    fn postgres_sequence_resync_casts_the_value_to_bigint() {
+        let text = resync(Some("app"), "users", &["id"]).unwrap();
+
+        assert!(text.contains("END)::bigint, CASE"), "{text}");
+    }
+
+    /// A restored value outside the sequence's bounds is clamped to them, and
+    /// `is_called` is false when every value lies outside the near bound, so
+    /// `setval` never rejects the script and the next value is valid.
+    #[test]
+    fn postgres_sequence_resync_keeps_the_value_within_the_sequence_bounds() {
+        let text = resync(Some("app"), "users", &["id"]).unwrap();
+
+        assert!(
+            text.contains("LEAST(GREATEST(MAX(src.\"id\"), seq.seqmin), seq.seqmax)"),
+            "{text}"
+        );
+        assert!(text.contains("MAX(src.\"id\") >= seq.seqmin"), "{text}");
+        assert!(
+            text.contains("LEAST(GREATEST(MIN(src.\"id\"), seq.seqmin), seq.seqmax)"),
+            "{text}"
+        );
+        assert!(text.contains("MIN(src.\"id\") <= seq.seqmax"), "{text}");
+    }
+
+    /// A descending sequence continues below the smallest restored value, so
+    /// the resync takes `MIN` when the increment is negative.
+    #[test]
+    fn postgres_sequence_resync_follows_the_increment_direction() {
+        let text = resync(Some("app"), "users", &["id"]).unwrap();
+
+        assert!(
+            text.contains(
+                "CASE WHEN seq.seqincrement > 0 THEN LEAST(GREATEST(MAX(src.\"id\"), seq.seqmin), seq.seqmax) ELSE LEAST(GREATEST(MIN(src.\"id\"), seq.seqmin), seq.seqmax) END"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("CROSS JOIN pg_catalog.pg_sequence AS seq"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn postgres_sequence_resync_is_absent_without_sequence_columns() {
+        assert_eq!(resync(Some("app"), "users", &[]), None);
+    }
+
+    #[test]
+    fn postgres_script_insert_overrides_system_values_only_for_identity_columns() {
+        use dbflux_core::QueryGenerator;
+
+        let generator = &crate::vector::POSTGRES_QUERY_GENERATOR;
+        let columns = vec!["id".to_string(), "name".to_string()];
+        let owned_rows = [
+            vec![
+                dbflux_core::Value::Int(1),
+                dbflux_core::Value::Text("a".into()),
+            ],
+            vec![
+                dbflux_core::Value::Int(2),
+                dbflux_core::Value::Text("b".into()),
+            ],
+        ];
+        let rows: Vec<&[dbflux_core::Value]> = owned_rows.iter().map(|r| r.as_slice()).collect();
+        let identity = vec!["id".to_string()];
+
+        let script = generator
+            .generate_bulk_insert_for_script(Some("app"), "users", &columns, &[], &identity, &rows)
+            .unwrap()
+            .expect("postgres renders script inserts");
+        assert_eq!(
+            script.text,
+            "INSERT INTO \"app\".\"users\" (\"id\", \"name\") OVERRIDING SYSTEM VALUE VALUES (1, 'a'), (2, 'b')"
+        );
+
+        let without_identity = generator
+            .generate_bulk_insert_for_script(Some("app"), "users", &columns, &[], &[], &rows)
+            .unwrap()
+            .expect("postgres renders script inserts");
+        assert_eq!(
+            without_identity.text,
+            "INSERT INTO \"app\".\"users\" (\"id\", \"name\") VALUES (1, 'a'), (2, 'b')"
+        );
+
+        let import_insert = generator
+            .generate_bulk_insert(Some("app"), "users", &columns, &[], &rows)
+            .unwrap()
+            .expect("postgres renders bulk inserts");
+        assert_eq!(import_insert.text, without_identity.text);
+        assert_eq!(
+            generator.script_table_prologue(Some("app"), "users", &identity),
+            None
+        );
+    }
+
     /// JD-C2 regression (bulk route): a `text[]` column's `Value::Array` must
     /// emit `ARRAY[...]::text[]` when the generator is given the column's
     /// type, not the untyped `'...'::jsonb` fallback.
@@ -8409,6 +9464,7 @@ mod tests {
                     Value::Text("b".to_string()),
                 ]),
                 type_name: Some("text[]".to_string()),
+                expression: None,
             }],
         );
 
@@ -8420,6 +9476,27 @@ mod tests {
             "INSERT INTO \"t\" (\"tags\") VALUES (ARRAY['a', 'b']::text[])"
         );
         assert!(!sql.contains("::jsonb"));
+    }
+
+    #[test]
+    fn postgres_build_insert_writes_a_uuid_expression_unquoted() {
+        let insert = RowInsert::with_typed_assignments(
+            "t".to_string(),
+            None,
+            vec![
+                ColumnAssignment::expression("id", "gen_random_uuid()").with_type_opt(None),
+                ColumnAssignment::typed("name", Value::Text("x".to_string()), "text"),
+            ],
+        );
+
+        let sql = SqlQueryBuilder::new(&POSTGRES_DIALECT)
+            .build_insert(&insert, true)
+            .unwrap();
+
+        assert_eq!(
+            sql,
+            "INSERT INTO \"t\" (\"id\", \"name\") VALUES (gen_random_uuid(), 'x') RETURNING *"
+        );
     }
 
     #[test]
@@ -8436,12 +9513,14 @@ mod tests {
                     type_name: Some("integer".to_string()),
                     nullable: false,
                     is_primary_key: true,
+                    kind: dbflux_core::ColumnKind::Unknown,
                 },
                 dbflux_core::TransferColumn {
                     name: "name".to_string(),
                     type_name: Some("text".to_string()),
                     nullable: true,
                     is_primary_key: false,
+                    kind: dbflux_core::ColumnKind::Unknown,
                 },
             ],
             if_not_exists: false,

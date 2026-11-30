@@ -322,7 +322,8 @@ crates/
         form_nav.rs         # FormGridNav<F> generic 2D grid navigation
         form_section.rs     # FormSection trait for keyboard navigation
         section_trait.rs    # SettingsSection trait
-        general.rs          # General settings (theme, safety toggles)
+        general.rs          # General settings (safety toggles, startup, refresh)
+        appearance_section.rs # Appearance page (theme, density, language, fonts)
         keybindings.rs      # Keybindings settings section
         auth_profiles_section.rs # Dynamic auth profile CRUD by provider form definition
         proxies.rs          # Proxy CRUD form with FormGridNav
@@ -583,10 +584,14 @@ crates/
       audit.rs              # AuditRepository with AuditEventDto
       *.rs                  # Other domain repositories
     src/legacy.rs           # JSON-to-SQLite import
+  dbflux_diagram/           # Domain-free diagram geometry (no GPUI)
+    src/layout/             # layered_left_right / compact_grid / radial over LayoutNode + LayoutEdge (edge weight)
+    src/routing.rs          # route_edge: axis-aligned edge routes between node rectangles
+    src/navigation/         # next_in_direction / spatial_order: keyboard selection between nodes
   dbflux_schema_viz/        # Schema visualization
     src/lib.rs              # Re-exports: graph, layout, dbml, sql modules, DbmlScope, SqlScope
     src/graph.rs            # SchemaGraph, TableNode, FkEdge
-    src/layout.rs           # Layout algorithms: LeftRight, Snowflake, Compact
+    src/layout.rs           # Table sizing + LeftRight, Snowflake, Compact, placed by dbflux_diagram
     src/dbml.rs             # DBML export (3 scopes: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL export: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (same 3 scopes)
   dbflux_test_support/       # Docker containers and fixtures for integration tests
@@ -960,9 +965,19 @@ consultas de documentos guardadas usan la migración
   `ConsoleDocument` (`console_document/`, `DocumentKey::Console`) la aloja en su
   propia pestaña, que se abre desde el menú de una base de datos en la barra
   lateral.
+- **Diagram canvas**: `crates/dbflux_diagram/` contiene la geometría sin dominio
+  (layouts en capas, en cuadrícula compacta y radial sobre nodos con tamaño y
+  aristas ponderadas, enrutado ortogonal de aristas, navegación espacial con el
+  teclado) y `crates/dbflux_components/src/diagram/` el lienzo GPUI construido
+  sobre ella (matemática de viewport para pan/zoom/ajuste, cuadrícula de puntos y
+  superficie transformada, aristas dibujadas con un grosor, tarjeta de nodo con
+  ranuras de encabezado/cuerpo/pie). El contenido de los nodos y los manejadores
+  de eventos los aporta el consumidor; hoy el consumidor es el diagrama de
+  esquema.
 - **Schema visualization**: `crates/dbflux_schema_viz/` provee `SchemaGraph`
   (nodos de tabla y aristas de clave foránea), algoritmos de layout (LeftRight,
-  Snowflake, Compact), exportación a DBML y
+  Snowflake, Compact) que dimensionan las tablas y delegan la colocación en
+  `dbflux_diagram`, exportación a DBML y
   exportación de DDL SQL. Se accede desde `SchemaVizDocument` en
   `crates/dbflux_ui_document/src/schema_viz/mod.rs`, con menús desplegables en
   la barra (Layout, Export), avisos toast, eventos de auditoría y carga
@@ -1064,9 +1079,9 @@ metrics e inspectors) y `docs/CHARTS.md` para el chart engine.
   (colecciones o mediciones) o es un keyspace. El sidebar
   (`tree_builder/object_folder.rs`) construye el contenido de cada base de datos a
   partir de esa descripción, y su menú contextual lee las facetas del objeto y el
-  mismo layout. El único chequeo de categoría que queda en el árbol es la lista
-  de buckets de una conexión de almacenamiento de objetos, que se obtiene por su
-  propio camino en lugar de leerse de un snapshot.
+  mismo layout. Los tipos de objeto que un driver muestra en la raíz de la
+  conexión, como los buckets de S3, no están en el snapshot; vienen de las
+  secciones raíz del driver (ver Sistema de drivers).
 - `dbflux_ui_base::object_tree` proporciona una jerarquía genérica de carga
   diferida con un coordinador por `AppStateEntity`. Los límites de core/app
   delimitan la aplicación por sesión y slot de conexión de destino; los adaptadores del
@@ -1164,6 +1179,42 @@ metrics e inspectors) y `docs/CHARTS.md` para el chart engine.
     `CollectionPresentation::ObjectBrowser` y `PaneHandle::status_segments()`
     permiten que la UI abra y decore documents de object-storage sin bifurcar
     según driver ID.
+  - `RootSectionSource` (`crates/dbflux_core/src/connection/root_section/mod.rs`),
+    alcanzado vía `Connection::root_section_source()` y habilitado por
+    `DriverCapabilities::ROOT_SECTIONS`, declara los tipos de objeto que se
+    muestran en la raíz de una conexión en el sidebar. Cada `RootSectionDef`
+    lleva un id estable, una etiqueta, una etiqueta para el estado vacío, una
+    `RootSectionPresentation` opcional para la carpeta, la
+    `RootItemPresentation` en la que se abren sus items, si activar la fila de
+    la conexión abre la sección, y sus acciones por item. `list_items` devuelve
+    `RootSectionPage`s de `RootSectionItem`s con un `next_page_token`. Los ids
+    de nodo `SchemaNodeId::RootSection`, `RootSectionItem` y
+    `RootSectionLoadMore` llevan el id de la sección, así que un tipo de objeto
+    nuevo no necesita una variante de `SchemaNodeKind`. Un único renderer
+    genérico (`crates/dbflux_ui_sidebar/src/root_sections/`) construye las
+    carpetas, cachea los listados por perfil y carga más páginas bajo demanda.
+    Una obtención fallida de las declaraciones o de la primera página muestra
+    una fila para reintentar y nunca se guarda como vacía. Un id de sección no
+    puede contener `|`, porque los ids de nodo lo incluyen; el sidebar rechaza
+    e informa esa declaración. Una sección cuya presentación de carpeta o de
+    item necesita `Connection::object_store_api` se oculta en una conexión que
+    no lo tiene. El workspace enruta la activación según la presentación declarada
+    (`ObjectContainerTable` abre la tabla de contenedores, `ObjectBrowser` el
+    explorador de objetos). Las etiquetas son `LocalizedText`: una clave
+    opcional del catálogo i18n del host más un fallback en inglés obligatorio,
+    resueltos con `dbflux_i18n::try_translate`. Cada `RootSectionAction` lleva
+    una `ExecutionClassification`: `Destructive`, `Admin` y `AdminDestructive`
+    piden confirmación, y cada ejecución, exitosa o no, registra una fila de
+    auditoría `Governance`. Una acción solo se ejecuta en la conexión en la que
+    se solicitó, y la `MutationPolicy` del perfil controla toda acción por
+    encima de `Read`: `ReadOnly` la rechaza, y también `ApprovalRequired`
+    mientras el flujo de aprobación no cubra estas acciones. Una acción exitosa
+    vuelve a listar la sección y recarga el documento abierto que la muestra.
+    Los drivers externos alcanzan el seam por driver
+    RPC 1.9 (`RootSections`, `RootSectionItems`, `ExecuteRootSectionAction`).
+    S3 es la implementación de referencia: una sección `buckets` cuyos items se
+    abren en el explorador de objetos, con una acción Delete bucket clasificada
+    `AdminDestructive`.
   - `TableViewFeatures` (`crates/dbflux_core/src/data/column_profile.rs`),
     informado por `Connection::table_view_features()`, habilita las vistas
     Columnas y Particiones de una tabla, la estimación de lectura, el perfil de
@@ -1272,9 +1323,40 @@ metrics e inspectors) y `docs/CHARTS.md` para el chart engine.
   `crates/dbflux_ui_windows/src/connection_manager/hooks_tab.rs` para los
   bindings de fase por profile.
 
+### Background Tasks
+
+`TaskManager` (`crates/dbflux_core/src/core/task/`) es el único dueño de toda operación cancelable o de larga duración: queries, etapas y hooks de conexión, cargas de esquema, drops, exports y pruebas de conexión. El panel de tareas y la barra de estado solo leen sus snapshots; no agregues un conjunto paralelo de "esto está corriendo" ni un token de cancelación aparte.
+
+- **Inicio**: se arma un `TaskRequest` (tipo, descripción, `TaskTarget` opcional y `target_label` para una conexión aún no guardada) y se inicia. `start_handle` devuelve un `TaskHandle` con el id de la tarea y el `CancelToken` que consulta el worker.
+- **Reclamo de destino**: una solicitud creada con `claims_target()` es dueña de su destino mientras está `Running` o `Cancelling` (una conexión es dueña de la conexión, un cambio o refresco de base de datos es dueño de la base). `try_start` rechaza una segunda tarea que reclame ese destino sea cual sea su tipo, y `TaskManager::is_target_claimed` es lo que leen los indicadores de carga de la barra lateral y las guardas de reintento. No existe un conjunto aparte de operaciones pendientes: una tarea con cancelación solicitada que aún no se detuvo mantiene reclamado el destino, y un DROP se rechaza mientras haya otro para el mismo destino en curso.
+- **Dedup y reemplazo**: `try_start` rechaza con `TaskBusy` cuando hay en curso una tarea del mismo grupo de tipo (todas las fases de hook son un grupo) para el mismo target, de forma atómica con el registro. Un `supersede_key` en cambio cancela la tarea anterior con esa clave. Una tarea `TestConnection` es interactiva y, como las queries y los exports, no cuenta para el tope de tareas en segundo plano.
+- **Política de cancelación**: `CancelPolicy::Immediate` deja la tarea en `Cancelled` en cuanto se pide cancelar. `CancelPolicy::WorkerAcknowledged` la pasa a `Cancelling`, y solo el `acknowledge_cancelled` del worker la deja en `Cancelled`.
+- **Cancel hook**: un `CancelHook` opcional se ejecuta dentro de `request_cancel` (no debe bloquear) y devuelve un `CancelOutcome`: `Stopped` (el trabajo ya se detuvo), `Requested` (se pidió detenerlo; el worker confirma) o `NotSupported { reason }` (la tarea sigue `Running` y el panel muestra el motivo, como con un driver que no puede cancelar un comando en ejecución).
+- **Punto de no retorno**: un worker llama a `enter_point_of_no_return(id, reason)` justo antes de un paso que no puede deshacer, como enviar DDL. Desde ahí se rechaza la cancelación, y el panel la deshabilita y muestra el motivo.
+- **Etapas**: un `TaskRequest` con `parent` registra una tarea hija; `pending()` la registra como `Pending` hasta `activate`. Cancelar el padre cancela a sus hijas, y las que nunca empezaron terminan como `Skipped`, que se muestra como "No iniciada".
+- **Ejecuciones MCP**: mientras la ventana está abierta, el proceso independiente `dbflux mcp` registra cada llamada a una tool en ejecución por app control (`crates/dbflux_ui/src/ipc_server/mcp_executions/`). El bucle IPC posee una tarea `TaskKind::McpTool` por llamada (`MCP · select_data`), y su cancel hook pide al proceso que detenga la llamada. La fila muestra `Cancelling` desde la solicitud hasta que el proceso informa qué logró la cancelación, incluso para una llamada que se negará a detener: una cancelación que rechaza —una conexión que comparten todas las peticiones, una llamada después de su punto de no retorno o una solicitud que no pudo entregar— devuelve la fila a `Running` con ese motivo mientras la llamada sigue en ejecución, y `Cancelled` es solo para una llamada que el proceso informa que terminó antes de enviar nada. Una llamada cuyos polls dejan de llegar se marca como fallida con ese motivo, en vez de quedar listada como en ejecución. El registro es best effort: la fila aparece solo cuando la ventana abierta acepta el registro, y una llamada lo bastante corta como para terminar antes de que llegue su registro no tiene fila; la llamada se ejecuta igual en ambos casos.
+- **Regla**: con `WorkerAcknowledged`, una tarea figura como `Cancelled` solo cuando su trabajo se detuvo; mientras el trabajo pueda seguir corriendo, el estado es `Cancelling` o `Running` con un motivo, nunca `Cancelled`. `Immediate` es la política heredada: figura como `Cancelled` al instante y no confirma que el trabajo se detuvo, así que se usa solo donde el trabajo se descarta o nadie lo observa, o en tareas aún no migradas a `WorkerAcknowledged`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: stage registered with pending()
+    [*] --> Running: start / try_start
+    Pending --> Running: activate
+    Pending --> Skipped: parent cancelled
+    Running --> Completed
+    Running --> Failed
+    Running --> Cancelled: Immediate, or hook reports Stopped
+    Running --> Cancelling: WorkerAcknowledged, or hook reports Requested
+    Running --> Running: NotSupported or point of no return (cancel refused with a reason)
+    Cancelling --> Running: the work refuses the cancel, with the reason
+    Cancelling --> Cancelled: worker acknowledges
+    Cancelling --> Completed: work finished anyway
+    Cancelling --> Failed
+```
+
 ### Ventana de Settings
 
-- Settings se organiza en las siguientes secciones: General, Keybindings, Auth
+- Settings se organiza en las siguientes secciones: General, Appearance, Keybindings, Auth
   Profiles, Proxies, SSH Tunnels, Services, Hooks, Drivers, Audit y About. Las
   secciones de MCP (trusted clients, roles, policies) están gated bajo la
   feature `mcp`.
@@ -1575,8 +1657,13 @@ flujo de release/nightly en sí está documentado en `docs/RELEASE.md`.
   - CRUD completo desde la UI: upload, delete recursivo con confirmación por
     escritura, creación de folder/bucket con degradación graceful por endpoint,
     rename (copy-then-delete), URLs presignadas
-  - Cada mutation se audita bajo `EventCategory::ObjectStorage`; las
-    credenciales y URLs presignadas nunca se registran ni persisten
+  - Cada mutation hecha desde la tabla de buckets o el explorador de objetos
+    se audita bajo `EventCategory::ObjectStorage` cuando la auditoría está
+    activada; si la escritura de auditoría falla, se registra una advertencia
+    y la mutation se mantiene, sin registro alternativo; la acción Delete bucket del
+    sidebar es una acción de root section y se audita bajo
+    `EventCategory::Governance`. Las credenciales y URLs presignadas nunca se
+    registran ni persisten
 - **AWS Secrets**: `crates/dbflux_driver_aws_secrets/` — driver
   `aws-sdk-secretsmanager` + `aws-sdk-ssm` (`DatabaseCategory::SecretStore`):
   - Expone dos almacenes con `Connection::secret_stores()` y el seam neutral al
@@ -1617,7 +1704,10 @@ flujo de release/nightly en sí está documentado en `docs/RELEASE.md`.
   módulo (`binary.rs`, `csv.rs`, `json.rs`, `text.rs`). La disponibilidad del
   file-dialog se sondea en runtime vía
   `dbflux_ui_base/src/file_dialog.rs::is_native_file_dialog_available()` (en
-  Linux: verifica `PATH` en busca de `xdg-desktop-portal`, `zenity`, `kdialog`);
+  Linux: el portal XDG cuenta solo si existe el archivo de servicio de sesión
+  D-Bus de `org.freedesktop.portal.Desktop` y un backend instalado declara
+  `org.freedesktop.impl.portal.FileChooser`; si no, busca `zenity` / `kdialog`
+  en `PATH`);
   cuando no hay backend disponible, los exports caen a `fallback_export_dir()`
   (`~/.local/share/dbflux/exports/`) con deconfliction vía `unique_path_in()`.
   También hay disponible un path de export por clipboard como target

@@ -384,14 +384,14 @@ pub(crate) fn post_disconnect_hook_cancelled_task_label() -> String {
 
 /// Translated toast shown when a connect/disconnect request is rejected
 /// because an operation is already pending for the same profile.
-pub(crate) fn connection_already_pending_toast_label() -> String {
-    dbflux_i18n::t!("sidebar.toast.connection_already_pending")
+/// Translated toast shown when a DROP is refused because other work on the
+/// same connection and database is still in flight.
+pub(crate) fn drop_target_busy_toast_label() -> String {
+    dbflux_i18n::t!("sidebar.toast.drop_target_busy")
 }
 
-/// Translated toast shown when a pending-operation slot was claimed by
-/// another thread between the check and the reservation.
-pub(crate) fn operation_started_elsewhere_toast_label() -> String {
-    dbflux_i18n::t!("sidebar.toast.operation_started_elsewhere")
+pub(crate) fn connection_already_pending_toast_label() -> String {
+    dbflux_i18n::t!("sidebar.toast.connection_already_pending")
 }
 
 /// Translated toast shown when the background task limit blocks a new
@@ -686,15 +686,23 @@ pub(crate) fn routines_load_failed_label(error: &str) -> String {
     dbflux_i18n::t!("sidebar.toast.load_failed.routines", error = error)
 }
 
-/// Translated task-panel label for a background bucket listing, e.g.
-/// `"Listing buckets: prod-db"`.
-pub(crate) fn listing_buckets_task_label(name: &str) -> String {
-    dbflux_i18n::t!("sidebar.task.listing_buckets", name = name)
+/// Translated task-panel label for a background listing of a driver-declared
+/// root section, e.g. `"Listing Buckets: prod-s3"`.
+pub(crate) fn listing_root_section_task_label(section: &str, name: &str) -> String {
+    dbflux_i18n::t!(
+        "sidebar.task.listing_root_section",
+        section = section,
+        name = name
+    )
 }
 
-/// Translated task-failure detail reported when listing buckets fails.
-pub(crate) fn list_buckets_failed_label(error: &str) -> String {
-    dbflux_i18n::t!("sidebar.toast.list_buckets_failed", error = error)
+/// Translated task-failure detail reported when listing a root section fails.
+pub(crate) fn list_root_section_failed_label(section: &str, error: &str) -> String {
+    dbflux_i18n::t!(
+        "sidebar.toast.list_root_section_failed",
+        section = section,
+        error = error
+    )
 }
 
 /// Translated task-panel label for a background listing of a secret store's
@@ -766,6 +774,40 @@ pub(crate) fn prepare_schema_object_refresh_failed_label() -> String {
 /// Translated toast reported when a schema-object refresh fails.
 pub(crate) fn refresh_schema_object_failed_label(error: &str) -> String {
     dbflux_i18n::t!("sidebar.toast.refresh_schema_object_failed", error = error)
+}
+
+/// Translated name of a connect stage's child task in the tasks panel.
+/// `auth_provider` names the provider of the authentication stage.
+pub(crate) fn connect_stage_label(
+    stage: crate::operations::ConnectStage,
+    auth_provider: Option<&str>,
+) -> String {
+    use crate::operations::ConnectStage;
+
+    match stage {
+        ConnectStage::PreConnectHooks => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.pre_connect_hooks")
+        }
+        ConnectStage::Authenticating => dbflux_i18n::t!(
+            "sidebar.task.pipeline.step.authenticating",
+            provider = auth_provider.unwrap_or_default()
+        ),
+        ConnectStage::ResolvingValues => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.resolving_values")
+        }
+        ConnectStage::OpeningAccess => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.opening_access")
+        }
+        ConnectStage::ConnectingDriver => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.connecting")
+        }
+        ConnectStage::FetchingSchema => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.fetching_schema")
+        }
+        ConnectStage::PostConnectHooks => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.post_connect_hooks")
+        }
+    }
 }
 
 /// Translated task-panel label for the current pipeline stage, shown as a
@@ -871,6 +913,22 @@ mod tests {
             let label = super::container_folder_label(category, 3);
             assert_eq!(label, format!("{} (3)", category.container_name()));
         }
+    }
+
+    /// A DROP refused because its database is busy explains why, in every
+    /// shipped locale, instead of being ignored.
+    #[test]
+    fn drop_target_busy_toast_resolves_in_every_locale() {
+        let key = "sidebar.toast.drop_target_busy";
+        for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
+            let value = dbflux_i18n::t!(key, locale = locale);
+            assert_ne!(value, key, "missing translation for {locale}.{key}");
+            assert_ne!(value, format!("{locale}.{key}"));
+        }
+        assert_eq!(
+            super::drop_target_busy_toast_label(),
+            dbflux_i18n::t!("sidebar.toast.drop_target_busy")
+        );
     }
 
     #[test]
@@ -1268,7 +1326,7 @@ mod tests {
         );
     }
 
-    const D1A_KEYS: [&str; 18] = [
+    const D1A_KEYS: [&str; 17] = [
         "sidebar.task.connecting",
         "sidebar.task.disconnecting",
         "sidebar.task.connection_hook_cancelled",
@@ -1276,7 +1334,6 @@ mod tests {
         "sidebar.task.disconnect_hook_cancelled",
         "sidebar.task.post_disconnect_hook_cancelled",
         "sidebar.toast.connection_already_pending",
-        "sidebar.toast.operation_started_elsewhere",
         "sidebar.toast.background_task_limit",
         "sidebar.toast.connection_cancelled_by_hook",
         "sidebar.toast.connection_cancelled_by_post_connect_hook",
@@ -1856,7 +1913,7 @@ mod tests {
         );
     }
 
-    const E1_KEYS: [&str; 24] = [
+    const E1_KEYS: [&str; 37] = [
         "sidebar.error.cannot_load_schema_types",
         "sidebar.error.cannot_load_schema_indexes",
         "sidebar.error.cannot_load_schema_foreign_keys",
@@ -1865,8 +1922,21 @@ mod tests {
         "sidebar.toast.load_failed.indexes",
         "sidebar.toast.load_failed.foreign_keys",
         "sidebar.toast.load_failed.routines",
-        "sidebar.task.listing_buckets",
-        "sidebar.toast.list_buckets_failed",
+        "sidebar.task.listing_root_section",
+        "sidebar.toast.list_root_section_failed",
+        "sidebar.toast.root_section_action_failed",
+        "sidebar.toast.root_section_action_audit_failed",
+        "sidebar.toast.root_section_action_connection_changed",
+        "sidebar.toast.root_section_action_refused.read_only",
+        "sidebar.toast.root_section_action_refused.read_only_profile",
+        "sidebar.toast.root_section_action_refused.read_only_server",
+        "sidebar.toast.root_section_action_refused.approval_unavailable",
+        "sidebar.toast.root_section_invalid_id",
+        "sidebar.tree.status.error_retry",
+        "sidebar.tree.status.load_more",
+        "sidebar.root_section.confirm_message",
+        "sidebar.root_section.action.delete_bucket",
+        "sidebar.root_section.action.delete_bucket_description",
         "sidebar.task.listing_secret_paths",
         "sidebar.toast.list_secret_paths_failed",
         "sidebar.toast.code_generation_failed",
@@ -1941,14 +2011,10 @@ mod tests {
     }
 
     #[test]
-    fn listing_buckets_task_label_includes_the_profile_name() {
-        let label = super::listing_buckets_task_label("prod-db");
+    fn listing_root_section_task_label_includes_the_section_and_profile_name() {
+        let label = super::listing_root_section_task_label("Buckets", "prod-db");
 
-        assert!(label.contains("prod-db"));
-        assert_eq!(
-            label,
-            dbflux_i18n::t!("sidebar.task.listing_buckets", name = "prod-db")
-        );
+        assert_eq!(label, "Listing Buckets: prod-db");
     }
 
     #[test]

@@ -824,6 +824,12 @@ impl SourceTargetPhase {
     /// re-evaluate its advance guard — freshly settled payloads can turn
     /// seeded checks into resolvable tables (or reveal them as ghosts).
     fn on_object_tree_event(&mut self, event: &ObjectTreeEvent, cx: &mut Context<Self>) {
+        if matches!(event.outcome, ObjectTreeOutcome::WorkerReturned) {
+            // An abandoned attempt's worker returning changes no state: it
+            // applies no result and records no outcome, so neither picker has
+            // anything to re-project.
+            return;
+        }
         self.rebuild_side(TreeSide::Source, cx);
         self.rebuild_side(TreeSide::Target, cx);
 
@@ -1175,7 +1181,7 @@ impl SourceTargetPhase {
             .when(is_checkable, |parent| {
                 parent.child(checkbox_glyph(is_checked, theme))
             })
-            .when_some(row.icon, |parent, icon| {
+            .when_some(row.icon.clone(), |parent, icon| {
                 parent.child(Icon::new(icon).small().color(icon_color))
             })
             .child(Text::body(row.label.to_string()).color(text_color));

@@ -472,6 +472,15 @@ pub struct QuitConfirmed;
 impl EventEmitter<QuitConfirmed> for Workspace {}
 
 impl Workspace {
+    /// The state this workspace drives.
+    ///
+    /// The app-control server starts its work from here: the telemetry owner it
+    /// is handed counts usage, while the tasks panel it feeds belongs to this
+    /// window's own state.
+    pub(crate) fn app_state(&self) -> &Entity<AppStateEntity> {
+        &self.app_state
+    }
+
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -1038,6 +1047,9 @@ impl Workspace {
                     let _ = window;
                     this.open_auth_profiles_settings(cx);
                 }
+                LoginModalEvent::PipelineLoginCancelled => {
+                    this.cancel_pipeline_for_dismissed_login(cx);
+                }
             },
         )
         .detach();
@@ -1254,10 +1266,17 @@ impl Workspace {
                     }
                 }
                 SidebarEvent::PipelineStarted {
+                    profile_id,
                     profile_name,
                     watcher,
                 } => {
-                    this.start_pipeline_progress(profile_name.clone(), watcher.clone(), window, cx);
+                    this.start_pipeline_progress(
+                        *profile_id,
+                        profile_name.clone(),
+                        watcher.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 SidebarEvent::RequestDeleteConnection {
                     connection_name,
@@ -2631,12 +2650,14 @@ impl Workspace {
 
     fn start_pipeline_progress(
         &mut self,
+        profile_id: uuid::Uuid,
         profile_name: String,
         watcher: dbflux_core::StateWatcher,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let progress = cx.new(|cx| pipeline::PipelineProgress::new(profile_name, watcher, cx));
+        let progress =
+            cx.new(|cx| pipeline::PipelineProgress::new(profile_id, profile_name, watcher, cx));
 
         let pipeline_profile_name = progress.read(cx).profile_name().to_string();
 
@@ -2701,6 +2722,26 @@ impl Workspace {
 
         self.pipeline_progress = Some(progress);
         self._pipeline_subscription = Some(subscription);
+        cx.notify();
+    }
+
+    /// Cancels the connection whose sign-in the user dismissed, the same way
+    /// cancelling its task from the background tasks panel does, so nothing
+    /// after the sign-in keeps running. The progress subscription is dropped
+    /// at once so a verification URL already in flight cannot reopen the
+    /// dialog before the pipeline observes the cancellation.
+    fn cancel_pipeline_for_dismissed_login(&mut self, cx: &mut Context<Self>) {
+        let Some(progress) = self.pipeline_progress.take() else {
+            return;
+        };
+        self._pipeline_subscription = None;
+
+        let profile_id = progress.read(cx).profile_id();
+        self.app_state.update(cx, |state, cx| {
+            state.cancel_running_connect_tasks_for_profile(profile_id);
+            cx.emit(AppStateChanged);
+        });
+
         cx.notify();
     }
 

@@ -51,7 +51,7 @@ enum FilterBackend {
     Mongo,
 }
 
-/// Gap kept between the context menu and the panel edge.
+/// Gap kept between the context menu and the window edge.
 const CONTEXT_MENU_EDGE_GAP: Pixels = Spacing::XS;
 
 /// Width of the cell context menu (AppByzMenu).
@@ -61,34 +61,37 @@ const CONTEXT_MENU_WIDTH: Pixels = px(270.0);
 /// operator inline.
 const COLUMN_HEADER_MENU_WIDTH: Pixels = px(300.0);
 
-/// Keep the root panel of the menu inside the panel that hosts it.
+/// Keep the root panel of the menu inside the window.
 ///
-/// The click stays the anchor: the menu is shifted left when it would run
-/// past the right edge and up when it would run past the bottom, and never
-/// past the top-left gap. Where a flyout goes beside its parent panel is
-/// Bolt's flyout placement, which flips and clamps it against the viewport.
-/// A panel that has not been measured yet reports a zero size;
-/// clamping against it would pin every menu into the corner, so an unmeasured
-/// panel leaves the click alone.
+/// `click` and the result are window coordinates. The click stays the anchor:
+/// the menu is shifted left when it would run past the right edge and up when
+/// it would run past the bottom, and never past the top-left gap. The menu is
+/// drawn at window level, so one taller than its grid, such as under a result
+/// pane below the editor, hangs past the grid's edge while the window has the
+/// room. A menu taller than the window starts at its top gap and Bolt scrolls
+/// it inside the window. Where a flyout goes beside its parent panel is Bolt's
+/// flyout placement, which flips and clamps it against the same window. A
+/// window that has not been measured yet reports a zero size; clamping against
+/// it would pin every menu into the corner, so an unmeasured window leaves the
+/// click alone.
 pub(super) fn place_context_menu(
     click: Point<Pixels>,
     menu_width: Pixels,
     menu_height: Pixels,
-    panel: Size<Pixels>,
+    viewport: Size<Pixels>,
 ) -> Point<Pixels> {
-    if panel.width <= menu_width || panel.height <= menu_height {
+    if viewport.width <= px(0.0) || viewport.height <= px(0.0) {
         return click;
     }
 
     let x = click
         .x
-        .min(panel.width - menu_width - CONTEXT_MENU_EDGE_GAP)
+        .min(viewport.width - menu_width - CONTEXT_MENU_EDGE_GAP)
         .max(CONTEXT_MENU_EDGE_GAP);
-    let y = if click.y + menu_height + CONTEXT_MENU_EDGE_GAP > panel.height {
-        (panel.height - menu_height - CONTEXT_MENU_EDGE_GAP).max(CONTEXT_MENU_EDGE_GAP)
-    } else {
-        click.y
-    };
+    let y = click
+        .y
+        .min(viewport.height - menu_height - CONTEXT_MENU_EDGE_GAP)
+        .max(CONTEXT_MENU_EDGE_GAP);
 
     Point { x, y }
 }
@@ -179,7 +182,7 @@ impl DataGridPanel {
             return;
         };
 
-        let (row, col, cell_x, horizontal_offset) = {
+        let (row, col, cell_x, horizontal_offset, vertical_offset) = {
             let ts = table_state.read(cx);
 
             let (row, col) = ts
@@ -193,19 +196,40 @@ impl DataGridPanel {
             // Calculate cell x position: sum of column widths up to col
             let cell_x: f32 = widths.iter().take(col).sum();
 
-            (row, col, cell_x, ts.horizontal_offset())
+            (
+                row,
+                col,
+                cell_x,
+                ts.horizontal_offset(),
+                ts.vertical_scroll_handle()
+                    .0
+                    .borrow()
+                    .base_handle
+                    .offset()
+                    .y,
+            )
         };
 
         // Calculate position in window coordinates:
         // x: panel_origin.x + cell_x - horizontal_scroll + some padding
         // y: panel_origin.y + HEADER_HEIGHT + (row * ROW_HEIGHT) + some padding for toolbar
         let toolbar_height = px(36.0); // Approximate toolbar height
+        let row_y = self.panel_origin.y
+            + toolbar_height
+            + fonts::grid_header_height(cx)
+            + fonts::grid_row_height(cx) * row
+            + vertical_offset;
+        // A row scrolled out of view would otherwise put the menu away from
+        // the grid. An unmeasured panel has no bounds to keep it in.
+        let y = if self.panel_size.height > px(0.0) {
+            let panel_bottom = self.panel_origin.y + self.panel_size.height;
+            row_y.min(panel_bottom).max(self.panel_origin.y)
+        } else {
+            row_y
+        };
         let position = Point {
             x: self.panel_origin.x + ROW_NUMBER_WIDTH + px(cell_x) - horizontal_offset + px(20.0),
-            y: self.panel_origin.y
-                + toolbar_height
-                + fonts::grid_header_height(cx)
-                + fonts::grid_row_height(cx) * row,
+            y,
         };
 
         self.context_menu = Some(self.new_context_menu(
@@ -1506,18 +1530,13 @@ impl DataGridPanel {
         &self,
         menu: &TableContextMenu,
         _is_editable: bool,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let menu_width = if menu.is_column_header {
             COLUMN_HEADER_MENU_WIDTH
         } else {
             CONTEXT_MENU_WIDTH
-        };
-
-        // Convert window coordinates to panel-relative coordinates
-        let click = Point {
-            x: menu.position.x - self.panel_origin.x,
-            y: menu.position.y - self.panel_origin.y,
         };
 
         let nodes = build_menu_tree(self, menu, cx);
@@ -1536,10 +1555,13 @@ impl DataGridPanel {
             + detail_extra * detail_rows as f32
             + MenuMetrics::PADDING_Y * 2.0;
 
+        // The cascade is laid out in window coordinates, against the window
+        // rather than the panel: the overlay that mounts it covers the panel,
+        // so the layer below is shifted back to the window's top-left.
         let layout = MenuTreeLayout {
-            origin: place_context_menu(click, menu_width, menu_height, self.panel_size),
+            origin: place_context_menu(menu.position, menu_width, menu_height, viewport),
             width: menu_width,
-            viewport: self.panel_size,
+            viewport,
             // The old flat menu drew a highlight with no focus ring; the
             // ring is reserved for surfaces that know the keyboard opened
             // the menu, and this one opens from the pointer too.
@@ -1573,7 +1595,14 @@ impl DataGridPanel {
             cx,
         );
 
-        self.render_context_menu_overlay(cascade, cx)
+        let window_layer = div()
+            .absolute()
+            .left(-self.panel_origin.x)
+            .top(-self.panel_origin.y)
+            .child(cascade)
+            .into_any_element();
+
+        self.render_context_menu_overlay(window_layer, cx)
     }
 
     pub(super) fn handle_context_menu_action(
@@ -4380,309 +4409,4 @@ async fn reference_display_columns(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::DataGridPanel;
-    use super::{CONTEXT_MENU_EDGE_GAP, place_context_menu};
-    use super::{ExportMenuEntry, step_export_selection};
-    use dbflux_components::composites::{FlyoutSide, FlyoutSpec, place_flyout};
-    use dbflux_components::tokens::MenuMetrics;
-    use dbflux_export::ExportFormat;
-    use gpui::{Bounds, Pixels, Point, Size, px};
-
-    /// The binary copy row cannot run, so the menu keys pass over it in both
-    /// directions and wrap at the ends.
-    #[test]
-    fn export_selection_wraps_and_skips_the_binary_copy_row() {
-        let entries = [
-            ExportMenuEntry::Save(ExportFormat::Binary),
-            ExportMenuEntry::Save(ExportFormat::Hex),
-            ExportMenuEntry::Copy(ExportFormat::Binary),
-            ExportMenuEntry::Copy(ExportFormat::Hex),
-        ];
-
-        assert_eq!(step_export_selection(&entries, 1, true), 3);
-        assert_eq!(step_export_selection(&entries, 3, false), 1);
-        assert_eq!(step_export_selection(&entries, 3, true), 0);
-        assert_eq!(step_export_selection(&entries, 0, false), 3);
-        assert_eq!(step_export_selection(&[], 0, true), 0);
-    }
-
-    fn panel() -> Size<Pixels> {
-        Size {
-            width: px(1000.0),
-            height: px(600.0),
-        }
-    }
-
-    /// Where the flyout of a `menu_width` panel at `origin` goes: Bolt's
-    /// placement owns the side the flyout opens on, so the flip the old
-    /// `submenus_open_left` arithmetic decided is asserted through it.
-    fn flyout_side(
-        origin: Point<Pixels>,
-        menu_width: Pixels,
-        viewport: Size<Pixels>,
-    ) -> FlyoutSide {
-        place_flyout(
-            Bounds {
-                origin,
-                size: Size {
-                    width: menu_width,
-                    height: px(300.0),
-                },
-            },
-            origin.y,
-            MenuMetrics::PADDING_Y,
-            FlyoutSpec {
-                size: Size {
-                    width: px(280.0),
-                    height: px(200.0),
-                },
-                viewport,
-                margin: MenuMetrics::FLYOUT_MARGIN,
-                overlap: MenuMetrics::SUBMENU_OVERLAP,
-            },
-        )
-        .side
-    }
-
-    #[test]
-    fn a_menu_that_fits_stays_at_the_click_and_opens_submenus_to_the_right() {
-        let click = Point {
-            x: px(100.0),
-            y: px(100.0),
-        };
-        let placed = place_context_menu(click, px(180.0), px(300.0), panel());
-        assert_eq!(placed, click);
-        assert_eq!(flyout_side(placed, px(180.0), panel()), FlyoutSide::Right);
-    }
-
-    #[test]
-    fn a_menu_near_the_right_edge_is_shifted_in_and_opens_submenus_to_the_left() {
-        let click = Point {
-            x: px(950.0),
-            y: px(100.0),
-        };
-        let placed = place_context_menu(click, px(180.0), px(300.0), panel());
-        assert_eq!(placed.x, px(1000.0) - px(180.0) - CONTEXT_MENU_EDGE_GAP);
-        assert_eq!(placed.y, click.y);
-        assert_eq!(flyout_side(placed, px(180.0), panel()), FlyoutSide::Left);
-    }
-
-    #[test]
-    fn submenus_open_left_as_soon_as_the_widest_one_would_not_fit() {
-        let click = Point {
-            x: px(1000.0) - px(180.0) + MenuMetrics::SUBMENU_OVERLAP - px(280.0) + px(1.0),
-            y: px(100.0),
-        };
-        let placed = place_context_menu(click, px(180.0), px(300.0), panel());
-        assert_eq!(placed.x, click.x, "the menu itself still fits");
-        assert_eq!(flyout_side(placed, px(180.0), panel()), FlyoutSide::Left);
-    }
-
-    /// A panel too narrow for a submenu on either side keeps them on the
-    /// right: a submenu pushed off the left edge would be invisible, one
-    /// hanging past the right edge is at least partly usable.
-    #[test]
-    fn a_narrow_panel_keeps_submenus_on_the_right() {
-        let narrow = Size {
-            width: px(400.0),
-            height: px(600.0),
-        };
-        let click = Point {
-            x: px(20.0),
-            y: px(100.0),
-        };
-        let placed = place_context_menu(click, px(180.0), px(300.0), narrow);
-        assert_eq!(placed, click);
-        assert_eq!(flyout_side(placed, px(180.0), narrow), FlyoutSide::Right);
-    }
-
-    #[test]
-    fn a_menu_near_the_bottom_is_moved_up_to_fit() {
-        let click = Point {
-            x: px(100.0),
-            y: px(500.0),
-        };
-        let placed = place_context_menu(click, px(180.0), px(300.0), panel());
-        assert_eq!(placed.x, click.x);
-        assert_eq!(placed.y, px(600.0) - px(300.0) - CONTEXT_MENU_EDGE_GAP);
-    }
-
-    /// The root panel of a menu on an unmeasured panel stays at the click;
-    /// where its flyout goes is clamped by Bolt's placement into the
-    /// viewport's edge, rather than hanging off it.
-    #[test]
-    fn an_unmeasured_panel_leaves_the_click_alone() {
-        let click = Point {
-            x: px(950.0),
-            y: px(500.0),
-        };
-        let placed = place_context_menu(click, px(180.0), px(300.0), Size::default());
-        assert_eq!(placed, click);
-
-        let flyout = place_flyout(
-            Bounds {
-                origin: placed,
-                size: Size {
-                    width: px(180.0),
-                    height: px(300.0),
-                },
-            },
-            placed.y,
-            MenuMetrics::PADDING_Y,
-            FlyoutSpec {
-                size: Size {
-                    width: px(280.0),
-                    height: px(200.0),
-                },
-                viewport: Size::default(),
-                margin: MenuMetrics::FLYOUT_MARGIN,
-                overlap: MenuMetrics::SUBMENU_OVERLAP,
-            },
-        );
-        assert_eq!(flyout.origin.x, MenuMetrics::FLYOUT_MARGIN);
-    }
-
-    fn labels(items: &[super::ContextMenuItem]) -> Vec<String> {
-        items
-            .iter()
-            .filter(|item| !item.is_separator)
-            .map(|item| item.label.to_string())
-            .collect()
-    }
-
-    fn item_label(key: &str) -> String {
-        dbflux_i18n::t!(key)
-    }
-
-    #[test]
-    fn empty_table_menu_keeps_insert_actions_but_hides_row_actions() {
-        let items = DataGridPanel::build_context_menu_items(true, false, false, false, true);
-        let labels = labels(&items);
-
-        assert!(labels.contains(&item_label("document.data.context_menu.item.add_row")));
-        assert!(labels.contains(&item_label(
-            "document.data.context_menu.item.copy_column_name"
-        )));
-        assert!(!labels.contains(&item_label("document.data.context_menu.item.edit")));
-        assert!(!labels.contains(&item_label("document.data.context_menu.item.edit_in_modal")));
-        assert!(!labels.contains(&item_label("document.data.context_menu.item.duplicate_row")));
-        assert!(!labels.contains(&item_label("document.data.context_menu.item.delete_row")));
-    }
-
-    #[test]
-    fn non_editable_table_menu_stays_unchanged_without_row_target() {
-        let items = DataGridPanel::build_context_menu_items(false, false, false, false, true);
-
-        assert_eq!(
-            labels(&items),
-            vec![
-                item_label("document.data.context_menu.item.copy"),
-                item_label("document.data.context_menu.item.copy_as_markdown"),
-                item_label("document.data.context_menu.item.copy_column_name"),
-            ]
-        );
-    }
-
-    /// The value panel is a reader as much as an editor, so a read-only
-    /// result still offers it — but only over an actual row.
-    #[test]
-    fn non_editable_table_menu_offers_view_value_over_a_row() {
-        let with_row = labels(&DataGridPanel::build_context_menu_items(
-            false, false, true, false, true,
-        ));
-        assert!(with_row.contains(&item_label("document.data.context_menu.item.view_value")));
-
-        let without_row = labels(&DataGridPanel::build_context_menu_items(
-            false, false, false, false, true,
-        ));
-        assert!(!without_row.contains(&item_label("document.data.context_menu.item.view_value")));
-    }
-
-    /// Copy as Markdown and Copy column name sit right after Copy, and the
-    /// document menu, which has no columns or table, leaves both out.
-    #[test]
-    fn copy_column_name_follows_copy_in_the_table_menu_only() {
-        let table = DataGridPanel::build_context_menu_items(false, false, true, false, true);
-        assert_eq!(
-            table[1].action,
-            Some(dbflux_components::components::data_table::ContextMenuAction::CopyAsMarkdown)
-        );
-        assert_eq!(
-            table[2].action,
-            Some(dbflux_components::components::data_table::ContextMenuAction::CopyColumnName)
-        );
-
-        let document = DataGridPanel::build_context_menu_items(true, true, true, false, true);
-        assert!(!document.iter().any(|item| matches!(
-            item.action,
-            Some(
-                dbflux_components::components::data_table::ContextMenuAction::CopyColumnName
-                    | dbflux_components::components::data_table::ContextMenuAction::CopyAsMarkdown
-            )
-        )));
-    }
-
-    #[test]
-    fn editable_table_menu_with_row_target_keeps_row_actions() {
-        let items = DataGridPanel::build_context_menu_items(true, false, true, false, true);
-        let labels = labels(&items);
-
-        assert!(labels.contains(&item_label("document.data.context_menu.item.edit")));
-        assert!(labels.contains(&item_label("document.data.context_menu.item.edit_in_modal")));
-        assert!(labels.contains(&item_label("document.data.context_menu.item.add_row")));
-        assert!(labels.contains(&item_label("document.data.context_menu.item.duplicate_row")));
-        assert!(labels.contains(&item_label("document.data.context_menu.item.delete_row")));
-    }
-
-    #[test]
-    fn chart_this_query_absent_when_can_chart_false() {
-        // can_chart = false: item must NOT appear regardless of other flags.
-        let table_items = DataGridPanel::build_context_menu_items(false, false, false, false, true);
-        let chart_label = item_label("document.data.context_menu.item.chart_this_query");
-        assert!(!labels(&table_items).contains(&chart_label));
-
-        let editable_items =
-            DataGridPanel::build_context_menu_items(true, false, true, false, true);
-        assert!(!labels(&editable_items).contains(&chart_label));
-    }
-
-    #[test]
-    fn chart_this_query_present_only_when_can_chart_true() {
-        // can_chart = true: item must appear.
-        let items = DataGridPanel::build_context_menu_items(false, false, false, true, true);
-        assert!(labels(&items).contains(&item_label(
-            "document.data.context_menu.item.chart_this_query"
-        )));
-    }
-
-    #[test]
-    fn chart_this_query_absent_in_document_view_regardless_of_can_chart() {
-        // Document-view menu never shows Chart this query because the source is never
-        // a QueryResult when is_document_view is true.
-        let doc_items = DataGridPanel::build_context_menu_items(false, true, false, true, true);
-        assert!(!labels(&doc_items).contains(&item_label(
-            "document.data.context_menu.item.chart_this_query"
-        )));
-    }
-
-    #[test]
-    fn inspect_row_hidden_when_inspect_row_disabled() {
-        let items_with_target =
-            DataGridPanel::build_context_menu_items(true, false, true, false, false);
-        assert!(
-            !labels(&items_with_target)
-                .contains(&item_label("document.data.context_menu.item.inspect_row")),
-            "Inspect Row must not appear when inspect_row_enabled=false"
-        );
-    }
-
-    #[test]
-    fn inspect_row_present_when_enabled_and_has_target() {
-        let items = DataGridPanel::build_context_menu_items(true, false, true, false, true);
-        assert!(
-            labels(&items).contains(&item_label("document.data.context_menu.item.inspect_row")),
-            "Inspect Row must appear when inspect_row_enabled=true and has_row_target=true"
-        );
-    }
-}
+mod tests;

@@ -20,7 +20,8 @@
 ```mermaid
 flowchart TB
     subgraph Shell["바이너리 셸"]
-        bin["dbflux<br/>(main, CLI, 단일 인스턴스 IPC,<br/>mcp 서브커맨드)"]
+        bin["dbflux<br/>(main, GUI 부트스트랩)"]
+        cli["dbflux_cli<br/>(clap 파서, mcp 서브커맨드,<br/>단일 인스턴스 IPC 클라이언트)"]
     end
 
     subgraph UI["프레젠테이션 — 6개 UI 크레이트"]
@@ -53,6 +54,7 @@ flowchart TB
         policy["ExecutionClassification,<br/>스키마 변경 분류"]
     end
 
+    bin --> cli --> app
     bin --> uithin --> app --> core
     drv --> core
     sup --> core
@@ -128,7 +130,10 @@ crates/
   dbflux/                   # 바이너리 셸: 메인 진입점, CLI, 단일 인스턴스 IPC
     src/
       main.rs               # 애플리케이션 진입점, 로깅, 창 부트스트랩, IPC 소켓
-      cli.rs                # CLI 인수 파싱, 단일 인스턴스 IPC 클라이언트
+  dbflux_cli/               # CLI (clap): 인수 파싱, 창 없는 명령, 단일 인스턴스 IPC 클라이언트
+    src/lib.rs              # `Cli` 파서 및 GUI 또는 명령으로의 디스패치
+    src/commands/           # 하위 명령 (`mcp`, `mcp approvals`), `mcp` 기능으로 게이트됨
+    src/launcher/           # 실행 중인 인스턴스에 포커스하거나 스크립트를 열고, GUI를 실행
   dbflux_components/        # 도메인 독립 리프: 테마, 토큰, 아이콘, 프리미티브, 컴포지트,
     src/                    # 컨트롤, 타이포그래피, data_table, document_tree, tree_nav,
       theme.rs              # 테마 정의
@@ -364,7 +369,7 @@ crates/
       config_loader.rs       # SQLite 기반 구성 영속성
       rpc_services/          # 런타임 부트스트랩을 위한 RPC 서비스 탐색/어댑테이션 경계 (external_audit, ...)
       history_manager_sqlite.rs # SQLite 기반 쿼리 기록
-      mcp_command.rs         # MCP 하위 명령 통합 및 인수 파싱
+      mcp_command.rs         # MCP 서버와 `mcp approvals` 실행 (인수 파싱은 dbflux_cli)
       keymap/                # 키보드 시스템 (순수 도메인 타입)
         mod.rs               # dbflux_core::keymap_types에서 Command/ContextId 재노출
         focus.rs             # FocusTarget 열거형 (순수 도메인)
@@ -571,7 +576,7 @@ crates/
 
 - 앱 진입점: `crates/dbflux/src/main.rs`는 로깅, 테마, 메인 GPUI 창을 초기화합니다.
 - 전역 앱 상태: `crates/dbflux_app/src/app_state.rs`(일반 struct, GPUI 종속성 없음)는 드라이버, 프로필, 활성 연결, 기록, 작업 관리자, 시크릿 저장소 접근을 보유합니다.
-- CLI와 단일 인스턴스: `crates/dbflux/src/cli.rs`가 인수를 파싱하고, `crates/dbflux_ui/src/ipc_server.rs`가 `Focus` 및 `OpenScript` 명령을 위한 앱 제어 IPC 서버를 실행합니다.
+- CLI와 단일 인스턴스: `crates/dbflux_cli/`가 인수를 파싱하고, `crates/dbflux_ui/src/ipc_server.rs`가 `Focus` 및 `OpenScript` 명령을 위한 앱 제어 IPC 서버를 실행합니다.
 - 에셋: `crates/dbflux_ui/src/assets.rs`는 GPUI의 `AssetSource`를 구현하여 내장된 SVG 아이콘을 제공합니다.
 - 워크스페이스 UI 셸: `crates/dbflux_ui/src/ui/views/workspace/`는 창(사이드바/독, 문서 영역, 하단 독), 명령 팔레트, 포커스 라우팅을 연결합니다. `mod.rs`, `actions.rs`, `dispatch.rs`, `render.rs`로 분할되어 있습니다. 이 모듈은 `dbflux_ui`에 남아 있습니다.
 
@@ -800,7 +805,7 @@ stateDiagram-v2
 ### IPC/RPC 통합
 
 - `crates/dbflux_ipc/`는 버전 관리되는 앱 제어 및 드라이버 RPC 계약, 전송 프레이밍, 크로스 플랫폼 소켓 명명, IPC 인증 토큰(`auth.rs`)을 정의합니다.
-- `crates/dbflux_ui/src/ipc_server.rs`(`dbflux_ui`에 유지됨)는 단일 인스턴스 동작(`Focus`, `OpenScript`)을 위한 앱 제어 IPC 서버를 실행합니다. 두 번째 인스턴스가 실행되면 `crates/dbflux/src/cli.rs`가 IPC 클라이언트로 동작합니다.
+- `crates/dbflux_ui/src/ipc_server.rs`(`dbflux_ui`에 유지됨)는 단일 인스턴스 동작(`Focus`, `OpenScript`)을 위한 앱 제어 IPC 서버를 실행합니다. 두 번째 인스턴스가 실행되면 `crates/dbflux_cli/`가 IPC 클라이언트로 동작합니다.
 - `crates/dbflux_core/src/config/app.rs`는 레거시 config.json 가져오기만 처리합니다(지원 중단됨).
 - `crates/dbflux_app/src/app_state.rs`는 시작 시 구성된 각 RPC 서비스를 프로브(`Hello`)하고 이를 인메모리 드라이버 키 `rpc:<socket_id>`로 등록합니다.
 - `crates/dbflux_driver_ipc/src/driver.rs`는 `DbDriver`를 RPC 프록시로 구현하며, DBFlux가 직접 생성한 관리형 호스트만 종료합니다.
@@ -840,6 +845,7 @@ stateDiagram-v2
 - `migrations/`: 트레이트 기반 마이그레이션 시스템(`name()`과 `run(&Transaction)`을 가진 `Migration` 트레이트). `MigrationRegistry`는 모든 마이그레이션을 보유하고 순서대로 실행하며, 완료 여부를 `sys_migrations`에 기록합니다. 멱등적입니다 — 실행 전에 `sys_migrations`를 확인합니다.
 - `repositories/`: 모든 도메인 리포지토리는 `Repository` 트레이트(`all()`, `find_by_id()`, `upsert()`, `delete()`)를 구현합니다. `AuditRepository`는 `AuditEventDto`로 감사 이벤트를 처리합니다.
 - `legacy.rs`: 첫 시작 시 레거시 JSON 파일을 SQLite로 가져옵니다(멱등적이며 `sys_legacy_imports`에 기록됨)
+- 경계: 내부 `dbflux.db`에는 `dbflux_storage`만 접근하며 연결 타입을 노출하지 않습니다. 다른 크레이트는 `StorageRuntime` 접근자와 리포지토리를 사용합니다(테스트는 `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary`가 이를 검사하며, 사용자 자신의 SQLite 파일을 읽는 코드는 `scripts/storage_boundary_allowlist.txt`에 나열합니다.
 
 **레거시 JSON 가져오기 순서**: 인증/프록시/SSH를 먼저 가져오고, 그다음 연결 프로필을 가져옵니다(FK 종속성 순서). 가져오기 원본:
 - `profiles.json` → `cfg_connection_profiles` + 하위 테이블

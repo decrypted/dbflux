@@ -1466,7 +1466,7 @@ mod connect_capture_tests {
         SchemaSnapshot, SnapshotDepth, TableInfo, WritePrivilege,
     };
     use dbflux_storage::bootstrap::StorageRuntime;
-    use dbflux_storage::repositories::sch_schema_snapshots::SchemaSnapshotRepo;
+    use dbflux_storage::test_support;
     use dbflux_ui_base::AppStateEntity;
     use gpui::{AppContext as _, TestAppContext};
     use std::sync::{Arc, mpsc};
@@ -1476,9 +1476,12 @@ mod connect_capture_tests {
     #[gpui::test]
     fn connect_capture_stale_pre_capture_cannot_prune_new_generation(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -1612,9 +1615,12 @@ mod connect_capture_tests {
     #[gpui::test]
     fn connect_capture_discovery_failure_reports_error_without_disconnect(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -1692,9 +1698,12 @@ mod connect_capture_tests {
     #[gpui::test]
     fn connect_capture_resolves_active_database_without_schema(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -1777,17 +1786,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_persists_deep_not_shallow() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Ok(Vec::new()),
             active_database: None,
@@ -1908,17 +1915,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_discovers_tables_despite_empty_initial_schema_and_dedups() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Ok(vec![shallow_table("users")]),
             active_database: None,
@@ -1957,17 +1962,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_lookup_failure_persists_no_deep_row() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Ok(vec![shallow_table("broken")]),
             active_database: None,
@@ -2066,9 +2069,12 @@ mod connect_capture_tests {
         cx: &mut TestAppContext,
     ) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -2193,9 +2199,12 @@ mod connect_capture_tests {
     #[gpui::test]
     fn connect_capture_profile_deleted_before_hydration_stays_deleted(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -2337,17 +2346,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_unknown_single_database_refuses_false_deep_empty() {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Err(DbError::NotSupported("single database".into())),
             active_database: None,
@@ -2369,17 +2376,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_known_single_database_falls_back_to_nested_schema() {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Err(DbError::NotSupported("single database".into())),
             active_database: None,

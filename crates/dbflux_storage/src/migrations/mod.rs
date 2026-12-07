@@ -198,6 +198,7 @@ impl MigrationRegistry {
         registry.register(mod_053_snp_snippets::MigrationImpl);
         registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
         registry.register(mod_055_general_settings_key_hints::MigrationImpl);
+        registry.register(mod_065_pal_object_index::MigrationImpl);
         registry
     }
 
@@ -447,6 +448,7 @@ mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
 mod mod_054_general_settings_reduce_motion;
 mod mod_055_general_settings_key_hints;
+mod mod_065_pal_object_index;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -1196,6 +1198,7 @@ mod tests {
             "053_snp_snippets",
             "054_general_settings_reduce_motion",
             "055_general_settings_key_hints",
+            "065_pal_object_index",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

@@ -63,14 +63,19 @@ fn open_cell_menu_tree(
 }
 
 #[gpui::test]
-fn the_cell_menu_lists_copy_as_markdown_right_after_copy(cx: &mut TestAppContext) {
+fn the_cell_menu_lists_copy_as_markdown_with_the_copy_as_entries_after_copy(
+    cx: &mut TestAppContext,
+) {
     let (panel, table_state, window) = result_grid(cx);
     select_two_rows(window, &table_state);
 
     let tree = open_cell_menu_tree(&panel, window);
 
     let ids: Vec<&str> = tree.iter().filter_map(|node| node.id.as_deref()).collect();
-    assert_eq!(ids[..2], ["copy", "copy-as-markdown"]);
+    assert_eq!(
+        ids[..4],
+        ["copy", "copy-as-csv", "copy-as-json", "copy-as-markdown"]
+    );
     let row = tree
         .iter()
         .find(|node| node.id.as_deref() == Some("copy-as-markdown"))

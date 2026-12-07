@@ -198,6 +198,7 @@ impl MigrationRegistry {
         registry.register(mod_053_snp_snippets::MigrationImpl);
         registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
         registry.register(mod_055_general_settings_key_hints::MigrationImpl);
+        registry.register(mod_058_general_settings_grid_header_click_sorts::MigrationImpl);
         registry
     }
 
@@ -447,6 +448,7 @@ mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
 mod mod_054_general_settings_reduce_motion;
 mod mod_055_general_settings_key_hints;
+mod mod_058_general_settings_grid_header_click_sorts;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -518,6 +520,7 @@ mod tests {
     mod general_settings_scrollbar_visibility_migration;
     mod get_applied_migrations_tests;
     mod grid_fk_labels_migration;
+    mod grid_header_click_sorts_migration;
     mod qry_saved_queries_migration;
     use super::*;
     use rusqlite::Connection;
@@ -1196,6 +1199,7 @@ mod tests {
             "053_snp_snippets",
             "054_general_settings_reduce_motion",
             "055_general_settings_key_hints",
+            "058_general_settings_grid_header_click_sorts",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

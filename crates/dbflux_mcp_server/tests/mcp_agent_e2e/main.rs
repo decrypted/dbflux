@@ -38,6 +38,7 @@ use tokio::sync::RwLock;
 mod core_flows;
 mod default_method_contracts;
 mod not_found_hints;
+mod root_sections;
 mod select_data_column_check;
 mod select_data_joins;
 mod select_data_pseudo_columns;
@@ -298,7 +299,7 @@ fn build_runtime(connection_id: Option<&str>, role: &str) -> McpRuntime {
         dbflux_audit::AuditService::new_sqlite(&audit_path).expect("create the audit database");
     let mut runtime = McpRuntime::new(
         audit_service,
-        Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
     );
 
     for builtin_role in builtin_roles() {

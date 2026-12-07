@@ -1,17 +1,19 @@
 pub mod artifacts;
 pub mod bootstrap;
 pub mod error;
-pub mod migrations;
+pub(crate) mod migrations;
 pub mod paths;
 pub mod pending_executions;
 pub mod repositories;
 pub mod service_configs;
-pub mod sqlite;
+pub(crate) mod sqlite;
 pub mod sqlite_tree_store;
 pub mod ssh_tunnel_profiles;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use artifacts::ArtifactStore;
-pub use bootstrap::{OwnedConnection, StorageRuntime};
+pub use bootstrap::{SharedRepositories, StorageRuntime};
 pub use repositories::app_meta::AppMetaRepository;
 pub use repositories::audit::{
     AppendAuditEvent, AppendAuditEventExtended, AuditAggregateParams, AuditEventDto,
@@ -35,5 +37,5 @@ pub use repositories::{
     proxy_profiles::ProxyProfileRepository, services::ServiceRepository,
     settings::SettingsRepository, ssh_tunnel_profiles::SshTunnelProfileRepository,
 };
-pub use service_configs::load_service_configs;
-pub use ssh_tunnel_profiles::load_ssh_tunnel_profiles;
+pub use service_configs::{load_service_configs, try_load_service_configs};
+pub use ssh_tunnel_profiles::{load_ssh_tunnel_profiles, try_load_ssh_tunnel_profiles};

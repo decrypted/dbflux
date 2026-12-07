@@ -1777,6 +1777,7 @@ impl DbFluxServer {
                 + Self::schema_router()
                 + Self::query_router()
                 + Self::read_router()
+                + Self::root_section_router()
                 + Self::write_router()
                 + Self::destructive_router()
                 + Self::ddl_router()
@@ -2622,7 +2623,7 @@ mod tests {
             client_id: "test-client".to_string(),
             runtime: Arc::new(RwLock::new(McpRuntime::new(
                 audit_service,
-                Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+                Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
             ))),
             profile_manager: Arc::new(RwLock::new(profile_manager)),
             auth_profile_manager: Arc::new(RwLock::new(dbflux_core::AuthProfileManager::default())),

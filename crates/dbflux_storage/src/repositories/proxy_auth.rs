@@ -18,7 +18,7 @@ pub struct ProxyAuthRepository {
 
 impl ProxyAuthRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 
@@ -171,7 +171,7 @@ impl ProxyAuthRepository {
 }
 
 /// DTO for proxy auth credentials (child table).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyAuthDto {
     pub proxy_profile_id: String,
     pub username: Option<String>,

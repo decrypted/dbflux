@@ -1220,6 +1220,12 @@ mod tests {
             mcp_approval_notifications: 1,
             grid_copy_column_names: 0,
             grid_header_click_sorts: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 

@@ -38,12 +38,13 @@ pub use auth::{
 pub use config::{
     AccentColor, AppConfig, AppConfigWarning, AppStyle, DangerousAction, DriverKey,
     EXTERNAL_SERVICES_CONFIG_KEY, EffectiveSettings, ExternalScriptRoot, GeneralSettings,
-    GlobalOverrides, GovernanceSettings, InterfaceSizeChange, LoadedAppConfig, MountedScriptRoot,
-    PolicyRoleConfig, RefreshPolicy, RefreshPolicySetting, RpcServiceKind, ScriptEntry,
-    ScriptRootAvailability, ScriptsDirectory, ScriptsScan, ScriptsScanRequest, ScrollbarVisibility,
-    ServiceConfig, ServiceRpcApiContract, StartupFocus, ThemeSetting, ToolPolicyConfig,
-    TrustedClientConfig, all_script_extensions, driver_maps_differ, filter_entries,
-    hook_script_path, is_openable_script, migrate_app_config,
+    GlobalOverrides, GovernanceSettings, InterfaceSizeChange, KeyHintOrderSetting,
+    KeyHintScopeSetting, KeyHintStyleSetting, LoadedAppConfig, MountedScriptRoot, PolicyRoleConfig,
+    RefreshPolicy, RefreshPolicySetting, RpcServiceKind, ScriptEntry, ScriptRootAvailability,
+    ScriptsDirectory, ScriptsScan, ScriptsScanRequest, ScrollbarVisibility, ServiceConfig,
+    ServiceRpcApiContract, StartupFocus, ThemeSetting, ToolPolicyConfig, TrustedClientConfig,
+    all_script_extensions, driver_maps_differ, filter_entries, hook_script_path,
+    is_openable_script, migrate_app_config,
 };
 
 pub use connection::manager::FencedTableDetailsFailure;
@@ -75,9 +76,10 @@ pub use connection::{
     ScriptSource, SshAuthMethod, SshTunnelConfig, SshTunnelManager, SshTunnelProfile, SslInfo,
     SslMode, StaleFetchReason, StaleInstallReason, SwitchDatabaseParams, SwitchDatabaseResult,
     SwitchRegionParams, SwitchRegionResult, TableDetailsPrepareError, TestConnectionResult,
-    TreeLoadResult, TreeStore, WritePrivilege, compose_mutation_policy, detached_process_channel,
-    execute_streaming_process, host_matches_no_proxy, output_channel, ssl_mode_from_id,
-    ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert, ssl_mode_requires_root_cert,
+    TreeLoadResult, TreeSnapshotSink, TreeStore, WritePrivilege, compose_mutation_policy,
+    detached_process_channel, execute_streaming_process, host_matches_no_proxy, output_channel,
+    ssl_mode_from_id, ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert,
+    ssl_mode_requires_root_cert,
 };
 
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
@@ -178,10 +180,10 @@ pub use driver::{
     ExecutionClassification, ExportFieldHint, FieldEquals, FieldExportTransform, FormFieldDef,
     FormFieldKind, FormSection, FormSectionIcon, FormTab, FormValues, Icon, IsolationLevel,
     MutationCapabilities, NativeConsoleProfile, OperationClassifier, OrderByMode, PaginationStyle,
-    QueryCapabilities, QueryLanguage, RefreshTrigger, SelectOption, SslCertFields, SslModeOption,
-    SyntaxInfo, TransactionCapabilities, TransferFamily, WhereOperator, field, field_file_path,
-    field_password, field_required, field_use_uri, ssh_tab, transfer_compatible, when_checked,
-    when_field_equals, when_unchecked, with_default, with_help,
+    QueryCapabilities, QueryLanguage, RefreshTrigger, SelectOption, SqlSplitOptions, SslCertFields,
+    SslModeOption, SyntaxInfo, TransactionCapabilities, TransferFamily, WhereOperator, field,
+    field_file_path, field_password, field_required, field_use_uri, ssh_tab, transfer_compatible,
+    when_checked, when_field_equals, when_unchecked, with_default, with_help,
 };
 
 pub use facade::{DangerousQuerySuppressions, SessionFacade};
@@ -305,7 +307,8 @@ pub use sql::{
     classify_sql_transaction_control, generate_create_table, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_sql,
     generate_truncate, generate_update_template, quote_double_quoted_identifier, type_family,
-    validate_ddl_fragment,
+    validate_check_condition, validate_column_type, validate_ddl_fragment,
+    validate_dialect_column_type,
 };
 
 pub use pipeline::{

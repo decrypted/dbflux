@@ -114,6 +114,43 @@ fn mysql_fetch_dependents_lists_views_and_foreign_key_children() -> Result<(), D
     })
 }
 
+/// A database or table named like an injected statement is only a name: browsing
+/// its indexes and switching to it must not run the statement planted in it.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_crafted_database_and_table_names_do_not_run_sql() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri.clone())?;
+
+        let crafted_table = "zz`;CREATE TABLE testdb.injected_tbl (id INT)#";
+        let crafted_database = "real`;CREATE TABLE testdb.injected_db (id INT)#";
+
+        let mut setup =
+            mysql::Conn::new(uri.as_str()).map_err(|e| DbError::query_failed(e.to_string()))?;
+        for statement in [
+            format!(
+                "CREATE TABLE testdb.`{}` (id INT, KEY idx_id (id))",
+                crafted_table.replace('`', "``")
+            ),
+            format!("CREATE DATABASE `{}`", crafted_database.replace('`', "``")),
+        ] {
+            setup
+                .query_drop(statement)
+                .map_err(|e| DbError::query_failed(e.to_string()))?;
+        }
+
+        let details = connection.table_details("testdb", None, crafted_table)?;
+        assert_eq!(details.name, crafted_table);
+        connection.set_active_database(Some(crafted_database))?;
+
+        let injected: Vec<String> = setup
+            .query("SHOW TABLES FROM testdb LIKE 'injected%'")
+            .map_err(|e| DbError::query_failed(e.to_string()))?;
+        assert!(injected.is_empty(), "planted statement ran: {injected:?}");
+        Ok(())
+    })
+}
+
 /// The text type MySQL uses for an untyped column holds a value longer than
 /// `TEXT`'s 65,535-byte limit, in strict mode.
 #[test]
@@ -1781,6 +1818,56 @@ fn mysql_decimal_values_keep_exact_precision() -> Result<(), DbError> {
         assert_eq!(row[1], Value::Decimal("99999999999999999999".to_string()));
         assert_eq!(row[2], Value::Decimal("1123.40".to_string()));
         assert_eq!(row[3], Value::Decimal("0.0001".to_string()));
+
+        Ok(())
+    })
+}
+
+/// A DDL `DEFAULT` rendered by the dialect for a non-ASCII text that also
+/// needs the hex path (it holds a quote and a backslash) is stored exactly,
+/// in a `latin1` column as well as a `utf8mb4` one.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_ddl_default_with_hex_literal_round_trips_through_latin1_and_utf8mb4() -> Result<(), DbError>
+{
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+        connection.set_active_database(Some("testdb"))?;
+
+        let input = "é'\\ü";
+        let literal = connection
+            .dialect()
+            .value_to_literal(&Value::Text(input.to_string()));
+        assert!(
+            literal.starts_with("_utf8mb4 X'"),
+            "the input must take the hex branch, got {literal}"
+        );
+
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE hex_default_roundtrip (\
+             id INT PRIMARY KEY, \
+             latin1_value VARCHAR(32) CHARACTER SET latin1 DEFAULT ({literal}), \
+             utf8_value VARCHAR(32) CHARACTER SET utf8mb4 DEFAULT ({literal}))"
+        )))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO hex_default_roundtrip (id) VALUES (1)",
+        ))?;
+
+        // HEX() of the UTF-8 conversion avoids any client-side charset decoding.
+        let result = connection.execute(&QueryRequest::new(
+            "SELECT HEX(CONVERT(latin1_value USING utf8mb4)), HEX(utf8_value) \
+             FROM hex_default_roundtrip WHERE id = 1",
+        ))?;
+        let expected_hex = hex::encode(input.as_bytes()).to_uppercase();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0], Value::Text(expected_hex.clone()));
+        assert_eq!(result.rows[0][1], Value::Text(expected_hex));
+
+        let values = connection.execute(&QueryRequest::new(
+            "SELECT latin1_value, utf8_value FROM hex_default_roundtrip WHERE id = 1",
+        ))?;
+        assert_eq!(values.rows[0][0], Value::Text(input.to_string()));
+        assert_eq!(values.rows[0][1], Value::Text(input.to_string()));
 
         Ok(())
     })

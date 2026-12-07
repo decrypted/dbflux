@@ -435,6 +435,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "MCP 연결 정책 할당을 저장하지 못했습니다: %{error}"
     clear_policy: "MCP 연결 정책 할당을 지우지 못했습니다: %{error}"
+  profile_error:
+    save_failed: "연결 프로필을 저장하지 못했습니다: %{error}"
+    delete_failed: "연결 프로필을 삭제하지 못했습니다: %{error}"
   tab:
     main: 기본
     settings: 설정
@@ -572,8 +575,8 @@ connection_manager:
       hide_passphrase: 암호 문구 숨기기
     hint:
       no_native_picker: 이 시스템에는 기본 파일 선택기가 없습니다 — 위에 번들 경로를 입력하거나 붙여넣으세요.
-      external_refs: 외부 값 참조는 그대로 전달됩니다
-      external_refs_body: SSM, Secrets Manager, 환경 변수 참조는 변경 없이 가져와지며 연결 시 이 머신에서 확인됩니다.
+      external_refs: 나열된 값 참조는 이 머신에서 읽힙니다
+      external_refs_body: "연결할 때 위에 나열된 각 참조(환경 변수, 파일, dotenv, SSM 또는 Secrets Manager)가 이 머신에서 읽히며, 비밀번호를 채우는 참조의 값은 연결이 사용하는 호스트로 전송됩니다. 신뢰하는 번들만 가져오세요."
       leave_empty_skip: 건너뛰려면 비워 두세요.
       select_profile_or_skip: "프로필을 선택하거나 건너뛰세요:"
     modal_title: 가져오기
@@ -599,6 +602,11 @@ connection_manager:
         one: "값 %{count}개는 가져온 후 필요할 수 있습니다 — 번들에서 생략된 비밀은 입력하거나 건너뛸 수 있습니다."
         many: "값 %{count}개는 가져온 후 필요할 수 있습니다 — 번들에서 생략된 비밀은 입력하거나 건너뛸 수 있습니다."
       driver_not_installed_banner: 하나 이상의 연결이 이 머신에 설치되지 않은 드라이버를 참조하므로 건너뜁니다.
+      hooks_disabled_banner: "가져온 훅은 비활성화됩니다"
+      hooks_disabled_body: "번들의 훅은 연결의 훅 탭에서 직접 활성화하기 전에는 실행되지 않습니다. 아래 각 훅을 먼저 확인하세요."
+      hooks_title: "“%{name}”의 훅"
+      value_refs_title_host: "“%{name}”은(는) 이 머신에서 아래 값을 읽고 %{host}에 연결합니다"
+      value_refs_title: "“%{name}”은(는) 이 머신에서 아래 값을 읽습니다"
     conflict_kind:
       auth_profile: 인증 프로필
       ssh_tunnel: SSH 터널
@@ -1235,6 +1243,8 @@ document:
       no_connection_selected: 선택한 연결이 없습니다
       connection_not_found: 연결을 찾을 수 없습니다
       connection_error: "연결 오류: %{error}"
+      several_statements: "차트는 하나의 문만 실행합니다. 이 쿼리에는 %{count}개가 있습니다."
+      not_a_read: "차트는 데이터를 읽는 문만 실행합니다."
       collection_source_unsupported: "ChartDocument에서는 컬렉션 소스를 지원하지 않습니다. DataDocument를 통해 열어야 합니다."
     metric_picker:
       apply: 적용
@@ -4401,6 +4411,11 @@ hooks:
   tab:
     intro: 설정 -> 훅에서 구성한 재사용 가능한 훅을 선택하세요.
     lua_process_run_note: 선택한 훅은 Lua process.run을 사용하도록 설정하며 사용자 권한으로 외부 프로그램을 실행할 수 있습니다.
+key_hints:
+  leader: "리더"
+  cancel: 다른 키를 누르면 취소됩니다
+  more: "+%{count}개 더 보기"
+  group: "바인딩 %{count}개"
 language:
   native_name: 한국어
 login:
@@ -4976,6 +4991,9 @@ settings:
     mcp_approval_notifications:
       label: "MCP 에이전트가 승인을 요청하면 알림"
       hint: "데스크톱 알림을 표시하며, DBFlux가 활성 상태일 때는 앱 내 알림으로 표시합니다."
+    reduce_motion:
+      label: "동작 줄이기"
+      hint: "인터페이스 변경을 애니메이션 없이 즉시 표시합니다."
     share_stable_db:
       label: 안정 데이터베이스 사용
       error: 공유 데이터베이스 설정을 업데이트하지 못했습니다
@@ -5005,6 +5023,32 @@ settings:
     title: "키보드 단축키"
     subtitle: "컨텍스트별 모든 명령과 키. 연필을 눌러 새 키 조합을 기록합니다."
     filter_placeholder: "명령 또는 키로 필터"
+    key_hints:
+      group: "키 힌트"
+      enabled:
+        label: "키 힌트 표시"
+        hint: "키 시퀀스가 대기 중일 때 다음에 올 수 있는 키를 나열합니다."
+      style:
+        label: "스타일"
+        island: 아일랜드
+        bar: 바
+        corner: 모서리
+      delay:
+        label: "지연"
+        hint: "모든 트리거에 대해 표시하기 전에 기다리는 시간입니다."
+        unit: "ms"
+      order:
+        label: "순서"
+        keymap: "키맵 순서"
+        alphabetical: 알파벳순
+        hint: "알파벳순은 키 기준으로 정렬합니다."
+      scope:
+        label: "표시 조건"
+        leader_only: "리더 키만"
+        any_pending: "대기 중인 모든 키"
+        hint: "대기 중인 모든 키는 결과 그리드의 d d와 y y도 포함합니다."
+    bindings:
+      group: 바인딩
     binding_count:
       one: "바인딩 1개"
       many: "바인딩 %{count}개"
@@ -5426,6 +5470,8 @@ settings:
     inherited_from_named: "%{trigger} '%{name}'에서 상속되었습니다."
     error:
       secret_store_failed: 프로필의 비밀을 저장하지 못했습니다(OS 키링이 잠겨 있거나 사용할 수 없을 수 있음). 다시 시작하면 유지되지 않습니다.
+      save_failed: "인증 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "인증 프로필을 삭제하지 못했습니다: %{error}"
       write_config_failed: "프로필을 구성에 쓰지 못했습니다: %{error}"
   mcp:
     badge:
@@ -5691,6 +5737,8 @@ settings:
       timeout_invalid: 타임아웃은 올바른 숫자(밀리초)여야 합니다
       duplicate_socket_id: "소켓 ID '%{id}'인 서비스가 이미 있습니다"
       save_failed: "RPC 서비스 구성을 저장하지 못했습니다: %{error}"
+      load_failed: "저장된 RPC 서비스를 읽지 못했습니다: %{error}"
+      save_blocked: "저장된 목록을 읽지 못해 RPC 서비스를 저장하지 않았습니다. DBFlux를 다시 시작한 후 다시 시도하세요."
     toast:
       saved: RPC 서비스를 저장했습니다. 변경 사항을 적용하려면 다시 시작해야 합니다.
       deleted: RPC 서비스를 삭제했습니다. 변경 사항을 적용하려면 다시 시작해야 합니다.
@@ -5751,6 +5799,7 @@ settings:
     error:
       host_and_user_required: 호스트와 사용자는 필수입니다
       save_failed: "SSH 터널 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "SSH 터널 프로필을 삭제하지 못했습니다: %{error}"
   proxies:
     group:
       authentication: "인증"
@@ -5787,6 +5836,7 @@ settings:
       disabled_caption: "끔"
     error:
       save_failed: "프록시 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "프록시 프로필을 삭제하지 못했습니다: %{error}"
     action:
       save: 저장
       import: "가져오기"
@@ -5945,6 +5995,7 @@ sidebar:
     retry: "다시 시도"
     edit: "연결 편집"
     audit: "감사에서 보기"
+    dismiss: "닫기"
   confirm:
     delete_hint: 삭제를 확정하려면 x를 누르고, 취소하려면 ESC를 누르세요
     items:
@@ -5988,6 +6039,7 @@ sidebar:
     drop_collection: 컬렉션 삭제
     connect: 연결
     retry_connect: 다시 시도
+    dismiss_error: 오류 닫기
     disconnect: 연결 끊기
     edit: 편집
     duplicate: 복제
@@ -6160,6 +6212,7 @@ sidebar:
     script_operation_failed: "스크립트 작업에 실패했습니다: %{error}"
     list_secret_paths_failed: "시크릿 경로를 나열하지 못했습니다: %{error}"
   tree:
+    save_failed: "연결 트리를 저장할 수 없습니다: %{error}"
     container:
       relational: 테이블 (%{count})
       document: 컬렉션 (%{count})

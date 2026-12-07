@@ -29,7 +29,8 @@ use dbflux_core::{
     TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
     field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
     generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked, when_unchecked, with_default,
+    sanitize_uri, ssh_tab, validate_ddl_fragment, validate_dialect_column_type, when_checked,
+    when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
@@ -292,6 +293,10 @@ pub struct MssqlDialect;
 static MSSQL_DIALECT: MssqlDialect = MssqlDialect;
 
 impl SqlDialect for MssqlDialect {
+    fn bracket_quoted_identifiers(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -561,7 +566,7 @@ impl CodeGenerator for MssqlCodeGenerator {
     /// T-SQL's `ALTER TABLE ... ADD` grammar has no `COLUMN` keyword (unlike
     /// `DROP COLUMN` / `ALTER COLUMN`, which both require it).
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        validate_dialect_column_type(req.type_name, "column type", &MSSQL_DIALECT)?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
@@ -612,7 +617,7 @@ impl CodeGenerator for MssqlCodeGenerator {
         }
 
         if let Some(new_type) = req.new_type {
-            validate_ddl_fragment(new_type, "column type")?;
+            validate_dialect_column_type(new_type, "column type", &MSSQL_DIALECT)?;
         }
 
         let table = self.qualified(req.schema_name, req.table_name);
@@ -1090,24 +1095,6 @@ fn build_runtime() -> Result<Runtime, DbError> {
         })
 }
 
-/// Short, non-reversible fingerprint of a password for diagnostic logs.
-///
-/// Uses SHA-256 with a fixed seed string and returns the leading 16 hex chars
-/// of the digest. The point is to let users compare two values for equality
-/// (e.g. "did the password reaching tiberius differ from what I typed?")
-/// without ever exposing the password itself.
-fn password_fingerprint(password: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(b"dbflux-mssql-password-fingerprint:v1");
-    hasher.update(password.as_bytes());
-    let digest = hasher.finalize();
-    // SHA-256 always produces a 32-byte digest, so `get(..8)` is infallible —
-    // the `unwrap_or_default` is just to keep clippy's indexing_slicing lint
-    // happy without an `expect`.
-    hex::encode(digest.get(..8).unwrap_or_default())
-}
-
 /// Removes tiberius's per-response deadline (30 seconds by default since
 /// 0.13). The driver cannot honor a statement timeout safely, so a slow query
 /// runs until it finishes or the user cancels it, as it did before.
@@ -1225,14 +1212,6 @@ impl MssqlDriver {
     ) -> Result<Box<dyn Connection>, DbError> {
         let uri = inject_password_into_mssql_uri(base_uri, password);
         log::info!("Connecting to SQL Server via URI {}", sanitize_uri(&uri));
-        if let Some(pw) = password {
-            log::debug!(
-                "URI auth payload — password_chars: {}, password_bytes: {}, password_fingerprint: {}",
-                pw.chars().count(),
-                pw.len(),
-                password_fingerprint(pw),
-            );
-        }
 
         // Prefer our own URL parser when the URI looks like one
         // (`sqlserver://` / `mssql://`). Tiberius's ADO parser is too
@@ -1317,13 +1296,6 @@ impl MssqlDriver {
         );
 
         let resolved_password = password.unwrap_or("");
-        log::debug!(
-            "Auth payload — user_len: {}, password_chars: {}, password_bytes: {}, password_fingerprint: {}",
-            config.user.chars().count(),
-            resolved_password.chars().count(),
-            resolved_password.len(),
-            password_fingerprint(resolved_password),
-        );
 
         let tiberius_config = build_tiberius_config(&MssqlConnectParams {
             host: &config.host,
@@ -5752,6 +5724,22 @@ fn dependents_from_rows(rows: Vec<(String, String, String)>) -> Vec<dbflux_core:
 #[cfg(test)]
 mod tests {
     #[test]
+    fn mssql_declares_bracket_quoted_identifiers_for_check_conditions() {
+        use dbflux_core::SqlDialect as _;
+
+        let dialect = &super::MSSQL_DIALECT;
+        assert!(dialect.bracket_quoted_identifiers());
+        assert!(
+            dbflux_core::validate_check_condition(
+                "[qty)name] > 0 AND [it's] <> 'x'",
+                "check condition",
+                dialect.bracket_quoted_identifiers()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn mssql_type_value_expressions() {
         use dbflux_core::SqlDialect as _;
 
@@ -7406,6 +7394,46 @@ mod tests {
             statements,
             vec!["ALTER TABLE [dbo].[users] ADD [age] INT NOT NULL DEFAULT 0;"]
         );
+    }
+
+    #[test]
+    fn mssql_codegen_accepts_bracket_quoted_alias_types() {
+        let generator = MssqlCodeGenerator;
+        let add = |type_name: &str| {
+            generator.generate_add_column(&AddColumnRequest {
+                table_name: "users",
+                schema_name: Some("dbo"),
+                column_name: "code",
+                type_name,
+                nullable: true,
+                default: None,
+            })
+        };
+
+        assert_eq!(
+            add("[dbo].[Order Code]").expect("bracketed alias type"),
+            vec!["ALTER TABLE [dbo].[users] ADD [code] [dbo].[Order Code];"]
+        );
+
+        for smuggled in [
+            "[dbo].[Order Code], DROP COLUMN x",
+            "[dbo].[Order Code] DROP COLUMN x",
+            "[x]; DROP TABLE t",
+            "[a'b]",
+            "int, [x]",
+        ] {
+            assert!(add(smuggled).is_err(), "{smuggled} must be rejected");
+        }
+
+        let alter = generator.generate_alter_column(&AlterColumnRequest {
+            table_name: "users",
+            schema_name: Some("dbo"),
+            column_name: "code",
+            new_type: Some("[dbo].[Order Code]"),
+            nullable: Some(true),
+            default: None,
+        });
+        assert!(alter.is_ok(), "{alter:?}");
     }
 
     #[test]

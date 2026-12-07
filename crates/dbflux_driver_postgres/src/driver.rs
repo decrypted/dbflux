@@ -31,8 +31,8 @@ use dbflux_core::{
     field_password, field_required, field_use_uri, generate_create_table, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_truncate,
     generate_update_template, render_semantic_filter_sql, sanitize_uri, ssh_tab,
-    strip_leading_comments, validate_ddl_fragment, when_checked, when_unchecked, with_default,
-    with_help,
+    strip_leading_comments, validate_column_type, validate_ddl_fragment, when_checked,
+    when_unchecked, with_default, with_help,
 };
 use dbflux_core::{
     StatementLocator, char_position_to_byte_offset, decode_uri_component, split_uri_host_port,
@@ -47,6 +47,9 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 
+mod selected_schema;
+
+use self::selected_schema::SelectedSchemaSession;
 use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
@@ -526,7 +529,7 @@ impl CodeGenerator for PostgresCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        validate_column_type(req.type_name, "column type")?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
@@ -561,7 +564,7 @@ impl CodeGenerator for PostgresCodeGenerator {
 
     fn generate_alter_column(&self, req: &AlterColumnRequest) -> Result<Vec<String>, DdlRejection> {
         if let Some(new_type) = req.new_type {
-            validate_ddl_fragment(new_type, "column type")?;
+            validate_column_type(new_type, "column type")?;
         }
         if let Some(DefaultSpec::Set(value)) = req.default {
             validate_ddl_fragment(value, "column default")?;
@@ -1265,11 +1268,13 @@ impl PostgresDriver {
         let notices = NoticeBuffer::default();
 
         if ssl_mode == PgSslMode::Disable {
-            let client = connect_client(&uri, NoTls, &notices)
+            let mut client = connect_client(&uri, NoTls, &notices)
                 .map_err(|e| format_pg_uri_error(&e, base_uri))?;
 
             let cancel_token = client.cancel_token();
             log::info!("[CONNECT] PostgreSQL connection established via URI");
+
+            let selected_schema = SelectedSchemaSession::capture(&mut client);
 
             return Ok(Box::new(PostgresConnection {
                 client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
@@ -1278,6 +1283,7 @@ impl PostgresDriver {
                 cancel_token,
                 active_query: Arc::new(RwLock::new(None)),
                 cancel_state: Arc::default(),
+                selected_schema,
             }));
         }
 
@@ -1286,7 +1292,7 @@ impl PostgresDriver {
             &tls_files,
         )?);
 
-        let client = match connect_client(&uri, tls, &notices) {
+        let mut client = match connect_client(&uri, tls, &notices) {
             Ok(c) => c,
             Err(e) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&e) => {
                 log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
@@ -1299,6 +1305,8 @@ impl PostgresDriver {
         let cancel_token = client.cancel_token();
         log::info!("[CONNECT] PostgreSQL connection established via URI");
 
+        let selected_schema = SelectedSchemaSession::capture(&mut client);
+
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
@@ -1306,6 +1314,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema,
         }))
     }
 
@@ -1322,10 +1331,12 @@ impl PostgresDriver {
         );
 
         let notices = NoticeBuffer::default();
-        let client = connect_postgres(params, &notices)?;
+        let mut client = connect_postgres(params, &notices)?;
 
         let cancel_token = client.cancel_token();
         log::info!("Successfully connected to {}:{}", params.host, params.port);
+
+        let selected_schema = SelectedSchemaSession::capture(&mut client);
 
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
@@ -1334,6 +1345,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema,
         }))
     }
 
@@ -1360,7 +1372,7 @@ impl PostgresDriver {
         let phase_start = Instant::now();
 
         let notices = NoticeBuffer::default();
-        let client = connect_postgres(
+        let mut client = connect_postgres(
             &PostgresConnectParams {
                 host: "127.0.0.1",
                 port: local_port,
@@ -1388,6 +1400,8 @@ impl PostgresDriver {
             ssh_host
         );
 
+        let selected_schema = SelectedSchemaSession::capture(&mut client);
+
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
@@ -1395,6 +1409,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema,
         }))
     }
 }
@@ -1507,6 +1522,7 @@ pub struct PostgresConnection {
     cancel_token: PgCancelToken,
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_state: Arc<CancelState>,
+    selected_schema: SelectedSchemaSession,
 }
 
 struct PostgresCancelHandle {
@@ -2153,6 +2169,8 @@ impl Connection for PostgresConnection {
         // block) raise no notice on success, and an error result drops the
         // notices, so the drained buffer holds only the user's statements.
         self.notices.clear();
+
+        self.selected_schema.apply(&mut client, req)?;
 
         let routed = if req.read_only.is_required() {
             Some(execute_read_only_request(
@@ -8861,6 +8879,72 @@ mod tests {
             generator.generate_add_column(&legit).is_ok(),
             "legitimate VARCHAR(255)/now() must still pass"
         );
+    }
+
+    #[test]
+    fn postgres_codegen_rejects_clause_smuggling_column_types() {
+        let generator = PostgresCodeGenerator;
+
+        let smuggled_add = AddColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "age",
+            type_name: "int, DROP COLUMN x",
+            nullable: true,
+            default: None,
+        };
+        assert!(generator.generate_add_column(&smuggled_add).is_err());
+
+        let smuggled_alter = AlterColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "age",
+            new_type: Some("int, DROP COLUMN x"),
+            nullable: None,
+            default: None,
+        };
+        assert!(generator.generate_alter_column(&smuggled_alter).is_err());
+    }
+
+    #[test]
+    fn postgres_codegen_accepts_legitimate_column_types() {
+        let generator = PostgresCodeGenerator;
+
+        for type_name in [
+            "numeric(10,2)",
+            "double precision",
+            "timestamp with time zone",
+            "geometry(Point,4326)",
+            "vector(3)",
+            "text[]",
+            "character varying(20)",
+        ] {
+            let add = AddColumnRequest {
+                table_name: "t",
+                schema_name: None,
+                column_name: "c",
+                type_name,
+                nullable: true,
+                default: None,
+            };
+            assert!(
+                generator.generate_add_column(&add).is_ok(),
+                "{type_name} must be accepted"
+            );
+
+            let alter = AlterColumnRequest {
+                table_name: "t",
+                schema_name: None,
+                column_name: "c",
+                new_type: Some(type_name),
+                nullable: None,
+                default: None,
+            };
+            assert!(
+                generator.generate_alter_column(&alter).is_ok(),
+                "{type_name} must be accepted"
+            );
+        }
     }
 
     #[test]

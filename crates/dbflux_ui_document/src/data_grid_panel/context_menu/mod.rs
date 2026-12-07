@@ -4759,17 +4759,26 @@ mod tests {
         assert!(!without_row.contains(&item_label("document.data.context_menu.item.view_value")));
     }
 
-    /// Copy as Markdown and Copy column name sit right after Copy, and the
-    /// document menu, which has no columns or table, leaves both out.
+    /// Copy as CSV, JSON and Markdown, then Copy column name, sit right after
+    /// Copy, and the document menu, which has no columns or table, leaves out
+    /// Copy as Markdown and Copy column name.
     #[test]
     fn copy_column_name_follows_copy_in_the_table_menu_only() {
         let table = DataGridPanel::build_context_menu_items(false, false, true, false, true);
         assert_eq!(
             table[1].action,
-            Some(dbflux_components::components::data_table::ContextMenuAction::CopyAsMarkdown)
+            Some(dbflux_components::components::data_table::ContextMenuAction::CopyAsCsv)
         );
         assert_eq!(
             table[2].action,
+            Some(dbflux_components::components::data_table::ContextMenuAction::CopyAsJson)
+        );
+        assert_eq!(
+            table[3].action,
+            Some(dbflux_components::components::data_table::ContextMenuAction::CopyAsMarkdown)
+        );
+        assert_eq!(
+            table[4].action,
             Some(dbflux_components::components::data_table::ContextMenuAction::CopyColumnName)
         );
 

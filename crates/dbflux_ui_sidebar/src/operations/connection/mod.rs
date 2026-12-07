@@ -186,6 +186,91 @@ impl Sidebar {
         self.connect_to_profile_inner(profile_id, None, false, remembered_password, cx);
     }
 
+    /// Connects every profile marked "Connect on startup" that is not
+    /// connected and not already connecting.
+    ///
+    /// Each one goes through [`Self::connect_to_profile`], so tunnels, hooks,
+    /// keyring secrets and connect errors behave as they do for a click.
+    pub fn connect_profiles_on_startup(&mut self, cx: &mut Context<Self>) {
+        let profile_ids: Vec<Uuid> = {
+            let state = self.app_state.read(cx);
+            state
+                .profiles()
+                .iter()
+                .filter(|profile| profile.connect_on_startup)
+                .map(|profile| profile.id)
+                .filter(|profile_id| {
+                    !state.connections().contains_key(profile_id)
+                        && !state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(
+                            *profile_id,
+                        ))
+                })
+                .collect()
+        };
+
+        let mut unsaved_password_names = Vec::new();
+        for profile_id in profile_ids {
+            if let Some(name) = self.connect_on_startup(profile_id, cx) {
+                unsaved_password_names.push(name);
+            }
+        }
+
+        if !unsaved_password_names.is_empty() {
+            self.push_startup_toast(crate::labels::startup_needs_password_toast_label(
+                &unsaved_password_names,
+            ));
+            self.refresh_tree(cx);
+            cx.notify();
+        }
+    }
+
+    /// Starts one startup connect, or returns the profile name when its
+    /// password is not saved.
+    ///
+    /// The password prompt shows one profile at a time, so prompting for
+    /// several at startup would drop all but the last without a trace. A
+    /// recorded failure marks each one instead, and its Retry prompts.
+    fn connect_on_startup(&mut self, profile_id: Uuid, cx: &mut Context<Self>) -> Option<String> {
+        let prompt = self
+            .app_state
+            .read(cx)
+            .connection_password_prompt(profile_id);
+
+        if let Some(prompt) = prompt {
+            let message = crate::labels::startup_needs_password_label(&prompt.profile_name);
+
+            self.app_state.update(cx, |state, cx| {
+                state.record_connect_failure(profile_id, message);
+                cx.emit(AppStateChanged);
+            });
+            return Some(prompt.profile_name);
+        }
+
+        self.startup_connects.insert(profile_id);
+        self.connect_to_profile(profile_id, cx);
+        // The connect consumes the mark synchronously; drop it when it
+        // returned before reaching that point.
+        self.startup_connects.remove(&profile_id);
+        None
+    }
+
+    /// Shows a startup notice without replacing one that has not been shown
+    /// yet, so several profiles failing in the same frame are all named.
+    pub(crate) fn push_startup_toast(&mut self, message: String) {
+        match &mut self.pending_toast {
+            Some(pending) if pending.is_error => {
+                pending.message.push('\n');
+                pending.message.push_str(&message);
+            }
+            _ => {
+                self.pending_toast = Some(PendingToast {
+                    message,
+                    is_error: true,
+                });
+            }
+        }
+    }
+
     /// Disconnect a live session and reconnect once the connection has fully
     /// cleared. Used by the "Reconnect now" prompt that fires after the user
     /// edits a profile that is currently connected — the new settings only take
@@ -285,6 +370,8 @@ impl Sidebar {
         password: Option<SecretString>,
         cx: &mut Context<Self>,
     ) {
+        let from_startup = self.startup_connects.remove(&profile_id);
+
         let uses_pipeline = {
             let app_state = self.app_state.read(cx);
 
@@ -304,6 +391,7 @@ impl Sidebar {
             profile_id,
             override_passphrase,
             last_attempt_failed,
+            from_startup,
             password,
             cx,
         );

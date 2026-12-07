@@ -126,13 +126,25 @@ Claude: I can see the following MCP tools available: connect, list_connections, 
 | `describe_object` | Get table/collection schema | Metadata |
 | `explain_query` | Get query execution plan | Metadata |
 
+### Root Sections
+
+The object kinds a driver declares at the root of a connection (object-storage buckets today), through the same `RootSectionSource` seam the sidebar renders.
+
+| Tool | Description | Classification |
+|------|-------------|----------------|
+| `list_root_sections` | List the sections the connection declares, with each section's item actions and their classifications | Metadata |
+| `list_root_section_items` | One page of a section's items. `page_token` continues from the previous `next_page_token` | Metadata |
+| `run_root_section_action` | Run one declared item action, for example deleting a bucket. The classification the driver declared for that action is the one the policy engine evaluates | Declared by the action |
+
+A section id, action id or item id the connection does not declare is refused as an invalid parameter before any item action runs. Proving it needs the connection's own declaration, so the refusal reads that declaration first and names no declared id: `list_root_sections` reports them, once policy allows it. An item is proved against the section's listing before the policy decision only when the policy already lets that client list the section's items; otherwise the same proof runs inside the authorized call, so a denial cannot tell a missing item from a listed one. The walk reads at most 100 pages: an item it finds is verified whatever the listing's length, and only an item it has not found with another page still unread is refused, with an error saying the item could not be verified and no action ran. Such an item is never reported as missing. An action above `read` on a read-only profile is denied with `connection_read_only`.
+
 ### Data Queries
 
 | Tool | Description | Classification |
 |------|-------------|----------------|
 | `select_data` | Query data with WHERE clause, optionally across joined tables | Read |
 | `count_records` | Count records matching filter | Read |
-| `aggregate_data` | Aggregate data (COUNT, SUM, AVG, MIN, MAX) | Read |
+| `aggregate_data` | Aggregate data (COUNT, SUM, AVG, MIN, MAX); `limit` defaults to 100 and is capped at 10000 | Read |
 
 #### Joins in `select_data`
 
@@ -199,12 +211,16 @@ See [DDL Safety Guide](./docs/DDL_SAFETY.md) for detailed classification rules.
 |------|-------------|----------------|
 | `list_scripts` | List saved scripts | Metadata |
 | `get_script` | Get script content | Metadata |
-| `create_script` | Create new script file | Write |
-| `update_script` | Update script content | Write |
+| `create_script` | Create new query-language script file (`sql`, `js`, `mongodb`, `redis`, `red`, `cypher`, `cyp`, `influxql`, `flux`, `cql`, `cwli`, `ppl`; any case) | Write |
+| `update_script` | Update the content of an existing query-language script | Write |
 | `delete_script` | Delete script file | Destructive |
 | `execute_script` | Execute script against connection | Read / Write / Destructive |
 
 `execute_script` classifies the script body. A script classified as `Read` or `Metadata` runs where the database rejects data modification for the session: a read-only transaction on PostgreSQL, Redshift and MySQL/MariaDB, `PRAGMA query_only` on SQLite, and `readonly = 2` on ClickHouse. Where the driver cannot provide that, or the connection is already inside a transaction, the script is governed as a `Write`, so the policy approves or denies it like any other write. This does not stop functions with external effects, such as PostgreSQL `dblink_exec`, `COPY ... TO PROGRAM`, `lo_export`, `pg_terminate_backend` and advisory locks, or MySQL `GET_LOCK` and user-defined functions. Least-privilege database credentials remain the real boundary.
+
+An approval of `execute_script` covers the exact script content: the call is matched on the SHA-256 of the content that runs, so rewriting the file after an approval queues a new pending execution instead of running. The server reads the script once and runs the bytes it hashed. A client that is not trusted, or a connection without MCP enabled, is refused and audited before any connection is opened, so no PreConnect hook runs and no secret is read. Results are capped at 10000 rows, the same cap `select_data` and `aggregate_data` use.
+
+`create_script` and `update_script` only handle query-language files. A Lua, Python or shell script (`lua`, `py`, `sh`, `bash`, `ps1`, ...) is rejected with an error that lists the allowed extensions, because DBFlux runs those with the user's full capabilities when the user opens them.
 
 ### Approval & Audit
 

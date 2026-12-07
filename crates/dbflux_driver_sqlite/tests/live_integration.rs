@@ -75,10 +75,6 @@ fn sqlite_file_connect_ping_query_and_schema() -> Result<(), DbError> {
 // Schema introspection
 // ---------------------------------------------------------------------------
 
-/// `PRAGMA foreign_key_list` reports a NULL target column for a reference that
-/// names only the parent table, and `PRAGMA index_info` a NULL name for an
-/// expression column. Both are valid schemas, so reading them must neither
-/// fail nor lose the foreign key.
 /// A lone statement followed by a comment, which the editor sends as typed,
 /// runs as that one statement, bounded or not.
 #[test]
@@ -100,6 +96,10 @@ fn sqlite_runs_a_lone_statement_followed_by_a_comment() -> Result<(), DbError> {
     Ok(())
 }
 
+/// `PRAGMA foreign_key_list` reports a NULL target column for a reference that
+/// names only the parent table, and `PRAGMA index_info` a NULL name for an
+/// expression column. Both are valid schemas, so reading them must neither
+/// fail nor lose the foreign key.
 #[test]
 fn sqlite_schema_reads_implicit_foreign_key_targets_and_expression_indexes() -> Result<(), DbError>
 {

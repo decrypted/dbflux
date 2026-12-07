@@ -958,6 +958,8 @@ mod tests {
             ids,
             vec![
                 "copy",
+                "copy-as-csv",
+                "copy-as-json",
                 "copy-as-markdown",
                 "copy-column-name",
                 "view-value",

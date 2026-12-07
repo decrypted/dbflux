@@ -21,6 +21,7 @@ impl SettingsCoordinator {
     fn section_display_name(section: super::SettingsSectionId) -> String {
         match section {
             super::SettingsSectionId::General => dbflux_i18n::t!("settings.nav.general"),
+            super::SettingsSectionId::Appearance => dbflux_i18n::t!("settings.nav.appearance"),
             super::SettingsSectionId::Audit => dbflux_i18n::t!("settings.nav.audit"),
             #[cfg(feature = "mcp")]
             super::SettingsSectionId::McpClients => dbflux_i18n::t!("settings.nav.mcp_clients"),
@@ -29,6 +30,7 @@ impl SettingsCoordinator {
             #[cfg(feature = "mcp")]
             super::SettingsSectionId::McpPolicies => dbflux_i18n::t!("settings.nav.mcp_policies"),
             super::SettingsSectionId::Keybindings => dbflux_i18n::t!("settings.nav.keybindings"),
+            super::SettingsSectionId::Snippets => dbflux_i18n::t!("settings.nav.snippets"),
             super::SettingsSectionId::Updates => dbflux_i18n::t!("settings.nav.updates"),
             super::SettingsSectionId::Reset => dbflux_i18n::t!("settings.nav.reset"),
             super::SettingsSectionId::Proxies => dbflux_i18n::t!("settings.nav.proxies"),
@@ -472,6 +474,7 @@ mod section_title_i18n_tests {
     fn section_display_name_covers_every_section_with_non_empty_titles() {
         let sections: &[SettingsSectionId] = &[
             SettingsSectionId::General,
+            SettingsSectionId::Appearance,
             SettingsSectionId::Audit,
             #[cfg(feature = "mcp")]
             SettingsSectionId::McpClients,
@@ -480,6 +483,7 @@ mod section_title_i18n_tests {
             #[cfg(feature = "mcp")]
             SettingsSectionId::McpPolicies,
             SettingsSectionId::Keybindings,
+            SettingsSectionId::Snippets,
             SettingsSectionId::Updates,
             SettingsSectionId::Reset,
             SettingsSectionId::Proxies,

@@ -9,10 +9,12 @@ lateral. La ventana está organizada en secciones a lo largo del lado izquierdo.
 
 | Sección                                             | Cubre                                                                        |
 | --------------------------------------------------- | ---------------------------------------------------------------------------- |
-| [General](#general)                                 | Comportamiento a nivel de app: theme, inicio, refresh, seguridad de queries. |
+| [General](#general)                                 | Comportamiento a nivel de app: inicio, refresh, seguridad de queries. |
+| [Apariencia](#apariencia) | Theme, color de acento, densidad, idioma, fuentes y barras de desplazamiento. |
 | [Actualizaciones y privacidad](#actualizaciones-y-privacidad) | Comprobaciones de actualizaciones, el changelog y los niveles de telemetría opcionales. |
 | [Audit](#audit)                                     | Qué captura el audit log y cuánto tiempo se conserva.                        |
 | [Keybindings](#keybindings)                         | Explora y cambia el keymap.                                                  |
+| [Snippets](#snippets) | Plantillas que se insertan en el editor de queries por prefijo o desde el selector. |
 | [Actualizaciones](#actualizaciones)                 | Búsqueda de actualizaciones al iniciar y las novedades tras actualizar.      |
 | [Restablecer](#restablecer) | Borra tamaños recordados, disposiciones, historiales, las pestañas restauradas, los ajustes generales o el audit log. |
 | [Auth Profiles](#auth-profiles-proxies-ssh-tunnels) | Perfiles AWS SSO / shared-credentials.                                       |
@@ -34,7 +36,7 @@ Integration](MCP_AI_INTEGRATION.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/settings/general-dark.webp">
-  <img src="../images/settings/general-light.webp" alt="La ventana de Settings en la sección General, con los ajustes de apariencia, editor y arranque">
+  <img src="../images/settings/general-light.webp" alt="La ventana de Settings en la sección General, con los ajustes de editor y arranque">
 </picture>
 
 Guardar aplica los cambios al instante y los escribe en la base de datos de
@@ -44,69 +46,6 @@ plano, así que una base de datos lenta u ocupada nunca congela la ventana. El
 mensaje de éxito aparece cuando ya están en disco. Si la escritura falla, un
 error lo indica y los cambios siguen aplicados hasta que DBFlux se cierre;
 guarda de nuevo para conservarlos.
-
-### Apariencia
-
-| Setting      | Opciones                 | Default |
-| ------------ | ------------------------ | ------- |
-| **Theme**    | Follow system, Dark, Light | Dark  |
-| **Density**  | Default, Compact         | Default |
-| **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
-| **Language** | System y todos los idiomas con un catálogo de traducción incluido | System  |
-| **Fuente de la interfaz** | Predeterminada (Archivo) o cualquier fuente instalada | Predeterminada |
-| **Tamaño de fuente de la interfaz** | De 8 a 32 px, admite decimales | 13 |
-| **Fuente del editor** | Predeterminada (JetBrains Mono) o cualquier fuente instalada | Predeterminada |
-| **Tamaño de fuente del editor** | De 8 a 32 px, admite decimales | 13 |
-| **Fuente de la tabla de datos** | Igual que el editor o cualquier fuente instalada | Igual que el editor |
-| **Tamaño de fuente de la tabla de datos** | De 8 a 32 px, admite decimales | 12.5 |
-
-**Show scrollbars** decide cuándo aparecen las barras de desplazamiento de
-todas las ventanas: solo mientras el contenido se desplaza, mientras el puntero
-está sobre un área desplazable, o siempre. Se aplica a todas las ventanas
-abiertas en cuanto guardas.
-
-La barra horizontal de la cuadrícula de datos es la excepción: se muestra
-siempre, porque la mueve un desplazador aparte que nunca recibe eventos de la
-rueda y, de otro modo, quedaría oculta.
-
-Los cambios de fuente se aplican a todas las ventanas abiertas en cuanto
-guardas; no hace falta reiniciar. La fuente del editor también define el texto
-monoespaciado de la interfaz (metadatos, atajos de teclado, consola), y una
-fuente de interfaz personalizada también reemplaza la fuente expandida de las
-etiquetas de sección. Qué controla cada tamaño:
-
-- **Tamaño de fuente de la interfaz** escala todo el texto, las filas, los
-  controles y los íconos de la interfaz.
-- **Tamaño de fuente del editor** define el texto y la altura de línea del
-  editor de código, y el texto de la consola.
-- **Tamaño de fuente de la tabla de datos** define el texto de las celdas, la
-  altura de filas y encabezados, y el ancho automático de las columnas. Las
-  columnas que redimensionaste a mano conservan su ancho.
-
-`Ctrl+=` / `Cmd+=` y `Ctrl+-` / `Cmd+-` cambian los tres tamaños a la vez, 1 px
-cada uno, manteniendo sus proporciones, y `Ctrl+0` / `Cmd+0` restablece los
-valores predeterminados. Funcionan desde la ventana del espacio de trabajo,
-también están en la paleta de comandos y se pueden reasignar en
-[Keybindings](#keybindings). Un tamaño que ya está en 8 o 32 px se
-queda ahí mientras los demás siguen cambiando. Los nuevos tamaños se guardan
-como cualquier otra configuración, así que estos campos los muestran y se
-conservan al reiniciar.
-
-Las listas de fuentes tienen un campo de búsqueda, porque un sistema puede tener
-cientos de fuentes. Una fuente guardada que ya no está instalada sigue
-seleccionada, marcada como "(no instalada)", y DBFlux dibuja con la fuente
-predeterminada hasta que se vuelva a instalar; la tabla de datos recurre a la
-fuente del editor.
-
-La lista de idiomas se deriva de los catálogos de traducción incluidos con
-DBFlux: English aparece primero, seguido de los demás idiomas en un orden
-determinista y con sus nombres nativos. System sigue el locale del sistema
-operativo y recurre a English cuando ningún locale incluido coincide de forma no
-ambigua. Un cambio de idioma tiene efecto después de reiniciar DBFlux, por lo que
-el control muestra una nota permanente al respecto. Los catálogos parciales
-recurren a English para el texto general aún no traducido. Este release traduce,
-entre otras, las secciones General y Actualizaciones y privacidad; el resto de la
-UI se está convirtiendo crate por crate y permanece en English por ahora.
 
 ### Editor
 
@@ -145,7 +84,7 @@ UI se está convirtiendo crate por crate y permanece en English por ahora.
 | --------------------------------------- | ------- | --------------------------------------------------------- |
 | **Default refresh policy**              | Manual  | Manual o Interval auto-refresh para las data views.       |
 | **Default refresh interval (seconds)**  | 5       | Intervalo usado cuando la policy es Interval (mínimo 1).  |
-| **Max concurrent background tasks**     | 8       | Tope de las tareas de conexión y de esquema de todas las conexiones (mínimo 1). Cuentan las conexiones, desconexiones, cambios de base de datos, cargas de esquema y de detalles de tabla, actualizaciones y eliminaciones de esquema, y los escaneos key-value en curso. Por encima del tope, una nueva espera en una cola, por orden de llegada, y empieza cuando termina una en curso. Los hooks de una conexión se ejecutan dentro de su hueco y no cuentan aparte. |
+| **Max concurrent background tasks**     | 8       | Tope de las tareas de conexión y de esquema de todas las conexiones (mínimo 1). Cuentan las conexiones, desconexiones, cambios de base de datos, cargas de esquema y de detalles de tabla, actualizaciones y eliminaciones de esquema, y los escaneos key-value en curso. Por encima del tope, una nueva espera en una cola, por orden de llegada, y empieza cuando termina una en curso. Los hooks de una conexión se ejecutan dentro de su hueco y no cuentan aparte. Las pruebas de conexión (**Probar conexión**) no cuentan ni tienen límite. Una tarea que se está cancelando sigue contando hasta que se detiene. |
 | **Max concurrent queries per connection** | 8     | Cuántas queries y comandos se ejecutan a la vez en una conexión (mínimo 1): páginas del data grid, recuentos de filas, detalles de tabla y claves primarias, etiquetas de claves foráneas, ejecuciones del editor SQL, guardados y otras escrituras, exports, gráficos y paneles de dashboard, y búsquedas de filas similares. El resto espera en la cola de esa conexión. Cada conexión tiene su propio límite, así que una conexión ocupada no frena a otra. Una ejecución o un guardado explícitos pasan por delante de las lecturas en segundo plano en cola. |
 | **Max queued queries per connection**   | 50      | Cuántas queries pueden esperar en una conexión (mínimo 1). Con la cola llena, una nueva lectura en segundo plano se cancela con un aviso y su pestaña muestra el estado cancelado, así que recargar lo vuelve a intentar; una ejecución o un guardado explícitos ocupan en cambio el lugar de la lectura en segundo plano más antigua, que se cancela con el mismo aviso. Lo que espera aparece como En espera en el panel de tareas, se puede cancelar allí, y **Vaciar cola (N)** (`Shift+c` en el panel, la paleta de comandos o el menú de la conexión) cancela todo lo que espera en una conexión. |
 | **Pause auto-refresh on error**         | On      | Detiene el auto-refresh de una view después de que falla. |
@@ -168,6 +107,11 @@ puntero se va.
 Los avisos se apilan en la esquina superior derecha del área de documentos. Se
 muestran como máximo cuatro a la vez; los más antiguos se pliegan en una entrada
 *N más* que los expande o los descarta todos juntos.
+
+**Avisar cuando un agente MCP solicita aprobación** (activado de forma
+predeterminada, solo en builds con soporte MCP) muestra una notificación de
+escritorio cuando un agente MCP crea una aprobación pendiente, o un aviso dentro
+de la app cuando DBFlux tiene el foco.
 
 ### Seguridad de ejecución (confirmación de queries peligrosas)
 
@@ -230,6 +174,98 @@ ejecuta sus comandos sin él en los demás.
 
 Ver [Data & Privacy](PRIVACY.md#ubicaciones-de-datos) para cómo se separan
 las bases de datos Nightly y stable.
+
+## Apariencia
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/settings/appearance-dark.webp">
+  <img src="../images/settings/appearance-light.webp" alt="La ventana de Settings en la sección Apariencia, con los ajustes de tema, densidad, idioma, fuentes y barras de desplazamiento">
+</picture>
+
+Theme, color de acento, densidad, idioma, fuentes y barras de desplazamiento. Guardar funciona como se describe en [General](#general): aplica los cambios al instante y los escribe en segundo plano.
+
+| Setting      | Opciones                 | Default |
+| ------------ | ------------------------ | ------- |
+| **Theme**    | Follow system, Dark, Light | Dark  |
+| **Color de acento** | Un color `#RRGGBB` para Dark y otro para Light | El de la paleta (`#702963`) |
+| **Density**  | Default, Compact         | Default |
+| **Language** | System y todos los idiomas con un catálogo de traducción incluido | System  |
+| **Fuente de la interfaz** | Predeterminada (Archivo) o cualquier fuente instalada | Predeterminada |
+| **Tamaño de fuente de la interfaz** | De 8 a 32 px, admite decimales | 13 |
+| **Fuente del editor** | Predeterminada (JetBrains Mono) o cualquier fuente instalada | Predeterminada |
+| **Tamaño de fuente del editor** | De 8 a 32 px, admite decimales | 13 |
+| **Fuente de la tabla de datos** | Igual que el editor o cualquier fuente instalada | Igual que el editor |
+| **Tamaño de fuente de la tabla de datos** | De 8 a 32 px, admite decimales | 12.5 |
+| **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+
+**Color de acento** controla los botones primarios, las casillas marcadas, la
+barra de progreso, el cursor de texto, la selección, el anillo de foco y las
+filas seleccionadas (en la barra lateral y en la cuadrícula de datos), con sus
+tonos de hover, pressed y de texto. Cada paleta tiene su propio campo, con una
+muestra del color que aplica y un botón **Restablecer** (`R` sobre el campo) que
+devuelve el acento de la paleta; está deshabilitado mientras el campo ya lo
+contiene. Escribir el acento propio de la paleta cuenta como sin override. Lo que
+no sea `#RRGGBB` muestra «Usa un color como #RRGGBB.» bajo el campo, no se
+guarda y deja aplicado el acento que ya lo estaba (el personalizado guardado, o
+el de la paleta si no hay ninguno) hasta que el valor sea válido. El
+acento se aplica a todas las ventanas abiertas al guardar.
+
+Tu color es un punto de partida: DBFlux lo mueve hasta que se lee sobre el
+panel. Los rellenos (botones, casillas marcadas, barra de progreso, anillo de
+foco, cursor de texto y selección) se aclaran en Dark y se oscurecen en Light
+hasta alcanzar 3:1 contra el panel; el tono del texto hasta 4.5:1; y el texto de
+un botón primario pasa a casi negro cuando el blanco quedaría por debajo de 4.5:1
+sobre el relleno. El acento propio de la paleta se usa tal cual. Los colores de
+sintaxis, incluidas las keywords del editor y el árbol de esquemas, nunca siguen
+al acento.
+
+**Show scrollbars** decide cuándo aparecen las barras de desplazamiento de
+todas las ventanas: solo mientras el contenido se desplaza, mientras el puntero
+está sobre un área desplazable, o siempre. Se aplica a todas las ventanas
+abiertas en cuanto guardas.
+
+La barra horizontal de la cuadrícula de datos es la excepción: se muestra
+siempre, porque la mueve un desplazador aparte que nunca recibe eventos de la
+rueda y, de otro modo, quedaría oculta.
+
+Los cambios de fuente se aplican a todas las ventanas abiertas en cuanto
+guardas; no hace falta reiniciar. La fuente del editor también define el texto
+monoespaciado de la interfaz (metadatos, atajos de teclado, consola), y una
+fuente de interfaz personalizada también reemplaza la fuente expandida de las
+etiquetas de sección. Qué controla cada tamaño:
+
+- **Tamaño de fuente de la interfaz** escala todo el texto, las filas, los
+  controles y los íconos de la interfaz.
+- **Tamaño de fuente del editor** define el texto y la altura de línea del
+  editor de código, y el texto de la consola.
+- **Tamaño de fuente de la tabla de datos** define el texto de las celdas, la
+  altura de filas y encabezados, y el ancho automático de las columnas. Las
+  columnas que redimensionaste a mano conservan su ancho.
+
+`Ctrl+=` / `Cmd+=` y `Ctrl+-` / `Cmd+-` cambian los tres tamaños a la vez, 1 px
+cada uno, manteniendo sus proporciones, y `Ctrl+0` / `Cmd+0` restablece los
+valores predeterminados. Funcionan desde la ventana del espacio de trabajo,
+también están en la paleta de comandos y se pueden reasignar en
+[Keybindings](#keybindings). Un tamaño que ya está en 8 o 32 px se
+queda ahí mientras los demás siguen cambiando. Los nuevos tamaños se guardan
+como cualquier otra configuración, así que estos campos los muestran y se
+conservan al reiniciar.
+
+Las listas de fuentes tienen un campo de búsqueda, porque un sistema puede tener
+cientos de fuentes. Una fuente guardada que ya no está instalada sigue
+seleccionada, marcada como "(no instalada)", y DBFlux dibuja con la fuente
+predeterminada hasta que se vuelva a instalar; la tabla de datos recurre a la
+fuente del editor.
+
+La lista de idiomas se deriva de los catálogos de traducción incluidos con
+DBFlux: English aparece primero, seguido de los demás idiomas en un orden
+determinista y con sus nombres nativos. System sigue el locale del sistema
+operativo y recurre a English cuando ningún locale incluido coincide de forma no
+ambigua. Un cambio de idioma tiene efecto después de reiniciar DBFlux, por lo que
+el control muestra una nota permanente al respecto. Los catálogos parciales
+recurren a English para el texto general aún no traducido. Este release traduce,
+entre otras, las secciones General y Actualizaciones y privacidad; el resto de la
+UI se está convirtiendo crate por crate y permanece en English por ahora.
 
 ---
 
@@ -409,6 +445,22 @@ tras el más corto para ver si sigue el más largo), y "captura texto escrito"
 cuando una letra sola se asigna donde se escribe texto, como un campo de texto o
 el editor de código fuera de los modos Normal y Visual de Vim.
 
+**Comandos sin atajo por defecto.** Settings lista los comandos que declaran un
+contexto propio y se distribuyen sin tecla en él, como **Copiar como Markdown**
+en Results, en ese contexto con **Sin atajo**. Un comando sin contexto propio,
+como **Ir al error de la consulta**, no aparece. Pulsa el lápiz para asignarle teclas, como en
+cualquier otra fila: el atajo funciona al instante, se comprueban sus conflictos
+y cuenta como modificado. Su flecha de restablecer, o **Quitar atajo**, lo
+devuelve a sin binding. Las versiones de DBFlux anteriores a esta función
+ignoran la fila guardada.
+
+Una tecla imprimible sola (letra, dígito, símbolo o Espacio) que asignes a un
+comando así, o a la que muevas un binding por defecto, se aplica en Results,
+Audit e Inspector solo mientras ningún campo de texto tiene el foco, así que la
+letra se sigue escribiendo en un filtro o un campo de búsqueda. Los acordes con
+Ctrl, Alt o Cmd, las teclas de función y las flechas mantienen la condición propia del atajo, y una condición de
+contexto que fijes tú se usa tal cual.
+
 **Restablecer.** Un binding modificado muestra una flecha que restablece sus
 teclas y su contexto por defecto (`r` sobre un binding seleccionado hace lo
 mismo, y `Delete` quita su atajo). **Restablecer predeterminados** en el pie
@@ -421,6 +473,39 @@ guardan tus modificaciones, en la tabla `cfg_keybinding_overrides` de
 `dbflux.db`, así que los bindings que no cambiaste siguen los valores por defecto
 de futuras versiones. Una modificación cuyo binding por defecto elimina una
 versión posterior se ignora.
+
+---
+
+## Snippets
+
+Esta sección gestiona las plantillas que insertas en el editor de queries, por
+prefijo o desde el selector de snippets (ver [Editor → Snippets](EDITOR.md#snippets)).
+Está en el grupo General, justo después de Keybindings (**Fragmentos** en la
+interfaz en español).
+
+La lista de la izquierda muestra cada snippet con su nombre, su prefijo, su
+lenguaje y una etiqueta **Integrado** en los que incluye DBFlux. **Nuevo
+fragmento** abre un formulario en blanco; al seleccionar una fila se abre ese
+snippet. Con el teclado, `j` / `k` recorren la lista, `n` empieza un snippet
+nuevo y `d` borra el abierto.
+
+| Campo | Descripción |
+|---|---|
+| **Nombre** | Cómo se llama el snippet en la lista y en el selector. Los nombres no tienen que ser únicos. |
+| **Prefijo** | Lo que escribes en el editor para ver el snippet en el menú de autocompletado. Único por lenguaje: dos snippets de SQL no pueden compartir prefijo. |
+| **Lenguaje** | El lenguaje de query de los editores donde aparece el snippet. Por ahora SQL es la única opción. |
+| **Cuerpo** | El texto que se inserta, con los marcadores `$1`, `${1:default}` y `$0`. Repetir un número refleja el campo. |
+
+**Guardar** (`Ctrl+S`; el botón dice **Actualizar** en un snippet existente)
+comprueba el formulario y muestra bajo el campo lo que falla: *El nombre es
+obligatorio*, *El prefijo es obligatorio*, *El cuerpo es obligatorio*, *Otro
+fragmento de SQL ya usa el prefijo sel*, o el error del marcador con su línea,
+su columna y el texto afectado (*Marcador sin cerrar en la línea 2, columna 6:
+${1:table*). No se guarda nada hasta que todos los campos son válidos.
+**Eliminar** pide confirmación antes.
+
+Los seis snippets de SQL integrados son filas normales: edítalos o bórralos como
+los tuyos. Un snippet integrado que borras sigue borrado.
 
 ---
 

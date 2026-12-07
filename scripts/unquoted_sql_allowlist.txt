@@ -98,3 +98,6 @@ crates/dbflux_core/src/connection/uri/mod.rs:uri_host: not SQL (URI authority; b
 crates/dbflux_driver_mssql/src/driver.rs:mssql_column_lookup_sql: escaped inline (escape_string doubles quotes; T-SQL has no backslash escapes)
 crates/dbflux_driver_mssql/src/driver.rs:mssql_column_lookup_sql: escaped inline (escape_string doubles quotes; T-SQL has no backslash escapes)
 crates/dbflux_driver_mysql/src/driver.rs:mysql_generated_columns_sql: constant (GENERATED_COLUMN_NAME_PREFIX)
+crates/dbflux_driver_mssql/src/plan/condition.rs:column_text: not SQL (plan-node display text built from SHOWPLAN XML attributes, never executed)
+crates/dbflux_driver_mssql/src/plan/condition.rs:column_text: not SQL (plan-node display text built from SHOWPLAN XML attributes, never executed)
+crates/dbflux_driver_mysql/src/plan/mod.rs:container_node: not SQL (error message text)

@@ -72,7 +72,8 @@ pub enum ContextMenuAction {
     CopyAsSqlInList,
     /// Copy one INSERT statement per selected row.
     CopyAsInsertStatements,
-    /// Copy the selection as a Markdown table.
+    /// Copy the selected cells, or the whole loaded result when one cell is
+    /// selected, as a Markdown table.
     CopyAsMarkdown,
     /// Paste from clipboard into the selected cell.
     Paste,

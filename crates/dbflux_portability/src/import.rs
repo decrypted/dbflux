@@ -656,7 +656,11 @@ pub fn apply(
         // block the entire import; the user can add missing refs manually after import.
         profile.value_refs = restore_value_refs(conn_entry);
 
-        profile.hooks = bundle_hooks(conn_entry, secrets);
+        // Imported hooks are always disabled, whatever the bundle says: it comes
+        // from someone else and a hook runs code with the user's privileges on
+        // connect. The user reviews and enables each one in the Connection
+        // Manager Hooks tab.
+        profile.hooks = bundle_hooks(conn_entry, secrets).map(disable_all_hooks);
 
         // Restore settings_overrides when the bundle included them.
         if conn_entry.include_settings_overrides {
@@ -753,7 +757,7 @@ pub(crate) fn bundle_hooks(
 /// Returns `None` when the payload is absent or the top-level deserialization fails.
 /// Individual env-key lookup failures are silently skipped — a missing env key is
 /// preferable to blocking the entire import.
-fn restore_hooks(
+pub(crate) fn restore_hooks(
     payload: &toml::Value,
     bundle_local_id: &str,
     decrypted_secrets: Option<&HashMap<String, String>>,
@@ -791,6 +795,21 @@ fn restore_hooks(
     );
 
     Some(hooks)
+}
+
+/// Turns off every hook so imported code never runs before the user enables it.
+fn disable_all_hooks(mut hooks: dbflux_core::ConnectionHooks) -> dbflux_core::ConnectionHooks {
+    for phase in [
+        dbflux_core::HookPhase::PreConnect,
+        dbflux_core::HookPhase::PostConnect,
+        dbflux_core::HookPhase::PreDisconnect,
+        dbflux_core::HookPhase::PostDisconnect,
+    ] {
+        for hook in hooks.phase_hooks_mut(phase) {
+            hook.enabled = false;
+        }
+    }
+    hooks
 }
 
 /// Repopulate the `env` map for each hook in a phase slice from the decrypted secrets.

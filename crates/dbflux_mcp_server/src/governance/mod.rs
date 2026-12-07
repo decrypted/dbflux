@@ -19,6 +19,7 @@ use rmcp::model::ContentBlock;
 use rmcp::model::{CallToolResult, ErrorData as McpError};
 use std::future::Future;
 
+use crate::execution::report::{ExecutionTracking, McpExecutionReporter};
 use crate::state::ServerState;
 
 /// Optional audit details that a tool handler can return alongside its result.
@@ -32,6 +33,55 @@ pub struct AuditDetails {
     pub query: Option<String>,
 }
 
+/// What a tool knows about its call before it runs, beyond the arguments the
+/// client sent.
+///
+/// `payload` is merged into the arguments the approval queue matches, so an
+/// approval covers exactly the data the tool will act on: a script's content
+/// hash, for example, which the arguments (a path) do not carry. `target` names
+/// what the call acts on and is merged into the `details_json` of the call's
+/// execution audit event, whether it succeeded or failed.
+#[derive(Debug, Default, Clone)]
+pub struct CallBinding {
+    pub payload: serde_json::Map<String, serde_json::Value>,
+    pub target: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Where [`GovernanceMiddleware::authorize_bound`] left a call.
+pub(crate) enum Authorization {
+    /// The call may run; the outcome carries its correlation id.
+    Allowed(AuthorizationOutcome),
+    /// The call does not run now: the answer is the queued-for-approval
+    /// result or the refusal the client receives.
+    Stopped(Result<CallToolResult, McpError>),
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub(crate) fn content_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// `arguments` with the entries of `extension` added. A call whose arguments
+/// are not an object (none were recorded) matches on the extension alone.
+fn merge_payload(
+    arguments: serde_json::Value,
+    extension: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    if extension.is_empty() {
+        return arguments;
+    }
+
+    let mut merged = match arguments {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    merged.extend(extension.clone());
+
+    serde_json::Value::Object(merged)
+}
+
 tokio::task_local! {
     /// Arguments of the MCP tool call being served, set by
     /// `DbFluxServer::call_tool` for the duration of the call. A call that a
@@ -42,7 +92,7 @@ tokio::task_local! {
 
 /// The arguments of the tool call being served, or an empty object when the
 /// middleware runs outside `call_tool` (direct calls in tests).
-pub(crate) fn current_tool_call_arguments() -> serde_json::Value {
+fn current_tool_call_arguments() -> serde_json::Value {
     TOOL_CALL_ARGUMENTS
         .try_with(Clone::clone)
         .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
@@ -122,6 +172,8 @@ pub struct GovernanceMiddleware {
     pub(crate) state: ServerState,
     #[cfg(feature = "telemetry")]
     pub(crate) usage_client: std::sync::Arc<crate::telemetry_usage::McpToolUsageClient>,
+    /// Shows a running call in the GUI when one is running; never fails it.
+    pub(crate) execution_reporter: std::sync::Arc<McpExecutionReporter>,
 }
 
 impl GovernanceMiddleware {
@@ -130,6 +182,7 @@ impl GovernanceMiddleware {
             state,
             #[cfg(feature = "telemetry")]
             usage_client: std::sync::Arc::new(crate::telemetry_usage::McpToolUsageClient::new()),
+            execution_reporter: std::sync::Arc::new(McpExecutionReporter::for_build()),
         }
     }
 
@@ -149,31 +202,61 @@ impl GovernanceMiddleware {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(CallToolResult, AuditDetails), McpError>>,
     {
-        let outcome = self
-            .authorize_with_payload(
-                tool_id,
-                connection_id,
-                classification,
-                current_tool_call_arguments(),
-            )
-            .await?;
-
-        self.run_authorized_audited(tool_id, connection_id, &outcome, handler)
-            .await
+        self.authorize_and_execute_bound(
+            tool_id,
+            connection_id,
+            classification,
+            CallBinding::default(),
+            handler,
+        )
+        .await
     }
 
-    /// Authorizes a call without running anything: trusted client,
-    /// MCP-enabled and read-only connection checks, policy, and approval.
-    /// `payload` is what an approval is queued with and matched against; it
-    /// is normally the call's arguments. A call that may not run comes back
-    /// as the error the client receives.
-    pub(crate) async fn authorize_with_payload(
+    /// Like [`Self::authorize_and_execute_audited`], for a call whose approval
+    /// and audit record must cover more than the client's arguments: see
+    /// [`CallBinding`].
+    pub async fn authorize_and_execute_bound<F, Fut>(
         &self,
         tool_id: &str,
         connection_id: Option<&str>,
         classification: ExecutionClassification,
-        payload: serde_json::Value,
-    ) -> Result<AuthorizationOutcome, McpError> {
+        binding: CallBinding,
+        handler: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(CallToolResult, AuditDetails), McpError>>,
+    {
+        let outcome = match self
+            .authorize_bound(tool_id, connection_id, classification, &binding)
+            .await
+        {
+            Authorization::Allowed(outcome) => outcome,
+            Authorization::Stopped(answer) => return answer,
+        };
+
+        self.run_authorized_bound(
+            tool_id,
+            connection_id,
+            classification,
+            &outcome,
+            &binding,
+            handler,
+        )
+        .await
+    }
+
+    /// Authorizes a bound call without running anything: trusted client,
+    /// MCP-enabled and read-only connection checks, policy and approval. A
+    /// call that may not run yet stops with the answer the client receives:
+    /// the queued-for-approval result or the refusal.
+    pub(crate) async fn authorize_bound(
+        &self,
+        tool_id: &str,
+        connection_id: Option<&str>,
+        classification: ExecutionClassification,
+        binding: &CallBinding,
+    ) -> Authorization {
         let mcp_enabled_for_connection = if let Some(conn_id) = connection_id {
             self.state.is_mcp_enabled_for_connection(conn_id).await
         } else {
@@ -187,20 +270,10 @@ impl GovernanceMiddleware {
 
         let mut runtime = self.state.runtime.write().await;
 
-        let trusted_clients_dto = runtime.list_trusted_clients().map_err(|e| {
-            McpError::internal_error(format!("Failed to list trusted clients: {}", e), None)
-        })?;
-
-        let clients: Vec<dbflux_policy::TrustedClient> = trusted_clients_dto
-            .into_iter()
-            .map(|dto| dbflux_policy::TrustedClient {
-                id: dto.id,
-                name: dto.name,
-                issuer: dto.issuer,
-                active: dto.active,
-            })
-            .collect();
-        let trusted_clients = dbflux_policy::TrustedClientRegistry::new(clients);
+        let trusted_clients = match trusted_client_registry(&runtime) {
+            Ok(trusted_clients) => trusted_clients,
+            Err(error) => return Authorization::Stopped(Err(error)),
+        };
 
         let assignments = runtime.policy_assignments_for_engine();
         let roles = runtime.roles_for_engine();
@@ -222,32 +295,48 @@ impl GovernanceMiddleware {
             correlation_id: Some(correlation_id.clone()),
         };
 
-        let outcome = runtime
-            .authorize_with_approval_mut(
-                &trusted_clients,
-                &policy_engine,
-                &auth_request,
-                payload,
-                now_epoch_ms(),
-            )
-            .map_err(|e| McpError::internal_error(format!("Authorization error: {}", e), None))?;
+        let outcome = match runtime.authorize_with_approval_mut(
+            &trusted_clients,
+            &policy_engine,
+            &auth_request,
+            merge_payload(current_tool_call_arguments(), &binding.payload),
+            now_epoch_ms(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                return Authorization::Stopped(Err(McpError::internal_error(
+                    format!("Authorization error: {}", e),
+                    None,
+                )));
+            }
+        };
 
         drop(runtime);
 
         if !outcome.allowed {
-            return Err(authorization_error(&outcome, tool_id, classification));
+            if outcome.deny_code == Some(APPROVAL_REQUIRED_CODE) {
+                return Authorization::Stopped(Ok(approval_queued_result(
+                    &outcome,
+                    tool_id,
+                    classification,
+                )));
+            }
+
+            return Authorization::Stopped(Err(authorization_error(&outcome)));
         }
 
-        Ok(outcome)
+        Authorization::Allowed(outcome)
     }
 
-    /// Runs a handler for a call that `authorize_with_payload` allowed and
+    /// Runs the handler of a call [`Self::authorize_bound`] allowed and
     /// records its execution audit event under the same correlation id.
-    pub(crate) async fn run_authorized_audited<F, Fut>(
+    pub(crate) async fn run_authorized_bound<F, Fut>(
         &self,
         tool_id: &str,
         connection_id: Option<&str>,
+        classification: ExecutionClassification,
         outcome: &AuthorizationOutcome,
+        binding: &CallBinding,
         handler: F,
     ) -> Result<CallToolResult, McpError>
     where
@@ -255,10 +344,109 @@ impl GovernanceMiddleware {
         Fut: Future<Output = Result<(CallToolResult, AuditDetails), McpError>>,
     {
         let (result, audit_result) = self
-            .execute_and_audit(tool_id, connection_id, outcome, handler)
+            .execute_and_audit(
+                tool_id,
+                connection_id,
+                classification,
+                outcome,
+                &binding.target,
+                handler,
+            )
             .await;
         audit_result?;
         result
+    }
+
+    /// Refuses a call from a client the server would reject anyway, before the
+    /// tool does anything with side effects (opening a connection runs
+    /// PreConnect hooks and reads the keyring).
+    ///
+    /// It checks, without connecting, that the client is trusted, that MCP is
+    /// enabled for the connection and that the policy does not deny `tool_id`
+    /// at every one of `classifications`: the classes the call may turn out to
+    /// have, as the tool cannot know the exact one yet. A refusal is recorded
+    /// as the same denied `mcp_authorize` event the full authorization records,
+    /// carrying the first of `classifications`. A call that passes records
+    /// nothing: it is authorized again, with its exact classification and the
+    /// approval flow, once the tool has what it needs. A policy that routes the
+    /// call to approval passes here for the same reason; nothing is queued by
+    /// the gate.
+    pub async fn refuse_before_connect(
+        &self,
+        tool_id: &str,
+        connection_id: &str,
+        classifications: &[ExecutionClassification],
+    ) -> Result<(), McpError> {
+        let Some(first) = classifications.first().copied() else {
+            return Ok(());
+        };
+        let mcp_enabled_for_connection = self
+            .state
+            .is_mcp_enabled_for_connection(connection_id)
+            .await;
+
+        let runtime = self.state.runtime.read().await;
+        let trusted_clients = trusted_client_registry(&runtime)?;
+        let policy_engine = dbflux_policy::PolicyEngine::new(
+            runtime.policy_assignments_for_engine(),
+            runtime.roles_for_engine(),
+            runtime.policies_for_engine(),
+        );
+
+        let identity = dbflux_policy::ClientIdentity {
+            client_id: self.state.client_id.clone(),
+            issuer: None,
+        };
+        let trusted = matches!(
+            trusted_clients.evaluate(&identity),
+            dbflux_policy::TrustedClientMatch::Trusted { .. }
+        );
+
+        // The policy is evaluated only for a client and connection that already
+        // pass: a refusal for trust or MCP must be audited even when the policy
+        // cannot be evaluated (a stale binding to a deleted role).
+        if trusted && mcp_enabled_for_connection {
+            let mut every_class_denied = true;
+            for classification in classifications {
+                let decision = policy_engine
+                    .evaluate(&dbflux_policy::PolicyEvaluationRequest {
+                        actor_id: self.state.client_id.clone(),
+                        connection_id: connection_id.to_string(),
+                        tool_id: tool_id.to_string(),
+                        classification: *classification,
+                    })
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Authorization error: {}", e), None)
+                    })?;
+                every_class_denied &= matches!(decision, dbflux_policy::PolicyDecision::Deny(_));
+            }
+
+            if !every_class_denied {
+                return Ok(());
+            }
+        }
+
+        let outcome = dbflux_mcp::server::authorization::authorize_request(
+            &trusted_clients,
+            &policy_engine,
+            runtime.audit_service(),
+            &AuthorizationRequest {
+                identity: RequestIdentity {
+                    client_id: self.state.client_id.clone(),
+                    issuer: None,
+                },
+                connection_id: connection_id.to_string(),
+                tool_id: tool_id.to_string(),
+                classification: first,
+                mcp_enabled_for_connection,
+                read_only_connection: false,
+                correlation_id: None,
+            },
+            now_epoch_ms(),
+        )
+        .map_err(|e| McpError::internal_error(format!("Authorization error: {}", e), None))?;
+
+        Err(authorization_error(&outcome))
     }
 
     /// Runs the authorized handler and audits it. Under the `telemetry`
@@ -269,7 +457,9 @@ impl GovernanceMiddleware {
         &self,
         tool_id: &str,
         connection_id: Option<&str>,
+        classification: ExecutionClassification,
         outcome: &AuthorizationOutcome,
+        target: &serde_json::Map<String, serde_json::Value>,
         handler: F,
     ) -> (Result<CallToolResult, McpError>, Result<(), McpError>)
     where
@@ -289,6 +479,12 @@ impl GovernanceMiddleware {
         #[cfg(feature = "telemetry")]
         let evidence = evidence.filter(|_| capability.is_some());
 
+        // Registered before the handler runs and finished after it answers, so a
+        // GUI that cancels reaches the same token the client's cancellation does.
+        let tracking = self
+            .track_execution(tool_id, connection_id, classification)
+            .await;
+
         let operation = handler();
         #[cfg(feature = "telemetry")]
         let operation = crate::telemetry_usage::OPERATION.scope(evidence.clone(), async {
@@ -306,8 +502,19 @@ impl GovernanceMiddleware {
         };
 
         let audit_result = self
-            .audit_execution_with_details(tool_id, connection_id, &result, outcome, &audit_details)
+            .audit_execution_with_details(
+                tool_id,
+                connection_id,
+                &result,
+                outcome,
+                &audit_details,
+                target,
+            )
             .await;
+
+        if let Some(tracking) = tracking {
+            tracking.finish(reported_as_failed(&result, &audit_result));
+        }
 
         #[cfg(feature = "telemetry")]
         if let Some(capability) = capability {
@@ -359,6 +566,29 @@ impl GovernanceMiddleware {
         .await
     }
 
+    /// Shows the authorized call in the running GUI, when this request carries
+    /// an execution. Calls outside a tool request (tests, direct handler use)
+    /// have none and are not reported.
+    async fn track_execution(
+        &self,
+        tool_id: &str,
+        connection_id: Option<&str>,
+        classification: ExecutionClassification,
+    ) -> Option<ExecutionTracking> {
+        let execution = crate::execution::current()?;
+        Some(
+            self.execution_reporter
+                .track(
+                    &self.state,
+                    execution,
+                    tool_id,
+                    connection_id,
+                    classification,
+                )
+                .await,
+        )
+    }
+
     /// Audit a tool execution after authorization succeeds.
     ///
     /// Emits exactly one `mcp_tool_execute` or `mcp_tool_execute_failed` event
@@ -372,6 +602,7 @@ impl GovernanceMiddleware {
         result: &Result<CallToolResult, McpError>,
         outcome: &AuthorizationOutcome,
         audit_details: &AuditDetails,
+        target: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), McpError> {
         let runtime = self.state.runtime.read().await;
         let audit_service = runtime.audit_service();
@@ -401,7 +632,7 @@ impl GovernanceMiddleware {
                     .with_connection_id(conn_id);
                 ctx.apply_to(&mut event);
 
-                let mut map = serde_json::Map::new();
+                let mut map = target.clone();
                 map.insert(
                     "content_count".to_string(),
                     serde_json::json!(call_result.content.len()),
@@ -432,7 +663,7 @@ impl GovernanceMiddleware {
                     .with_connection_id(conn_id);
                 ctx.apply_to(&mut event);
 
-                event = event.with_error("handler_error", &error_msg);
+                event = with_target_details(event.with_error("handler_error", &error_msg), target);
 
                 audit_service.record(event).map_err(|e| {
                     McpError::internal_error(format!("Execution audit error: {}", e), None)
@@ -454,7 +685,10 @@ impl GovernanceMiddleware {
                     .with_connection_id(conn_id);
                 ctx.apply_to(&mut event);
 
-                event = event.with_error("handler_error", mcp_error.message.to_string());
+                event = with_target_details(
+                    event.with_error("handler_error", mcp_error.message.to_string()),
+                    target,
+                );
 
                 audit_service.record(event).map_err(|e| {
                     McpError::internal_error(format!("Execution audit error: {}", e), None)
@@ -466,37 +700,62 @@ impl GovernanceMiddleware {
     }
 }
 
-/// Builds the error returned for a call that authorization did not allow.
+/// The trusted clients the runtime knows, as the registry the policy engine
+/// checks identities against.
+fn trusted_client_registry(
+    runtime: &dbflux_mcp::McpRuntime,
+) -> Result<dbflux_policy::TrustedClientRegistry, McpError> {
+    let clients = runtime.list_trusted_clients().map_err(|e| {
+        McpError::internal_error(format!("Failed to list trusted clients: {}", e), None)
+    })?;
+
+    Ok(dbflux_policy::TrustedClientRegistry::new(
+        clients
+            .into_iter()
+            .map(|dto| dbflux_policy::TrustedClient {
+                id: dto.id,
+                name: dto.name,
+                issuer: dto.issuer,
+                active: dto.active,
+            })
+            .collect(),
+    ))
+}
+
+/// `event` with the call's target as its `details_json`, when it has one.
+fn with_target_details(
+    event: EventRecord,
+    target: &serde_json::Map<String, serde_json::Value>,
+) -> EventRecord {
+    if target.is_empty() {
+        return event;
+    }
+
+    event.with_details_json(serde_json::Value::Object(target.clone()).to_string())
+}
+
+/// Whether the GUI is told the call failed.
 ///
-/// A call queued for approval carries its pending execution id and the exact
-/// steps an agent must follow, so it can hand the decision to the user and
-/// retry correctly without guessing.
-fn authorization_error(
-    outcome: &AuthorizationOutcome,
-    tool_id: &str,
-    classification: ExecutionClassification,
-) -> McpError {
+/// A handler that answered an error fails the call; so does an audit write
+/// that failed after the handler succeeded, because `authorize_and_execute_audited`
+/// returns that error to the MCP caller while the panel would otherwise show a
+/// completed call.
+fn reported_as_failed(
+    result: &Result<CallToolResult, McpError>,
+    audit_result: &Result<(), McpError>,
+) -> bool {
+    audit_result.is_err()
+        || result
+            .as_ref()
+            .map_or(true, |result| result.is_error == Some(true))
+}
+
+/// Builds the error returned for a call that authorization denied.
+fn authorization_error(outcome: &AuthorizationOutcome) -> McpError {
     let reason = outcome
         .deny_reason
         .as_deref()
         .unwrap_or("authorization denied");
-
-    if outcome.deny_code == Some(APPROVAL_REQUIRED_CODE) {
-        let pending_id = outcome.pending_execution_id.as_deref().unwrap_or("unknown");
-
-        return McpError::new(
-            rmcp::model::ErrorCode::INVALID_REQUEST,
-            approval_required_message(tool_id, classification, pending_id),
-            Some(serde_json::json!({
-                "code": APPROVAL_REQUIRED_CODE,
-                "status": "pending",
-                "pending_id": outcome.pending_execution_id,
-                "tool_id": tool_id,
-                "next_action": "wait_for_human_approval_then_repeat_identical_call",
-                "status_tool": "get_pending_execution",
-            })),
-        );
-    }
 
     McpError::new(
         rmcp::model::ErrorCode::INVALID_REQUEST,
@@ -507,25 +766,109 @@ fn authorization_error(
     )
 }
 
-/// Instructions returned to the agent when a call is queued for approval.
+/// Builds the result for a call a policy queued for approval.
+///
+/// Waiting for a person is not a failure, so this is a successful result
+/// (`is_error` false). Its structured content carries the pending execution
+/// id and the exact steps an agent must follow, so it can hand the decision to
+/// the user and retry correctly without guessing.
+fn approval_queued_result(
+    outcome: &AuthorizationOutcome,
+    tool_id: &str,
+    classification: ExecutionClassification,
+) -> CallToolResult {
+    let pending_id = outcome.pending_execution_id.as_deref().unwrap_or("unknown");
+    let watch_command = outcome.pending_execution_id.as_deref().and_then(|id| {
+        std::env::current_exe()
+            .ok()
+            .map(|exe| watch_command(&exe, id))
+    });
+
+    let mut message = approval_required_message(tool_id, classification, pending_id);
+    if let Some(command) = &watch_command {
+        message.push_str(&format!(
+            " An agent that can run a background command may instead run `{command}`: it prints \
+             one JSON line (approved, rejected, expired) and exits when the request is decided."
+        ));
+    }
+
+    let mut content = serde_json::json!({
+        "code": APPROVAL_REQUIRED_CODE,
+        "status": "pending",
+        "message": message,
+        "pending_id": outcome.pending_execution_id,
+        "tool_id": tool_id,
+        "classification": format!("{classification:?}"),
+        "next_action": "call_wait_for_approval_then_repeat_identical_call_when_approved",
+        "wait_tool": "wait_for_approval",
+        "status_tool": "get_pending_execution",
+    });
+
+    if let Some(command) = watch_command
+        && let Some(object) = content.as_object_mut()
+    {
+        object.insert("watch_command".to_string(), serde_json::json!(command));
+    }
+
+    CallToolResult::structured(content)
+}
+
+/// The ready-to-run command that waits for `pending_id` to be decided.
+pub fn watch_command(executable: &std::path::Path, pending_id: &str) -> String {
+    format!(
+        "{} mcp approvals watch --pending-id {pending_id}",
+        command_prefix(&executable.to_string_lossy(), cfg!(windows))
+    )
+}
+
+/// The executable as the start of a command line: POSIX shell quoting on
+/// Unix, and on Windows a PowerShell call (`& '...'`), since PowerShell
+/// treats a quoted path without the call operator as a string.
+fn command_prefix(executable: &str, windows: bool) -> String {
+    if !windows {
+        return shell_quote(executable);
+    }
+
+    let plain = !executable.is_empty()
+        && executable
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "\\/._-:".contains(c));
+
+    if plain {
+        executable.to_string()
+    } else {
+        format!("& '{}'", executable.replace('\'', "''"))
+    }
+}
+
+fn shell_quote(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%=,".contains(c));
+
+    if plain {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// Short, calm message for a call that was queued for approval.
 pub fn approval_required_message(
     tool_id: &str,
     classification: ExecutionClassification,
     pending_id: &str,
 ) -> String {
     format!(
-        "Approval required: the policy requires a person to approve '{tool_id}' calls of class \
-         {classification:?}. This call has NOT run; it was queued as pending execution \
-         {pending_id}. Next steps: (1) Tell the user that pending execution {pending_id} is \
-         waiting for their approval in DBFlux (Workspace > Pending Approvals). (2) Wait for the \
-         user. Do not call approve_execution or reject_execution; they are always denied to MCP \
-         clients. (3) To check the status, call get_pending_execution with \
-         {{\"pending_id\": \"{pending_id}\"}}: while its status is 'pending', it is still \
-         waiting for a decision; status 'rejected' means the user rejected it, and its 'reason' \
-         field carries what they wrote; once it is no longer found, it was approved or has \
-         expired. (4) After the user approves it, repeat this exact call: the same tool \
-         '{tool_id}' with identical arguments. It then runs once. If it was rejected or expired, \
-         repeating it queues a new request instead of running."
+        "Waiting for approval: '{tool_id}' ({classification:?}) is queued as pending execution \
+         {pending_id}; it has NOT run. Tell the user it is waiting in DBFlux (Workspace > \
+         Pending Approvals); never call approve_execution or reject_execution, they are always \
+         denied to MCP clients. Call wait_for_approval with {{\"pending_id\": \"{pending_id}\"}} \
+         (it waits a bounded time; call it again while the status is 'still_pending'). When the \
+         status is 'approved', repeat this exact call once: the same tool '{tool_id}' with \
+         identical arguments. On 'rejected' (the 'reason' field carries what the user wrote) or \
+         'expired', do not retry unchanged; repeating the call queues a new request."
     )
 }
 

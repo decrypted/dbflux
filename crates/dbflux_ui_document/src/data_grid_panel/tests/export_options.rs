@@ -116,9 +116,9 @@ fn the_menu_keys_export_the_selected_cells_in_screen_order(cx: &mut TestAppConte
         "an option leaves the menu open"
     );
 
-    // Past the delimiter, the formula guard and the three save rows to
+    // Past the delimiter, the formula guard and the four save rows to
     // Copy CSV.
-    keys(window, "j j j j j j enter");
+    keys(window, "j j j j j j j enter");
     assert_eq!(clipboard(window), "row 1,1\nrow 2,2\n");
     assert_eq!(
         super::last_toast_title(window),
@@ -179,7 +179,7 @@ fn selected_rows_are_disabled_with_nothing_selected(cx: &mut TestAppContext) {
     );
 
     // Copy CSV writes every loaded row.
-    window.update(|_, cx| panel.update(cx, |panel, _| panel.chrome.export_menu_selected = 8));
+    window.update(|_, cx| panel.update(cx, |panel, _| panel.chrome.export_menu_selected = 9));
     assert_eq!(
         selected_entry(&panel, window),
         Some(ExportMenuEntry::Copy(dbflux_export::ExportFormat::Csv))

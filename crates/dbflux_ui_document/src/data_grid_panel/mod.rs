@@ -1002,6 +1002,9 @@ pub struct DataGridPanel {
     /// rail) to the workspace through `side_panels`, so the grid does not
     /// dock them inside itself.
     side_panels_hosted: bool,
+    /// What "Explain this query" in the cell menu hands the result's query
+    /// to; set by a document that can show a plan.
+    explain_host: Option<context_menu::ExplainHost>,
     pending: PendingActions,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     /// The open review of the statements Save would run.
@@ -1694,6 +1697,7 @@ impl DataGridPanel {
             column_chooser: None,
             is_active_tab: true,
             side_panels_hosted: false,
+            explain_host: None,
             pending: PendingActions::default(),
             pending_delete_confirm: None,
             change_review: None,

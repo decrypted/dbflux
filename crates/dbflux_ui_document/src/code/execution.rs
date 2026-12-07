@@ -1,4 +1,3 @@
-use super::explain::{StatementRun, plan_caption, plan_for_display};
 use super::*;
 use crate::data_grid_panel::{LimitedRowActions, LimitedRowTotal};
 use dbflux_core::observability::actions as audit_actions;
@@ -183,7 +182,8 @@ pub(crate) fn chart_refusal(
     let language = chart_query_language(connected, source);
     let service = connected.connection.language_service();
 
-    if language.statement_count(query) > 1 {
+    let options = dbflux_core::SqlSplitOptions::for_dialect(connected.connection.dialect());
+    if language.statement_count_with(query, options) > 1 {
         return Some(dbflux_i18n::t!(
             "document.code.execution.toast.chart_one_statement"
         ));
@@ -225,23 +225,6 @@ fn show_read_only_profile_toast(cx: &mut App) {
         .meta_right(now_hms())
         .action(copy_action(msg))
         .push(cx);
-}
-
-/// Sends one editor request on `connection`, which is the editor session's
-/// when it has one, so a plan sees what the session sees.
-#[expect(
-    clippy::result_large_err,
-    reason = "returns the driver's own error unchanged, like `Connection::execute`"
-)]
-fn dispatch_statement(
-    connection: &dyn Connection,
-    run: StatementRun,
-    request: &QueryRequest,
-) -> Result<QueryResult, DbError> {
-    match run {
-        StatementRun::DriverExplain => dbflux_core::explain_plan_only(connection, request),
-        StatementRun::Query | StatementRun::WrittenExplain => connection.execute(request),
-    }
 }
 
 pub(crate) fn task_target_for_execution(
@@ -301,7 +284,7 @@ impl CodeDocument {
         }
     }
 
-    fn clear_live_output(&mut self) {
+    pub(super) fn clear_live_output(&mut self) {
         self.execution.live_output = None;
         self.execution._live_output_drain = None;
     }
@@ -385,15 +368,23 @@ impl CodeDocument {
         // one under the cursor; selecting everything runs the whole script.
         // `statement_start` is the offset of that statement in the buffer,
         // distinct from the `ExecutionOrigin` this run was started with.
-        let cursor_statement =
-            statements::cursor_statement(self.effective_language(), &query, cursor)
-                .and_then(|range| Some((range.start, query.get(range)?.to_string())));
+        let cursor_statement = statements::cursor_statement(
+            self.effective_language(),
+            self.split_options(cx),
+            &query,
+            cursor,
+        )
+        .and_then(|range| Some((range.start, query.get(range)?.to_string())));
 
         if let Some((statement_start, statement)) = cursor_statement {
             // A lone BEGIN leaves a transaction open that later runs silently
             // join; a lone COMMIT or ROLLBACK ends nothing the script did.
             if statements::is_transaction_boundary(&statement) {
-                let statement_count = self.effective_language().statement_count(&query);
+                let statement_count = statements::script_statement_count(
+                    self.effective_language(),
+                    self.split_options(cx),
+                    &query,
+                );
                 let line = query
                     .get(..statement_start)
                     .map_or(0, |prefix| prefix.matches('\n').count())
@@ -483,7 +474,11 @@ impl CodeDocument {
     /// Returns `None` for a single statement or a driver that cannot execute
     /// batches, in which case no confirmation is shown.
     fn script_statement_count(&self, query: &str, cx: &Context<Self>) -> Option<usize> {
-        let count = self.effective_language().statement_count(query);
+        let count = statements::script_statement_count(
+            self.effective_language(),
+            self.split_options(cx),
+            query,
+        );
         if count <= 1 {
             return None;
         }
@@ -756,44 +751,20 @@ impl CodeDocument {
         self.execute_query_internal(usage_ticket, query, in_new_tab, read_only, window, cx);
     }
 
-    fn execute_query_internal(
-        &mut self,
-        usage_ticket: Option<super::UsageTicket>,
-        query: String,
-        in_new_tab: bool,
-        read_only: ReadOnlyEnforcement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.execute_statement(
-            usage_ticket,
-            query,
-            in_new_tab,
-            read_only,
-            StatementRun::Query,
-            window,
-            cx,
-        );
-    }
-
-    /// Sends `query` as `run` says, off the UI thread and through the
-    /// connection's queue, with the result delivered like any other run.
-    #[expect(
-        clippy::result_large_err,
-        reason = "the closure returns the driver's own error unchanged, like `Connection::execute`"
-    )]
+    /// Sends `query` off the UI thread and through the connection's queue,
+    /// with the result delivered when it arrives.
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn execute_statement(
+    pub(super) fn execute_query_internal(
         &mut self,
         usage_ticket: Option<super::UsageTicket>,
         query: String,
         in_new_tab: bool,
         read_only: ReadOnlyEnforcement,
-        run: StatementRun,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_query_error(cx);
+
         // A Load all rows run goes back to where its result came from, which
         // may no longer be the document's connection or database.
         let load_all = self
@@ -828,9 +799,7 @@ impl CodeDocument {
                 return;
             };
 
-            // A plan does not run the statement, so a write is explained on a
-            // read-only profile too.
-            if !run.shows_plan() && is_refused_by_read_only_profile(connected, &query) {
+            if is_refused_by_read_only_profile(connected, &query) {
                 show_read_only_profile_toast(cx);
                 return;
             }
@@ -906,16 +875,16 @@ impl CodeDocument {
         self.clear_live_output();
         self.result_tabs.run_in_new_tab = in_new_tab;
 
-        let reported_query = run.reported_query(&query);
-        let description = dbflux_core::truncate_string_safe(reported_query.trim(), 80);
-        let (task_id, cancel_token) = self.runner.start_primary_for_target(
-            dbflux_core::TaskKind::Query,
+        let description = dbflux_core::truncate_string_safe(query.trim(), 80);
+        let uses_isolated_session = on_session && connection.execution_session_factory().is_some();
+        let (task_id, cancel_token) = self.runner.start_primary_query_for_target(
             description,
-            Some(task_target.clone()),
+            task_target.clone(),
+            (!uses_isolated_session).then(|| connection.clone()),
             cx,
         );
         self.app_state.update(cx, |state, _cx| {
-            state.set_task_query_text(task_id, reported_query.trim());
+            state.set_task_query_text(task_id, query.trim());
         });
 
         let exec_id = Uuid::new_v4();
@@ -930,11 +899,7 @@ impl CodeDocument {
         };
         self.execution.execution_history.push(record);
         self.execution.active_execution_index = Some(self.execution.execution_history.len() - 1);
-        self.execution.active_query_task = Some(ActiveQueryTask {
-            task_id,
-            target: task_target.clone(),
-            uses_isolated_session: on_session && connection.execution_session_factory().is_some(),
-        });
+        self.execution.active_query_task = Some(ActiveQueryTask { task_id });
 
         self.state = DocumentState::Executing;
         cx.emit(DocumentEvent::ExecutionStarted);
@@ -943,15 +908,13 @@ impl CodeDocument {
         // Drivers that cannot enforce a row budget refuse a request that carries
         // one, so the editor's cap goes only to the connections that advertise
         // the enforcement; the others run the query with no cap at all.
-        // A plan cut short is no plan, and none grows anywhere near the cap.
-        let row_limit = (enforces_request_row_limit(connection.as_ref()) && !run.shows_plan())
-            .then(|| {
-                if result_grid.is_some() {
-                    usize::MAX
-                } else {
-                    self.app_state.read(cx).general_settings().editor_row_limit
-                }
-            });
+        let row_limit = enforces_request_row_limit(connection.as_ref()).then(|| {
+            if result_grid.is_some() {
+                usize::MAX
+            } else {
+                self.app_state.read(cx).general_settings().editor_row_limit
+            }
+        });
 
         let session_database = active_database.clone();
         let mut request = query_request_for_execution(
@@ -961,6 +924,13 @@ impl CodeDocument {
             language,
             row_limit,
         );
+
+        // A failure position is relative to the text the driver received, so
+        // it can be marked only when that text is exactly what the buffer
+        // holds where the run started (time macros, for one, change it).
+        let sent_buffer_start = (result_grid.is_none() && request.sql == query)
+            .then(|| self.sent_text_start(&query, cx))
+            .flatten();
 
         // Governance ceiling for a driver-dispatched multi-statement script
         // (see `QueryRequest::confirmed_ceiling`). Reusing `detect_dangerous`
@@ -985,9 +955,7 @@ impl CodeDocument {
                     .detect_dangerous(&query)
                     .map(confirmed_ceiling_for_dangerous)
             });
-        if let Some(ceiling) = confirmed_ceiling
-            && !run.shows_plan()
-        {
+        if let Some(ceiling) = confirmed_ceiling {
             request = request.with_confirmed_ceiling(ceiling);
         }
         request = request.with_read_only(read_only);
@@ -997,7 +965,7 @@ impl CodeDocument {
         let audit_service = self.app_state.read(cx).audit_service().clone();
         let task_target_for_audit = task_target.clone();
         let started_at = Instant::now();
-        let query_for_cancel = reported_query.clone();
+        let query_for_cancel = query.clone();
 
         // Capture honest connection metadata (connection_id string + driver_id) before spawn
         // so we can emit proper fallback events without needing cx in the async block.
@@ -1032,16 +1000,15 @@ impl CodeDocument {
                     let execution = if dispatch_token.is_cancelled() {
                         None
                     } else if on_session {
-                        session_binding.run_unless_cancelled(
+                        session_binding.execute_unless_cancelled(
                             connection,
                             session_database,
-                            &request.sql,
+                            &request,
                             &dispatch_token,
-                            |connection| dispatch_statement(connection, run, &request),
                         )
                     } else {
                         Some(super::execution_session::SessionExecution {
-                            result: dispatch_statement(connection.as_ref(), run, &request),
+                            result: connection.execute(&request),
                             isolated: false,
                         })
                     };
@@ -1113,23 +1080,56 @@ impl CodeDocument {
                         cx,
                     );
                 }
+
+                // The worker has finished, so the task settles here whether or
+                // not the editor is still open to process the result.
+                cx.update(|cx| {
+                    crate::task_runner::settle_task_after_cancel(
+                        &invalidation_app_state,
+                        task_id,
+                        &result,
+                        cx,
+                    );
+                });
             } else if cancel_token.is_cancelled() {
                 log::info!("Query was cancelled, discarding result");
 
                 // The cleanup rolls back the connection's transaction. A query
-                // that never reached the driver left nothing to undo, and
+                // that never reached the driver left nothing to undo, and a
+                // statement whose cancel the driver refused was not stopped:
                 // rolling back would discard a transaction the user opened.
-                if dispatched && let Err(error) = connection.cleanup_after_cancel() {
+                let cancel_accepted = cx.update(|cx| {
+                    crate::task_runner::driver_accepted_cancel(&invalidation_app_state, task_id, cx)
+                });
+                if dispatched
+                    && cancel_accepted
+                    && let Err(error) = connection.cleanup_after_cancel()
+                {
                     log::warn!("Cleanup after cancel failed: {error}");
                 }
 
+                cx.update(|cx| {
+                    crate::task_runner::settle_task_after_cancel(
+                        &invalidation_app_state,
+                        task_id,
+                        &result,
+                        cx,
+                    );
+                });
+            }
+
+            // A statement the driver did not stop keeps its own result: the
+            // shared path discards it, the isolated one publishes it below.
+            if cancel_token.is_cancelled()
+                && (!session_isolated || matches!(result, Err(DbError::Cancelled)))
+            {
                 let inner_result = this.update(cx, |doc, cx| {
                     doc.complete_cancelled_query(
                         task_id,
                         exec_id,
                         &task_target_for_audit,
                         Some(query_for_cancel),
-                        run,
+                        &result,
                         cx,
                     );
                 });
@@ -1139,21 +1139,24 @@ impl CodeDocument {
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
                     let duration_ms = started_at.elapsed().as_millis() as i64;
-                    let details_json = serde_json::json!({ "query": reported_query }).to_string();
-                    let mut event = EventRecord::new(
-                        ts_ms,
-                        EventSeverity::Warn,
-                        EventCategory::Query,
-                        EventOutcome::Cancelled,
-                    )
-                    .with_typed_action(audit_actions::QUERY_CANCEL)
-                    .with_summary(run.audit_cancelled())
-                    .with_connection_context(
-                        fallback_conn_id.clone().unwrap_or_default(),
-                        task_target_for_audit.database.clone().unwrap_or_default(),
-                        fallback_driver_id.clone(),
-                    )
-                    .with_details_json(details_json);
+                    let details_json = serde_json::json!({ "query": query }).to_string();
+                    let audit = super::cancel_audit::audit_for_cancelled_run(&result, false);
+                    let severity = match audit.outcome {
+                        EventOutcome::Failure => EventSeverity::Error,
+                        EventOutcome::Success => EventSeverity::Info,
+                        _ => EventSeverity::Warn,
+                    };
+                    let mut event =
+                        EventRecord::new(ts_ms, severity, EventCategory::Query, audit.outcome)
+                            .with_typed_action(audit.action)
+                            .with_summary(&audit.summary)
+                            .with_connection_context(
+                                fallback_conn_id.clone().unwrap_or_default(),
+                                task_target_for_audit.database.clone().unwrap_or_default(),
+                                fallback_driver_id.clone(),
+                            )
+                            .with_details_json(details_json);
+                    event.error_message = audit.error;
                     event.source_id = EventSourceId::Local;
                     event.actor_type = EventActorType::User;
                     event.duration_ms = Some(duration_ms);
@@ -1189,7 +1192,10 @@ impl CodeDocument {
                     } else {
                         "returned"
                     };
-                    let summary = run.audit_success(affected_rows, rows_label);
+                    let summary = format!(
+                        "Query executed successfully: {} rows {}",
+                        affected_rows, rows_label
+                    );
                     (
                         EventOutcome::Success,
                         EventSeverity::Info,
@@ -1199,7 +1205,7 @@ impl CodeDocument {
                     )
                 }
                 Err(e) => {
-                    let summary = run.audit_failure(&e.to_string());
+                    let summary = format!("Query failed: {}", e);
                     (
                         EventOutcome::Failure,
                         EventSeverity::Error,
@@ -1215,20 +1221,27 @@ impl CodeDocument {
 
             // Capture query text before it gets moved into PendingQueryResult so we can
             // use it in the fallback event if needed.
-            let query_text = reported_query.clone();
+            let query_text = query.clone();
 
             let inner_result = this.update_in(cx, |doc, window, cx| {
+                // A cancelled isolated run skipped the generation check above, so
+                // it publishes only while it is still the editor's latest run.
+                if cancel_token.is_cancelled() && !doc.is_latest_execution(exec_id) {
+                    doc.discard_superseded_result(exec_id);
+                    return;
+                }
+
                 doc.finish_query(
                     PendingQueryResult {
                         task_id,
                         exec_id,
                         query,
                         result,
+                        sent_buffer_start,
                         is_script: false,
                         read_only,
                         result_grid,
                         origin: Some(origin),
-                        run,
                         #[cfg(feature = "telemetry")]
                         usage_ticket,
                         #[cfg(feature = "telemetry")]
@@ -1322,7 +1335,7 @@ impl CodeDocument {
         exec_id: Uuid,
         target: &TaskTarget,
         query: Option<String>,
-        run: StatementRun,
+        result: &Result<dbflux_core::QueryResult, DbError>,
         cx: &mut Context<Self>,
     ) {
         // Determine if this is a script execution by looking up the record
@@ -1389,11 +1402,7 @@ impl CodeDocument {
             })
             .map(|d| d.as_millis() as i64);
 
-        let summary = if is_script {
-            "Script cancelled"
-        } else {
-            run.audit_cancelled()
-        };
+        let audit = super::cancel_audit::audit_for_cancelled_run(result, is_script);
 
         self.emit_audit_event(
             cx,
@@ -1402,14 +1411,36 @@ impl CodeDocument {
             } else {
                 EventCategory::Query
             },
-            audit_actions::QUERY_CANCEL,
-            EventOutcome::Cancelled,
-            summary.to_string(),
+            audit.action,
+            audit.outcome,
+            audit.summary,
             query.as_deref(),
             duration_ms,
-            None,
+            audit.error.as_deref(),
             None,
         );
+    }
+
+    fn is_latest_execution(&self, exec_id: Uuid) -> bool {
+        self.execution
+            .execution_history
+            .last()
+            .is_some_and(|record| record.id == exec_id)
+    }
+
+    /// Records that a cancelled run's result was dropped because a newer run
+    /// owns the editor; the document state, grid and pending result are the
+    /// newer run's and stay untouched.
+    fn discard_superseded_result(&mut self, exec_id: Uuid) {
+        if let Some(record) = self
+            .execution
+            .execution_history
+            .iter_mut()
+            .find(|record| record.id == exec_id)
+        {
+            record.finished_at.get_or_insert_with(Instant::now);
+            record.error = Some("Execution result discarded after a newer query started".into());
+        }
     }
 
     fn discard_stale_query(
@@ -1737,7 +1768,6 @@ impl CodeDocument {
         let is_script = pending.is_script;
         let read_only_refused = pending.read_only.is_required()
             && matches!(pending.result, Err(DbError::NotSupported(_)));
-        let reported_query = pending.run.reported_query(&pending.query);
 
         match pending.result {
             Ok(mut qr) => {
@@ -1776,7 +1806,7 @@ impl CodeDocument {
                     .unwrap_or((None, None));
 
                 let history_entry = HistoryEntry::new(
-                    reported_query.clone(),
+                    pending.query.clone(),
                     database,
                     connection_name,
                     execution_time,
@@ -1789,7 +1819,6 @@ impl CodeDocument {
                 self.setup_data_grid(
                     arc_result,
                     pending.query.clone(),
-                    pending.run,
                     pending.result_grid,
                     pending.origin,
                     window,
@@ -1830,7 +1859,10 @@ impl CodeDocument {
                     } else {
                         "returned"
                     };
-                    pending.run.audit_success(row_count, rows_label)
+                    format!(
+                        "Query executed successfully: {} rows {}",
+                        row_count, rows_label
+                    )
                 };
 
                 if is_script {
@@ -1840,7 +1872,7 @@ impl CodeDocument {
                         audit_actions::SCRIPT_EXECUTE,
                         EventOutcome::Success,
                         summary,
-                        Some(&reported_query),
+                        Some(&pending.query),
                         duration_ms,
                         None,
                         None,
@@ -1852,7 +1884,7 @@ impl CodeDocument {
                         audit_actions::QUERY_EXECUTE,
                         EventOutcome::Success,
                         summary,
-                        Some(&reported_query),
+                        Some(&pending.query),
                         duration_ms,
                         None,
                         metadata_extra.as_ref(),
@@ -1899,6 +1931,8 @@ impl CodeDocument {
                 let error_msg = e.to_string();
                 record.error = Some(error_msg.clone());
                 self.state = DocumentState::Error;
+                let has_marker =
+                    self.mark_failed_query(&pending.query, pending.sent_buffer_start, &e, cx);
 
                 // A read-only refusal on an unattended run is expected: the
                 // fallback to Manual below tells the user, so it is not shown
@@ -1906,9 +1940,6 @@ impl CodeDocument {
                 if !read_only_refused {
                     let title: SharedString = if is_script {
                         dbflux_i18n::t!("document.code.execution.result_title.script_failed").into()
-                    } else if pending.run.shows_plan() {
-                        dbflux_i18n::t!("document.code.execution.result_title.explain_failed")
-                            .into()
                     } else {
                         dbflux_i18n::t!("document.code.execution.result_title.query_failed").into()
                     };
@@ -1953,6 +1984,9 @@ impl CodeDocument {
                             ));
                         }),
                     );
+                    if has_marker {
+                        toast = toast.action(self.go_to_error_action(cx));
+                    }
                     toast.push(cx);
                 }
                 let _ = window;
@@ -1961,7 +1995,7 @@ impl CodeDocument {
                 let summary = if is_script {
                     format!("Script failed: {}", error_msg)
                 } else {
-                    pending.run.audit_failure(&error_msg)
+                    format!("Query failed: {}", error_msg)
                 };
 
                 if is_script {
@@ -1971,7 +2005,7 @@ impl CodeDocument {
                         audit_actions::SCRIPT_EXECUTE_FAILED,
                         EventOutcome::Failure,
                         summary,
-                        Some(&reported_query),
+                        Some(&pending.query),
                         duration_ms,
                         Some(&error_msg),
                         None,
@@ -1983,7 +2017,7 @@ impl CodeDocument {
                         audit_actions::QUERY_EXECUTE_FAILED,
                         EventOutcome::Failure,
                         summary,
-                        Some(&reported_query),
+                        Some(&pending.query),
                         duration_ms,
                         Some(&error_msg),
                         None,
@@ -2012,46 +2046,39 @@ impl CodeDocument {
     /// Shows `result` in a new tab, or in place of the tab holding
     /// `result_grid` when set, else of the active tab. A `result_grid` whose
     /// tab was closed meanwhile drops the result.
-    #[allow(clippy::too_many_arguments)]
-    fn setup_data_grid(
+    pub(super) fn setup_data_grid(
         &mut self,
         result: Arc<QueryResult>,
-        statement: String,
-        run: StatementRun,
+        query: String,
         result_grid: Option<gpui::EntityId>,
         origin: Option<ResultOrigin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = if run.shows_plan() {
-            Arc::new(plan_for_display(&result))
-        } else {
-            result
-        };
-        // A plan answers one statement, however many sets the driver sent it in.
-        let set_count = if result.has_additional_results() && !run.shows_plan() {
+        let set_count = if result.has_additional_results() {
             result.iter_result_sets().count()
         } else {
             1
         };
         let buffer = self.editor.input_state.read(cx).value().to_string();
-        let mut captions = super::statements::result_statement_captions(
+        let caption_options = super::statements::caption_split_options(
+            origin.as_ref().map(|origin| origin.context.root.dialect()),
+            self.split_options(cx),
+        );
+        let captions = super::statements::result_statement_captions(
             self.effective_language(),
+            caption_options,
             &buffer,
-            &statement,
+            &query,
             self.execution.query_origin,
             set_count,
         );
-        if run.shows_plan() {
-            let statement_caption = captions.pop().flatten();
-            captions = vec![Some(plan_caption(statement_caption))];
-        }
-        let query = run.reported_query(&statement);
 
         // A multi-statement batch yields one result set per statement. Give
         // each its own tab so every statement's output is visible, rather than
         // surfacing only the primary set.
         if result.has_additional_results() {
+            self.leave_plan_tab(cx);
             self.create_result_tabs_for_batch(result, query, captions, origin, window, cx);
             return;
         }
@@ -2077,16 +2104,15 @@ impl CodeDocument {
         };
 
         self.result_tabs.run_in_new_tab = false;
+        // A result takes the results area from the Plan tab, which stays in
+        // the header for the user to come back to.
+        self.leave_plan_tab(cx);
 
         let profile_id = origin
             .as_ref()
             .map(|origin| origin.connection_id)
             .or(self.connection_id);
-        let limited_row_actions = if run.shows_plan() {
-            LimitedRowActions::default()
-        } else {
-            self.limited_row_actions(&query, profile_id, cx)
-        };
+        let limited_row_actions = self.limited_row_actions(&query, profile_id, cx);
 
         if let Some(tab) =
             target_index.and_then(|index| self.result_tabs.result_tabs.get_mut(index))
@@ -2178,6 +2204,19 @@ impl CodeDocument {
             grid.set_result_caption(caption, cx);
             grid.set_result_context(chart_context);
         });
+
+        if self.supports_connection_context() {
+            let document = cx.entity().downgrade();
+            grid.update(cx, |grid, _| {
+                grid.set_explain_host(Some(std::rc::Rc::new(move |query, cx| {
+                    if let Err(error) = document.update(cx, |document, cx| {
+                        document.explain_result_query(tab_id, query, cx);
+                    }) {
+                        log::debug!("document closed before its result was explained: {error}");
+                    }
+                })));
+            });
+        }
 
         if let Some(panel) = self.source.source_time_range_panel.clone() {
             grid.update(cx, |g, cx| {
@@ -2297,15 +2336,16 @@ impl CodeDocument {
         }
 
         let language = self.effective_language();
-        if language.statement_count(query) != 1 {
-            return LimitedRowActions::default();
-        }
-
         let Some(connected) =
             connection_id.and_then(|id| self.app_state.read(cx).connections().get(&id))
         else {
             return LimitedRowActions::default();
         };
+
+        let options = dbflux_core::SqlSplitOptions::for_dialect(connected.connection.dialect());
+        if statements::script_statement_count(language, options, query) != 1 {
+            return LimitedRowActions::default();
+        }
 
         let classification = dbflux_core::classify_query_for_language_with_service(
             language,
@@ -2536,9 +2576,15 @@ impl CodeDocument {
             .read(cx)
             .tasks()
             .get(task.task_id)
-            .is_some_and(|task| task.status == dbflux_core::TaskStatus::Cancelled);
+            .is_some_and(|task| {
+                matches!(
+                    task.status,
+                    dbflux_core::TaskStatus::Cancelled | dbflux_core::TaskStatus::Cancelling
+                )
+            });
 
         if cancelled {
+            self.plan_cancelled(cx);
             self.release_cancelled_execution(cx);
         }
     }
@@ -2557,41 +2603,12 @@ impl CodeDocument {
     }
 
     pub fn cancel_query(&mut self, cx: &mut Context<Self>) {
-        // A run still queued for a query slot sent nothing; a server cancel
-        // would hit whichever query is running on the connection instead.
-        let was_queued = self
-            .execution
-            .active_query_task
-            .as_ref()
-            .and_then(|task| self.app_state.read(cx).tasks().get(task.task_id))
-            .is_some_and(|task| task.is_waiting());
-
-        if self.runner.cancel_primary(cx) {
-            if was_queued {
-                // Nothing to stop on the server.
-            } else if let Some(task) = self.execution.active_query_task.as_ref() {
-                if !task.uses_isolated_session {
-                    self.app_state
-                        .read(cx)
-                        .cancel_query_for_target(&task.target);
-                }
-            } else if let Some(conn_id) = self.connection_id
-                && let Some(connected) = self.app_state.read(cx).connections().get(&conn_id)
-            {
-                let active_database = self
-                    .source
-                    .exec_ctx
-                    .database
-                    .clone()
-                    .or_else(|| connected.active_database.clone());
-                let target =
-                    task_target_for_execution(conn_id, connected, active_database.as_deref());
-
-                self.app_state.read(cx).cancel_query_for_target(&target);
-            }
-
-            self.release_cancelled_execution(cx);
+        if self.runner.request_cancel_primary(cx).is_none() {
+            return;
         }
+
+        self.plan_cancelled(cx);
+        self.release_cancelled_execution(cx);
     }
 
     pub fn hide_results(&mut self, cx: &mut Context<Self>) {
@@ -2660,8 +2677,12 @@ impl CodeDocument {
 
         if self.result_tabs.result_tabs.is_empty() {
             self.result_tabs.active_result_index = None;
-            self.layout = SqlQueryLayout::EditorOnly;
-            self.focus_mode = SqlQueryFocus::Editor;
+            if self.plan.tab.is_some() {
+                self.activate_plan_tab(cx);
+            } else {
+                self.layout = SqlQueryLayout::EditorOnly;
+                self.focus_mode = SqlQueryFocus::Editor;
+            }
         } else if let Some(active) = self.result_tabs.active_result_index {
             if active >= self.result_tabs.result_tabs.len() {
                 self.result_tabs.active_result_index = Some(self.result_tabs.result_tabs.len() - 1);
@@ -2675,6 +2696,7 @@ impl CodeDocument {
 
     pub fn activate_result_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.result_tabs.result_tabs.len() {
+            self.leave_plan_tab(cx);
             self.result_tabs.active_result_index = Some(index);
             cx.notify();
         }
@@ -2689,19 +2711,29 @@ impl CodeDocument {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let count = self.result_tabs.result_tabs.len();
+        // The Plan tab, when there is one, comes after the result tabs.
+        let count = self.result_tab_total();
         if count == 0 {
             return false;
         }
 
-        let current = self.result_tabs.active_result_index.unwrap_or(0);
+        let results = self.result_tabs.result_tabs.len();
+        let current = if self.plan_shown() {
+            results
+        } else {
+            self.result_tabs.active_result_index.unwrap_or(0)
+        };
         let next = if forward {
             (current + 1) % count
         } else {
             (current + count - 1) % count
         };
 
-        self.activate_result_tab(next, cx);
+        if next == results {
+            self.activate_plan_tab(cx);
+        } else {
+            self.activate_result_tab(next, cx);
+        }
         self.focus_results_if_they_had_it(window, cx);
         true
     }
@@ -2714,6 +2746,16 @@ impl CodeDocument {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.plan_shown() {
+            self.close_plan_tab(cx);
+            if !self.has_result_content() {
+                self.focus_editor_input(window, cx);
+            } else {
+                self.focus_results_if_they_had_it(window, cx);
+            }
+            return true;
+        }
+
         let Some(tab_id) = self
             .result_tabs
             .active_result_index
@@ -2725,7 +2767,7 @@ impl CodeDocument {
 
         self.close_result_tab(tab_id, cx);
 
-        if self.result_tabs.result_tabs.is_empty() {
+        if !self.has_result_content() {
             self.focus_editor_input(window, cx);
         } else {
             self.focus_results_if_they_had_it(window, cx);
@@ -2746,9 +2788,13 @@ impl CodeDocument {
     }
 
     fn focus_results_if_they_had_it(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus_mode == SqlQueryFocus::Results
-            && let Some(grid) = self.active_result_grid()
-        {
+        if self.focus_mode != SqlQueryFocus::Results {
+            return;
+        }
+
+        if self.plan_shown() {
+            self.focus_plan(window, cx);
+        } else if let Some(grid) = self.active_result_grid() {
             grid.update(cx, |grid, cx| grid.focus_active_view(window, cx));
         }
     }
@@ -2852,9 +2898,11 @@ impl CodeDocument {
         let description =
             crate::labels::run_script_task_label(self.effective_language().display_name());
         let (output_sender, output_receiver) = dbflux_core::output_channel();
-        let (task_id, cancel_token) =
-            self.runner
-                .start_primary(dbflux_core::TaskKind::Query, description, cx);
+        let (task_id, cancel_token) = self.runner.start_primary_worker_acknowledged(
+            dbflux_core::TaskKind::Query,
+            description,
+            cx,
+        );
 
         let exec_id = Uuid::new_v4();
         let record = ExecutionRecord {
@@ -2984,6 +3032,7 @@ impl CodeDocument {
         // audit events even if the document is closed before the task runs.
         let audit_service = self.app_state.read(cx).audit_service().clone();
         let content_for_cancel = content.clone();
+        let app_state = self.app_state.clone();
 
         cx.spawn(async move |this, cx| {
             #[cfg(feature = "telemetry")]
@@ -2992,18 +3041,29 @@ impl CodeDocument {
             let result = task.await;
 
             if cancel_token.is_cancelled() {
+                // The executor returned, so the process or runner is stopped.
+                cx.update(|cx| {
+                    app_state.update(cx, |state, cx| {
+                        state.acknowledge_task_cancelled(task_id);
+                        cx.emit(AppStateChanged);
+                    });
+                });
+
                 // Emit cancellation audit event for script (which has no connection context)
                 let dummy_target = TaskTarget {
                     profile_id: Uuid::nil(),
                     database: None,
                 };
+                // A script run is cancelled by dropping it, so the log says
+                // cancelled whatever the discarded script produced.
+                let cancelled: Result<QueryResult, DbError> = Err(DbError::Cancelled);
                 let inner_result = this.update(cx, |doc, cx| {
                     doc.complete_cancelled_query(
                         task_id,
                         exec_id,
                         &dummy_target,
                         Some(content_for_cancel),
-                        StatementRun::Query,
+                        &cancelled,
                         cx,
                     );
                 });
@@ -3082,11 +3142,11 @@ impl CodeDocument {
                         exec_id,
                         query: content,
                         result,
+                        sent_buffer_start: None,
                         is_script: true,
                         read_only: ReadOnlyEnforcement::None,
                         result_grid: None,
                         origin: None,
-                        run: StatementRun::Query,
                         #[cfg(feature = "telemetry")]
                         usage_ticket,
                         #[cfg(feature = "telemetry")]
@@ -3598,10 +3658,6 @@ mod tests {
             "document.code.execution.toast.auto_refresh_blocked",
             "document.code.execution.toast.explain_unavailable",
             "document.code.execution.toast.enter_query_to_explain",
-            "document.code.execution.toast.explain_would_execute",
-            "document.code.execution.toast.explain_transaction_control",
-            "document.code.execution.result_title.explain_failed",
-            "document.code.result.explain_caption",
             "document.code.execution.toast.enter_script_content",
             "document.code.execution.toast.write_query_first",
             "document.code.execution.toast.connecting",
@@ -3766,7 +3822,6 @@ mod rail_tests {
                 document.setup_data_grid(
                     two_row_result(),
                     "SELECT 1".to_string(),
-                    crate::code::explain::StatementRun::Query,
                     None,
                     None,
                     window,
@@ -4247,7 +4302,6 @@ mod result_tab_keyboard_tests {
                     document.setup_data_grid(
                         one_row_result(),
                         "SELECT 1".to_string(),
-                        crate::code::explain::StatementRun::Query,
                         None,
                         None,
                         window,
@@ -4305,6 +4359,45 @@ mod result_tab_keyboard_tests {
 
         dispatch(window, &document, Command::CycleResultView);
         assert_eq!(mode(window), Some(ResultViewMode::Table));
+    }
+
+    fn clipboard_text(window: &mut VisualTestContext) -> String {
+        window.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        })
+    }
+
+    /// The palette runs Copy as Markdown while the query text has the
+    /// keyboard; it still copies from the shown result grid.
+    #[gpui::test]
+    fn copy_as_markdown_copies_the_shown_result_with_the_editor_focused(cx: &mut TestAppContext) {
+        use crate::code::SqlQueryFocus;
+
+        let (document, window) = document_with_result_tabs(cx, 1);
+        window.update(|_, cx| {
+            document.update(cx, |document, _| {
+                document.focus_mode = SqlQueryFocus::Editor
+            })
+        });
+
+        dispatch(window, &document, Command::ResultsCopyAsMarkdown);
+
+        assert_eq!(clipboard_text(window), "| id |\n| --- |\n| v |\n");
+    }
+
+    #[gpui::test]
+    fn copy_as_markdown_is_not_handled_without_a_result_grid(cx: &mut TestAppContext) {
+        let (document, window) = document_with_result_tabs(cx, 0);
+
+        let handled = window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.dispatch_command(Command::ResultsCopyAsMarkdown, window, cx)
+            })
+        });
+
+        assert!(!handled);
     }
 
     #[gpui::test]
@@ -4438,7 +4531,7 @@ mod result_tab_keyboard_tests {
     #[gpui::test]
     fn the_pane_actions_list_the_result_tabs_and_the_results_area(cx: &mut TestAppContext) {
         let (document, window) = document_with_result_tabs(cx, 2);
-        let actions = window.update(|_, cx| document.read(cx).pane_actions(&document));
+        let actions = window.update(|_, cx| document.read(cx).pane_actions(&document, cx));
 
         let entries: Vec<(&str, Option<Command>)> = actions
             .iter()
@@ -4501,7 +4594,6 @@ mod result_tab_keyboard_tests {
                         document.setup_data_grid(
                             one_row_result(),
                             "SELECT 1".to_string(),
-                            crate::code::explain::StatementRun::Query,
                             None,
                             None,
                             window,
@@ -4519,7 +4611,7 @@ mod result_tab_keyboard_tests {
         let menu: Vec<String> = window.update(|_, cx| {
             document
                 .read(cx)
-                .pane_actions(&document)
+                .pane_actions(&document, cx)
                 .iter()
                 .map(|action| action.id.to_string())
                 .collect()
@@ -4569,7 +4661,6 @@ mod result_tab_keyboard_tests {
                     document.setup_data_grid(
                         one_row_result(),
                         "SELECT 1".to_string(),
-                        crate::code::explain::StatementRun::Query,
                         None,
                         None,
                         window,
@@ -4589,7 +4680,7 @@ mod result_tab_keyboard_tests {
         });
         window.run_until_parked();
 
-        let actions = window.update(|_, cx| document.read(cx).pane_actions(&document));
+        let actions = window.update(|_, cx| document.read(cx).pane_actions(&document, cx));
         let refresh = actions
             .iter()
             .find(|action| action.id == "refresh")

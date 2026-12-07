@@ -9,8 +9,27 @@
 
 use super::*;
 use dbflux_components::tokens::{ChromeColors, EditorMetrics};
-use gpui_base::input::{GutterStatement, GutterStatementStyle, GutterStatements};
+use gpui_base::input::{GutterStatementStyle, GutterStatements};
 use std::ops::Range;
+
+/// How many statements `query` holds, split by the rules of the connection
+/// that will run it, so the count agrees with the statement under the cursor.
+pub(super) fn script_statement_count(
+    language: &QueryLanguage,
+    options: SqlSplitOptions,
+    query: &str,
+) -> usize {
+    language.statement_count_with(query, options)
+}
+
+/// The split options for a result's captions: those of the connection that
+/// produced it (`origin`), else the document's own.
+pub(super) fn caption_split_options(
+    origin: Option<&dyn dbflux_core::SqlDialect>,
+    fallback: SqlSplitOptions,
+) -> SqlSplitOptions {
+    origin.map_or(fallback, SqlSplitOptions::for_dialect)
+}
 
 /// Gutter colours and sizes from the active theme: line-2 markers, the tint
 /// for the statement under the cursor, the byzantine bar.
@@ -32,25 +51,6 @@ fn gutter_style(theme: &gpui_component::theme::Theme) -> GutterStatementStyle {
     }
 }
 
-/// The gutter's statements for `ranges` of `buffer`, each marked on its
-/// first code rather than on the comments that lead into it.
-fn gutter_statements(
-    language: &QueryLanguage,
-    buffer: &str,
-    ranges: &[Range<usize>],
-) -> Vec<GutterStatement> {
-    ranges
-        .iter()
-        .map(|range| GutterStatement {
-            range: range.clone(),
-            marker: range.start
-                + buffer
-                    .get(range.clone())
-                    .map_or(0, |statement| language.statement_code_offset(statement)),
-        })
-        .collect()
-}
-
 /// The range of `buffer` a run without a selection executes, or `None` to
 /// run the whole buffer: for a language without a statement splitter, for a
 /// single statement, and for a buffer with a compound block such as a
@@ -58,10 +58,11 @@ fn gutter_statements(
 /// standalone ones.
 pub(super) fn cursor_statement(
     language: &QueryLanguage,
+    options: SqlSplitOptions,
     buffer: &str,
     cursor: usize,
 ) -> Option<Range<usize>> {
-    let ranges = language.statement_ranges(buffer)?;
+    let ranges = language.statement_ranges_with(buffer, options)?;
 
     if dbflux_core::contains_compound_block(buffer) {
         return None;
@@ -136,34 +137,86 @@ pub(super) fn guard_offers_script(capabilities: Option<dbflux_core::DriverCapabi
     })
 }
 
-/// The context bar's run summary (IslEditor): "3 statements · last run
-/// 0.32 s", either part alone when the other is unknown, `None` when both
-/// are.
-pub(super) fn run_summary_label(
-    statement_count: Option<usize>,
-    last_run_seconds: Option<f64>,
-) -> Option<String> {
-    let statements = statement_count.map(|count| {
+/// The context bar's run summary (IslEditor): the statement count
+/// ("3 statements"), `None` when it is unknown. The run time is not repeated
+/// here: the status bar shows it next to the query it belongs to.
+pub(super) fn run_summary_label(statement_count: Option<usize>) -> Option<String> {
+    statement_count.map(|count| {
         if count == 1 {
             dbflux_i18n::t!("document.code.toolbar.statements.one", count = count)
         } else {
             dbflux_i18n::t!("document.code.toolbar.statements.many", count = count)
         }
-    });
-    let last_run = last_run_seconds.map(crate::labels::code_toolbar_last_run_label);
-
-    match (statements, last_run) {
-        (Some(statements), Some(last_run)) => Some(format!("{statements} · {last_run}")),
-        (Some(part), None) | (None, Some(part)) => Some(part),
-        (None, None) => None,
-    }
+    })
 }
 
 /// One-based line of byte `offset` in `text`.
-fn line_at(text: &str, offset: usize) -> usize {
+pub(super) fn line_at(text: &str, offset: usize) -> usize {
     text.get(..offset)
         .map_or(0, |prefix| prefix.matches('\n').count())
         + 1
+}
+
+/// Offset of the first executable token of `range`, past its leading
+/// comments, or the range start when nothing but comments is there.
+fn marker_offset(buffer: &str, range: &Range<usize>) -> usize {
+    let Some(segment) = buffer.get(range.clone()) else {
+        return range.start;
+    };
+
+    match first_token_offset(segment) {
+        Some(offset) => range.start + offset,
+        None => range.start,
+    }
+}
+
+/// Offset in `segment` of the first byte that is not whitespace or part of a
+/// `--` line comment or a `/* */` block comment, `None` when there is none
+/// (only comments, or an unterminated block comment). Block comments nest,
+/// as the statement splitter counts them.
+fn first_token_offset(segment: &str) -> Option<usize> {
+    let bytes = segment.as_bytes();
+    let mut index = 0;
+
+    while let Some(rest) = bytes.get(index..).filter(|rest| !rest.is_empty()) {
+        if rest.starts_with(b"--") {
+            index += rest.iter().position(|&byte| byte == b'\n')?;
+        } else if rest.starts_with(b"/*") {
+            index += block_comment_len(rest)?;
+        } else if rest.first().is_some_and(u8::is_ascii_whitespace) {
+            index += 1;
+        } else {
+            return Some(index);
+        }
+    }
+
+    None
+}
+
+/// Length of the nested block comment at the start of `rest`, `None` when
+/// it is never closed.
+fn block_comment_len(rest: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = 0;
+
+    while index < rest.len() {
+        let pair = rest.get(index..index + 2);
+
+        if pair == Some(b"/*") {
+            depth += 1;
+            index += 2;
+        } else if pair == Some(b"*/") {
+            depth -= 1;
+            index += 2;
+            if depth == 0 {
+                return Some(index);
+            }
+        } else {
+            index += 1;
+        }
+    }
+
+    None
 }
 
 /// Caption of one statement: its lines in the buffer and the tables it
@@ -171,8 +224,8 @@ fn line_at(text: &str, offset: usize) -> usize {
 fn statement_caption(buffer: &str, range: Range<usize>) -> Option<String> {
     let statement = buffer.get(range.clone())?;
 
-    let first_line = line_at(buffer, range.start);
-    let last_line = first_line + statement.matches('\n').count();
+    let first_line = line_at(buffer, marker_offset(buffer, &range));
+    let last_line = line_at(buffer, range.end);
 
     let mut tables: Vec<String> = Vec::new();
     for reference in dbflux_core::extract_referenced_tables(statement) {
@@ -204,6 +257,7 @@ fn statement_caption(buffer: &str, range: Range<usize>) -> Option<String> {
 /// be a guess.
 pub(super) fn result_statement_captions(
     language: &QueryLanguage,
+    options: SqlSplitOptions,
     buffer: &str,
     query: &str,
     origin: Option<usize>,
@@ -223,7 +277,7 @@ pub(super) fn result_statement_captions(
         return unnamed;
     };
 
-    let Some(ranges) = language.statement_ranges(query) else {
+    let Some(ranges) = language.statement_ranges_with(query, options) else {
         return unnamed;
     };
 
@@ -246,29 +300,34 @@ impl CodeDocument {
     /// Number of statements in the buffer, or `None` for a language without
     /// a statement splitter.
     pub(super) fn statement_count(&self) -> Option<usize> {
-        self.editor.statements.as_ref().map(Vec::len)
+        self.editor.statement_ranges.as_ref().map(Vec::len)
     }
 
     /// Re-splits the buffer into statements and reinstalls the gutter. Runs
     /// after every edit and whenever the effective language changes.
     pub(super) fn refresh_statements(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.input_state.read(cx).value();
-        let language = self.effective_language();
-        // An edit inside a statement can move its marker without moving the
-        // statement (a comment line above it becoming code), so the markers
-        // are compared along with the ranges.
-        let statements = language
-            .statement_ranges(&text)
-            .map(|ranges| gutter_statements(language, &text, &ranges));
+        let options = self.split_options(cx);
+        let ranges = self
+            .effective_language()
+            .statement_ranges_with(&text, options);
+        let marker_offsets = ranges.as_ref().map(|ranges| {
+            ranges
+                .iter()
+                .map(|range| marker_offset(&text, range))
+                .collect::<Vec<_>>()
+        });
 
-        let unchanged = statements == self.editor.statements
+        let unchanged = ranges == self.editor.statement_ranges
+            && marker_offsets == self.editor.marker_offsets
             && self.editor.gutter_style.is_some()
             && self.editor.gutter_shown == self.shows_statement_gutter();
         if unchanged {
             return;
         }
 
-        self.editor.statements = statements;
+        self.editor.statement_ranges = ranges;
+        self.editor.marker_offsets = marker_offsets;
         self.install_statement_gutter(cx);
     }
 
@@ -302,11 +361,13 @@ impl CodeDocument {
 
         let gutter = self
             .editor
-            .statements
+            .statement_ranges
             .clone()
+            .zip(self.editor.marker_offsets.clone())
             .filter(|_| shown)
-            .map(|statements| GutterStatements {
-                statements,
+            .map(|(ranges, marker_offsets)| GutterStatements {
+                marker_offsets,
+                ranges,
                 style,
                 on_run: Rc::new(move |range, window, cx| {
                     let updated = document.update(cx, |document, cx| {
@@ -349,11 +410,51 @@ impl CodeDocument {
 
 #[cfg(test)]
 mod tests {
+    use super::{caption_split_options, script_statement_count};
     use super::{
-        cursor_statement, guard_offers_script, gutter_statements, is_transaction_boundary,
+        cursor_statement, guard_offers_script, is_transaction_boundary, marker_offset,
         result_statement_captions, run_summary_label, statement_at_cursor,
     };
-    use dbflux_core::QueryLanguage;
+    use dbflux_core::{QueryLanguage, SqlSplitOptions};
+
+    #[test]
+    fn a_script_is_counted_by_the_connection_dialect() {
+        let plain = SqlSplitOptions {
+            string_backslash_escapes: false,
+        };
+
+        assert_eq!(
+            script_statement_count(&QueryLanguage::Sql, plain, "SELECT 'C:\\'; COMMIT;"),
+            2
+        );
+        assert_eq!(
+            script_statement_count(
+                &QueryLanguage::Sql,
+                Default::default(),
+                "SELECT 'C:\\'; COMMIT;"
+            ),
+            1,
+            "without a dialect the backslash still escapes the quote"
+        );
+    }
+
+    #[test]
+    fn captions_split_by_the_dialect_of_the_connection_that_ran_the_query() {
+        let escaping = SqlSplitOptions {
+            string_backslash_escapes: true,
+        };
+        let plain = SqlSplitOptions {
+            string_backslash_escapes: false,
+        };
+
+        // The origin speaks plain strings; the document has since moved to a
+        // connection that escapes with backslashes.
+        assert_eq!(
+            caption_split_options(Some(&dbflux_core::DefaultSqlDialect), escaping),
+            plain
+        );
+        assert_eq!(caption_split_options(None, escaping), escaping);
+    }
 
     #[test]
     fn statements_that_open_or_end_a_transaction_are_boundaries() {
@@ -427,6 +528,26 @@ mod tests {
     }
 
     #[test]
+    fn the_run_target_splits_by_the_connection_dialect() {
+        let buffer = "SELECT 'C:\\';\nSELECT 2;";
+        let second = buffer.find("SELECT 2").expect("second statement");
+        let plain = SqlSplitOptions {
+            string_backslash_escapes: false,
+        };
+
+        assert_eq!(
+            cursor_statement(&QueryLanguage::Sql, plain, buffer, second)
+                .map(|range| &buffer[range]),
+            Some("SELECT 2")
+        );
+        assert_eq!(
+            cursor_statement(&QueryLanguage::Sql, Default::default(), buffer, second),
+            None,
+            "without a dialect the backslash still escapes the quote"
+        );
+    }
+
+    #[test]
     fn statement_at_cursor_picks_the_statement_the_cursor_is_in() {
         let second = BUFFER.find("FROM orders o").expect("second statement");
         assert_eq!(
@@ -464,14 +585,19 @@ mod tests {
         let on_delete = buffer.find("DELETE").expect("delete line");
 
         assert_eq!(
-            cursor_statement(&QueryLanguage::Sql, buffer, on_delete),
+            cursor_statement(&QueryLanguage::Sql, Default::default(), buffer, on_delete),
             None
         );
 
         let transaction = "BEGIN;\nDELETE FROM logs;\nCOMMIT;";
         let on_delete = transaction.find("DELETE").expect("delete line");
-        let range = cursor_statement(&QueryLanguage::Sql, transaction, on_delete)
-            .expect("a transaction is not a compound block");
+        let range = cursor_statement(
+            &QueryLanguage::Sql,
+            Default::default(),
+            transaction,
+            on_delete,
+        )
+        .expect("a transaction is not a compound block");
         assert_eq!(&transaction[range], "DELETE FROM logs");
     }
 
@@ -537,9 +663,9 @@ mod tests {
             .statement_ranges(COMMENTED)
             .expect("SQL splits into statements");
 
-        let marker_lines: Vec<usize> = gutter_statements(&QueryLanguage::Sql, COMMENTED, &ranges)
+        let marker_lines: Vec<usize> = ranges
             .iter()
-            .map(|statement| line_of(COMMENTED, statement.marker))
+            .map(|range| line_of(COMMENTED, marker_offset(COMMENTED, range)))
             .collect();
 
         let code_lines: Vec<usize> = [
@@ -569,20 +695,10 @@ mod tests {
     }
 
     #[test]
-    fn run_summary_joins_the_statement_count_and_the_last_run() {
-        assert_eq!(
-            run_summary_label(Some(3), Some(0.3214)).as_deref(),
-            Some("3 statements · last run 0.32 s")
-        );
-        assert_eq!(
-            run_summary_label(Some(1), None).as_deref(),
-            Some("1 statement")
-        );
-        assert_eq!(
-            run_summary_label(None, Some(1.0)).as_deref(),
-            Some("last run 1.00 s")
-        );
-        assert_eq!(run_summary_label(None, None), None);
+    fn run_summary_shows_only_the_statement_count() {
+        assert_eq!(run_summary_label(Some(3)).as_deref(), Some("3 statements"));
+        assert_eq!(run_summary_label(Some(1)).as_deref(), Some("1 statement"));
+        assert_eq!(run_summary_label(None), None);
     }
 
     #[test]
@@ -590,7 +706,14 @@ mod tests {
         let query = "SELECT c.country,\n       o.total\nFROM orders o\nJOIN customers c ON c.id = o.customer_id";
         let origin = BUFFER.find("SELECT c.country");
 
-        let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, query, origin, 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            BUFFER,
+            query,
+            origin,
+            1,
+        );
 
         assert_eq!(
             captions,
@@ -600,7 +723,14 @@ mod tests {
 
     #[test]
     fn a_whole_buffer_run_pairs_statements_with_result_sets() {
-        let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, BUFFER, Some(0), 2);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            BUFFER,
+            BUFFER,
+            Some(0),
+            2,
+        );
 
         assert_eq!(
             captions,
@@ -612,8 +742,71 @@ mod tests {
     }
 
     #[test]
+    fn a_caption_starts_at_the_first_sql_line_after_leading_comments() {
+        let buffer = "-- totals\n/* per\n   order */\nSELECT total\nFROM orders";
+
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            buffer,
+            buffer,
+            Some(0),
+            1,
+        );
+
+        assert_eq!(captions, vec![Some("Statement L4–5 · orders".to_string())]);
+    }
+
+    const NESTED: &str = "/* outer\n/* inner */\nouter */\nSELECT 1;";
+
+    #[test]
+    fn a_nested_block_comment_keeps_the_marker_on_the_sql_line() {
+        let ranges = QueryLanguage::Sql
+            .statement_ranges(NESTED)
+            .expect("SQL has a splitter");
+        let range = ranges.first().expect("one statement");
+
+        assert_eq!(Some(marker_offset(NESTED, range)), NESTED.find("SELECT 1"));
+    }
+
+    #[test]
+    fn a_nested_block_comment_keeps_the_caption_on_the_sql_line() {
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            NESTED,
+            NESTED,
+            Some(0),
+            1,
+        );
+
+        assert_eq!(captions, vec![Some("Statement L4–4".to_string())]);
+    }
+
+    #[test]
+    fn the_marker_skips_flat_comments_and_stays_put_without_sql() {
+        let buffer = "-- a\n/* b */\n  SELECT 1";
+        let range = 0..buffer.len();
+        assert_eq!(Some(marker_offset(buffer, &range)), buffer.find("SELECT"));
+
+        let only_comments = "-- a\n/* b */";
+        assert_eq!(marker_offset(only_comments, &(0..only_comments.len())), 0);
+
+        let unterminated = "SELECT 1;\n/* open";
+        let range = 10..unterminated.len();
+        assert_eq!(marker_offset(unterminated, &range), 10);
+    }
+
+    #[test]
     fn mismatched_counts_leave_every_result_unnamed() {
-        let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, BUFFER, Some(0), 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            BUFFER,
+            BUFFER,
+            Some(0),
+            1,
+        );
 
         assert_eq!(captions, vec![None]);
     }
@@ -622,8 +815,14 @@ mod tests {
     fn a_language_without_a_splitter_gets_no_caption() {
         let query = "db.orders.find()";
 
-        let captions =
-            result_statement_captions(&QueryLanguage::MongoQuery, query, query, Some(0), 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::MongoQuery,
+            Default::default(),
+            query,
+            query,
+            Some(0),
+            1,
+        );
 
         assert_eq!(captions, vec![None]);
     }
@@ -632,7 +831,14 @@ mod tests {
     fn a_stale_origin_falls_back_to_the_first_occurrence() {
         let query = "SELECT count(*) FROM orders";
 
-        let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, query, Some(40), 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            BUFFER,
+            query,
+            Some(40),
+            1,
+        );
 
         assert_eq!(captions, vec![Some("Statement L1–1 · orders".to_string())]);
     }
@@ -646,7 +852,7 @@ mod gutter_tests {
     use crate::code::CodeDocument;
     use dbflux_components::theme;
     use dbflux_components::tokens::EditorMetrics;
-    use dbflux_core::QueryLanguage;
+    use dbflux_core::{QueryLanguage, SqlSplitOptions};
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_ui_base::AppStateEntity;
     use dbflux_ui_base::modals::test_host::host_modal;
@@ -667,13 +873,13 @@ mod gutter_tests {
         open_editor_with(cx, SCRIPT)
     }
 
-    fn open_editor_with<'cx>(
-        cx: &'cx mut TestAppContext,
+    fn open_editor_with<'a>(
+        cx: &'a mut TestAppContext,
         script: &'static str,
     ) -> (
         Entity<CodeDocument>,
         Entity<ToastHost>,
-        &'cx mut VisualTestContext,
+        &'a mut VisualTestContext,
     ) {
         cx.update(theme::init);
         cx.update(dbflux_ui_base::keymap::init_keymap);
@@ -718,9 +924,9 @@ mod gutter_tests {
                 .expect("a SQL buffer carries the statement gutter");
 
             let statements: Vec<&str> = gutter
-                .statements
+                .ranges
                 .iter()
-                .filter_map(|statement| SCRIPT.get(statement.range.clone()))
+                .filter_map(|range| SCRIPT.get(range.clone()))
                 .collect();
             assert_eq!(statements, vec!["SELECT 1", "SELECT name\nFROM people"]);
             assert_eq!(document.statement_count(), Some(2));
@@ -769,11 +975,7 @@ mod gutter_tests {
         let (second_start, marker) = window.update(|_, cx| {
             let editor = document.read(cx).editor.input_state.read(cx);
             let gutter = editor.gutter_statements().expect("statement gutter");
-            let second = gutter
-                .statements
-                .get(1)
-                .map(|statement| statement.range.clone())
-                .expect("second statement");
+            let second = gutter.ranges.get(1).cloned().expect("second statement");
 
             let line = editor
                 .range_to_bounds(&(second.start..second.start))
@@ -812,29 +1014,30 @@ mod gutter_tests {
             let editor = document.read(cx).editor.input_state.read(cx);
             let gutter = editor.gutter_statements().expect("statement gutter");
             assert_eq!(
-                gutter.statements.len(),
+                gutter.ranges.len(),
                 2,
                 "the trailing comment is no statement"
             );
 
-            let second = gutter.statements.get(1).cloned().expect("second statement");
+            let second = gutter.ranges.get(1).cloned().expect("second statement");
+            let marker_offset = gutter.marker_offset(1).expect("second marker");
             assert_eq!(
-                COMMENTED_SCRIPT.get(second.range.clone()),
+                COMMENTED_SCRIPT.get(second.clone()),
                 Some("-- 1. Preview\n-- of the rows\nSELECT @at")
             );
             assert_eq!(
-                COMMENTED_SCRIPT.get(second.marker..second.range.end),
+                COMMENTED_SCRIPT.get(marker_offset..second.end),
                 Some("SELECT @at")
             );
 
             let line = editor
-                .range_to_bounds(&(second.marker..second.marker))
+                .range_to_bounds(&(marker_offset..marker_offset))
                 .expect("the second statement is laid out");
             let line_height = editor.line_height().expect("the editor is laid out");
             let gutter_left = editor.input_bounds().origin.x;
 
             (
-                second.range.start,
+                second.start,
                 point(
                     gutter_left + EditorMetrics::GUTTER_MARKER_SLOT / 2.0,
                     line.origin.y + line_height / 2.0,
@@ -864,38 +1067,93 @@ mod gutter_tests {
         let installed = |window: &mut VisualTestContext| {
             window.update(|_, cx| {
                 let editor = document.read(cx).editor.input_state.read(cx);
-                editor
-                    .gutter_statements()
-                    .expect("statement gutter")
-                    .statements
-                    .clone()
+                let gutter = editor.gutter_statements().expect("statement gutter");
+                (gutter.ranges.clone(), gutter.marker_offset(1))
             })
         };
 
-        let before = installed(window);
-        assert_eq!(before[1].marker, BEFORE.find("SELECT 2").expect("code"));
+        let (ranges_before, marker_before) = installed(window);
+        assert_eq!(marker_before, BEFORE.find("SELECT 2"));
 
         window.update(|window, cx| {
             document.update(cx, |document, cx| document.set_content(AFTER, window, cx));
         });
         window.run_until_parked();
 
-        let after = installed(window);
+        let (ranges_after, marker_after) = installed(window);
+        assert_eq!(ranges_after, ranges_before, "the edit moves no statement");
         assert_eq!(
-            after
-                .iter()
-                .map(|statement| statement.range.clone())
-                .collect::<Vec<_>>(),
-            before
-                .iter()
-                .map(|statement| statement.range.clone())
-                .collect::<Vec<_>>(),
-            "the edit moves no statement"
+            marker_after,
+            AFTER.find("x- note"),
+            "the marker follows the line that became code"
+        );
+    }
+
+    #[gpui::test]
+    fn editing_a_comment_moves_the_marker_even_when_the_ranges_are_unchanged(
+        cx: &mut TestAppContext,
+    ) {
+        let (document, _toasts, window) = open_editor_with(cx, "-- x\nSELECT   1;\nSELECT 2;");
+        const EDITED: &str = "-- xxx\nSELECT 1;\nSELECT 2;";
+
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| document.set_content(EDITED, window, cx));
+        });
+        window.run_until_parked();
+
+        window.update(|_, cx| {
+            let editor = document.read(cx).editor.input_state.read(cx);
+            let gutter = editor.gutter_statements().expect("statement gutter");
+
+            assert_eq!(gutter.marker_offset(0), EDITED.find("SELECT 1"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_leading_comment_keeps_the_run_marker_on_the_first_sql_line(cx: &mut TestAppContext) {
+        const COMMENTED: &str =
+            "SELECT 1;\n\n-- every person\n/* by name */\nSELECT name\nFROM people;\n";
+        let (document, toasts, window) = open_editor_with(cx, COMMENTED);
+
+        let (second_start, marker) = window.update(|_, cx| {
+            let editor = document.read(cx).editor.input_state.read(cx);
+            let gutter = editor.gutter_statements().expect("statement gutter");
+            let second = gutter.ranges.get(1).cloned().expect("second statement");
+            let marker_offset = gutter.marker_offset(1).expect("second marker");
+
+            assert_eq!(
+                COMMENTED.get(second.clone()),
+                Some("-- every person\n/* by name */\nSELECT name\nFROM people"),
+                "the statement still runs with its comments"
+            );
+            assert_eq!(Some(marker_offset), COMMENTED.find("SELECT name"));
+
+            let line = editor
+                .range_to_bounds(&(marker_offset..marker_offset))
+                .expect("the marker line is laid out");
+            let line_height = editor.line_height().expect("the editor is laid out");
+            let gutter_left = editor.input_bounds().origin.x;
+
+            (
+                second.start,
+                point(
+                    gutter_left + EditorMetrics::GUTTER_MARKER_SLOT / 2.0,
+                    line.origin.y + line_height / 2.0,
+                ),
+            )
+        });
+
+        window.simulate_click(marker, Modifiers::default());
+        window.run_until_parked();
+
+        assert!(
+            ran_a_query(window, &toasts),
+            "the marker beside the SQL line ran a query"
         );
         assert_eq!(
-            after[1].marker,
-            AFTER.find("x- note").expect("code"),
-            "the marker follows the line that became code"
+            window.update(|_, cx| document.read(cx).execution.query_origin),
+            Some(second_start),
+            "the marker ran the statement it stands beside"
         );
     }
 
@@ -943,7 +1201,7 @@ mod transaction_guard_tests {
     use crate::code::CodeDocument;
     use dbflux_components::controls::InputPosition;
     use dbflux_components::theme;
-    use dbflux_core::QueryLanguage;
+    use dbflux_core::{QueryLanguage, SqlSplitOptions};
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_ui_base::AppStateEntity;
     use dbflux_ui_base::modals::test_host::host_modal;

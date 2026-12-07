@@ -1329,6 +1329,15 @@ impl DataGridPanel {
                     }
                 }),
             )
+            // Shift+Delete is Cut on Linux and Windows text fields; while the
+            // history is open it removes the highlighted entry instead.
+            .capture_action(
+                cx.listener(|this, _: &gpui_base::input::CutOrDelete, window, cx| {
+                    if window.modifiers().shift && this.delete_selected_filter_history(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {

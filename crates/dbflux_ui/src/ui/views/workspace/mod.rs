@@ -1,4 +1,6 @@
 mod actions;
+#[cfg(feature = "mcp")]
+mod approval_alerts;
 mod dispatch;
 pub mod inspector;
 #[cfg(test)]
@@ -342,6 +344,12 @@ pub struct Workspace {
     /// Background task handle for periodic audit purge.
     /// Kept to ensure the task stays alive for the workspace lifetime.
     _background_purge_task: Option<Task<()>>,
+    /// Requests already announced by the MCP approval alerts.
+    #[cfg(feature = "mcp")]
+    approval_alerts: approval_alerts::ApprovalAlertTracker,
+    /// Poll of the approval queue that raises those alerts.
+    #[cfg(feature = "mcp")]
+    _approval_alert_task: Option<Task<()>>,
     #[cfg(feature = "telemetry")]
     _telemetry_task: Option<Task<()>>,
     #[cfg(feature = "telemetry")]
@@ -393,6 +401,15 @@ pub struct QuitConfirmed;
 impl EventEmitter<QuitConfirmed> for Workspace {}
 
 impl Workspace {
+    /// The state this workspace drives.
+    ///
+    /// The app-control server starts its work from here: the telemetry owner it
+    /// is handed counts usage, while the tasks panel it feeds belongs to this
+    /// window's own state.
+    pub(crate) fn app_state(&self) -> &Entity<AppStateEntity> {
+        &self.app_state
+    }
+
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -409,6 +426,7 @@ impl Workspace {
         dbflux_ui_base::app_state_entity::publish_font_settings(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_grid_settings(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_scrollbar_setting(&app_state, cx);
+        dbflux_ui_base::app_state_entity::publish_accent_setting(&app_state, cx);
         dbflux_ui_base::toast::publish_auto_dismiss_setting(&app_state, &toast_host, cx);
 
         // Subscribed before the startup diagnostics below are reported, so
@@ -1035,6 +1053,9 @@ impl Workspace {
                     let _ = window;
                     this.open_auth_profiles_settings(cx);
                 }
+                LoginModalEvent::PipelineLoginCancelled => {
+                    this.cancel_pipeline_for_dismissed_login(cx);
+                }
             },
         )
         .detach();
@@ -1251,10 +1272,17 @@ impl Workspace {
                     }
                 }
                 SidebarEvent::PipelineStarted {
+                    profile_id,
                     profile_name,
                     watcher,
                 } => {
-                    this.start_pipeline_progress(profile_name.clone(), watcher.clone(), window, cx);
+                    this.start_pipeline_progress(
+                        *profile_id,
+                        profile_name.clone(),
+                        watcher.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 SidebarEvent::RequestDeleteConnection {
                     connection_name,
@@ -1844,6 +1872,10 @@ impl Workspace {
             pane_actions_menu: None,
             last_user_error: None,
             _background_purge_task: None,
+            #[cfg(feature = "mcp")]
+            approval_alerts: approval_alerts::ApprovalAlertTracker::default(),
+            #[cfg(feature = "mcp")]
+            _approval_alert_task: None,
             #[cfg(feature = "telemetry")]
             _telemetry_task: None,
             #[cfg(feature = "telemetry")]
@@ -1871,6 +1903,11 @@ impl Workspace {
                     }
                 }
             }
+        }
+
+        #[cfg(feature = "mcp")]
+        {
+            workspace._approval_alert_task = Some(Self::spawn_approval_alerts(window, cx));
         }
 
         // Spawn periodic audit purge task if configured.
@@ -2024,6 +2061,21 @@ impl Workspace {
                 dbflux_i18n::t!("palette.category.editor"),
             ),
             PaletteCommand::new(
+                "format_query",
+                dbflux_i18n::t!("palette.command.format_query.name"),
+                dbflux_i18n::t!("palette.category.editor"),
+            ),
+            PaletteCommand::new(
+                "insert_snippet",
+                dbflux_i18n::t!("palette.command.insert_snippet.name"),
+                dbflux_i18n::t!("palette.category.editor"),
+            ),
+            PaletteCommand::new(
+                "go_to_query_error",
+                dbflux_i18n::t!("palette.command.go_to_query_error.name"),
+                dbflux_i18n::t!("palette.category.editor"),
+            ),
+            PaletteCommand::new(
                 "open_history",
                 dbflux_i18n::t!("palette.command.open_history.name"),
                 dbflux_i18n::t!("palette.category.editor"),
@@ -2064,6 +2116,11 @@ impl Workspace {
             PaletteCommand::new(
                 "export_results",
                 dbflux_i18n::t!("palette.command.export_results.name"),
+                dbflux_i18n::t!("palette.category.results"),
+            ),
+            PaletteCommand::new(
+                "results_copy_as_markdown",
+                dbflux_i18n::t!("palette.command.results_copy_as_markdown.name"),
                 dbflux_i18n::t!("palette.category.results"),
             ),
             // Connections
@@ -2639,12 +2696,14 @@ impl Workspace {
 
     fn start_pipeline_progress(
         &mut self,
+        profile_id: uuid::Uuid,
         profile_name: String,
         watcher: dbflux_core::StateWatcher,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let progress = cx.new(|cx| pipeline::PipelineProgress::new(profile_name, watcher, cx));
+        let progress =
+            cx.new(|cx| pipeline::PipelineProgress::new(profile_id, profile_name, watcher, cx));
 
         let pipeline_profile_name = progress.read(cx).profile_name().to_string();
 
@@ -2709,6 +2768,26 @@ impl Workspace {
 
         self.pipeline_progress = Some(progress);
         self._pipeline_subscription = Some(subscription);
+        cx.notify();
+    }
+
+    /// Cancels the connection whose sign-in the user dismissed, the same way
+    /// cancelling its task from the background tasks panel does, so nothing
+    /// after the sign-in keeps running. The progress subscription is dropped
+    /// at once so a verification URL already in flight cannot reopen the
+    /// dialog before the pipeline observes the cancellation.
+    fn cancel_pipeline_for_dismissed_login(&mut self, cx: &mut Context<Self>) {
+        let Some(progress) = self.pipeline_progress.take() else {
+            return;
+        };
+        self._pipeline_subscription = None;
+
+        let profile_id = progress.read(cx).profile_id();
+        self.app_state.update(cx, |state, cx| {
+            state.cancel_running_connect_tasks_for_profile(profile_id);
+            cx.emit(AppStateChanged);
+        });
+
         cx.notify();
     }
 

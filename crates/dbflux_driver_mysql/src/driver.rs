@@ -27,7 +27,8 @@ use dbflux_core::{
     TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
     field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
     generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked, when_unchecked, with_default,
+    sanitize_uri, ssh_tab, validate_column_type, validate_ddl_fragment, when_checked,
+    when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
@@ -134,6 +135,7 @@ pub static MYSQL_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMet
         supports_window_functions: true,
         supports_ctes: true,
         supports_explain: true,
+        supports_explain_analyze: true,
         max_query_parameters: 65535,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -279,6 +281,7 @@ pub static MARIADB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
         supports_window_functions: true,
         supports_ctes: true,
         supports_explain: true,
+        supports_explain_analyze: true,
         max_query_parameters: 65535,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -354,6 +357,10 @@ pub static MARIADB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
 pub struct MysqlDialect;
 
 impl SqlDialect for MysqlDialect {
+    fn string_backslash_escapes(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -608,7 +615,7 @@ impl CodeGenerator for MysqlCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        validate_column_type(req.type_name, "column type")?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
@@ -650,7 +657,7 @@ impl CodeGenerator for MysqlCodeGenerator {
     /// form is used instead, which does not touch type or nullability.
     fn generate_alter_column(&self, req: &AlterColumnRequest) -> Result<Vec<String>, DdlRejection> {
         if let Some(new_type) = req.new_type {
-            validate_ddl_fragment(new_type, "column type")?;
+            validate_column_type(new_type, "column type")?;
         }
         if let Some(DefaultSpec::Set(value)) = req.default {
             validate_ddl_fragment(value, "column default")?;
@@ -2107,13 +2114,17 @@ fn plan_mysql_aggregate(request: &dbflux_core::AggregateRequest) -> Result<Seman
     ))
 }
 
-fn mysql_explain_sql(request: &ExplainRequest) -> String {
-    let query = request.query.clone().unwrap_or_else(|| {
+fn mysql_explained_query(request: &ExplainRequest) -> String {
+    request.query.clone().unwrap_or_else(|| {
         format!(
             "SELECT * FROM {} LIMIT 100",
             request.table.quoted_with(&MYSQL_DIALECT)
         )
-    });
+    })
+}
+
+fn mysql_explain_sql(request: &ExplainRequest) -> String {
+    let query = mysql_explained_query(request);
 
     match request.format {
         ExplainFormat::Structured => format!("EXPLAIN FORMAT=JSON {query}"),
@@ -2736,9 +2747,10 @@ impl Connection for MysqlConnection {
 
         if let Some(db) = database {
             log::info!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
         }
 
@@ -2824,19 +2836,10 @@ impl Connection for MysqlConnection {
             type_rows.first().and_then(|row| row.get("ROUTINE_TYPE"));
 
         let Some(routine_type) = routine_type else {
-            return Ok(format!(
-                "-- Routine `{}` not found in schema `{}`.\n",
-                specific_name, schema
-            ));
+            return Ok(routine_not_found_note(schema, specific_name));
         };
 
-        // SHOW CREATE takes no `?` placeholders for identifiers.
-        let routine = mysql_qualified_name(Some(schema), specific_name);
-        let show_sql = if routine_type == "FUNCTION" {
-            format!("SHOW CREATE FUNCTION {routine}")
-        } else {
-            format!("SHOW CREATE PROCEDURE {routine}")
-        };
+        let show_sql = show_create_routine_statement(&routine_type, schema, specific_name);
 
         let def_rows: Vec<mysql::Row> = conn
             .query(&show_sql)
@@ -2856,15 +2859,12 @@ impl Connection for MysqlConnection {
             match definition {
                 Some(def) => Ok(def),
                 None => Ok(format!(
-                    "-- Definition for `{}` could not be retrieved (insufficient privileges?).\n",
-                    specific_name
+                    "-- Definition for {} could not be retrieved (insufficient privileges?).\n",
+                    comment_identifier(specific_name)
                 )),
             }
         } else {
-            Ok(format!(
-                "-- Routine `{}` not found in schema `{}`.\n",
-                specific_name, schema
-            ))
+            Ok(routine_not_found_note(schema, specific_name))
         }
     }
 
@@ -2895,9 +2895,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2952,9 +2953,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -3016,9 +3018,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -3055,9 +3058,45 @@ impl Connection for MysqlConnection {
         Ok(CrudResult::new(affected, returning_row))
     }
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
-        self.execute(
-            &QueryRequest::new(mysql_explain_sql(request)).with_database(request.database.clone()),
-        )
+        if let Some(database) = request.database.as_deref() {
+            self.set_active_database(Some(database))?;
+        }
+
+        self.execute_plan_statement(&mysql_explain_sql(request), &mysql_explained_query(request))
+    }
+
+    fn query_plan(
+        &self,
+        request: &dbflux_core::QueryPlanRequest,
+    ) -> Result<dbflux_core::QueryPlan, DbError> {
+        match request.mode {
+            dbflux_core::QueryPlanMode::Estimate => {
+                let sql = crate::plan::explain_statement(&request.query)?;
+                let result = self.execute_plan_statement(&sql, &request.query)?;
+                crate::plan::parse_explain_json(&dbflux_core::plan_text_from_result(&result)?)
+            }
+            dbflux_core::QueryPlanMode::Analyze => {
+                let version = self.execute(&QueryRequest::new("SELECT VERSION()"))?;
+                let version = match version.rows.first().and_then(|row| row.first()) {
+                    Some(Value::Text(version)) => Some(version.as_str()),
+                    _ => None,
+                };
+                if let Some(version) = version {
+                    crate::plan::analyze_version_gate(self.kind, version)?;
+                }
+                let sql = crate::plan::analyze_statement(self.kind, version, &request.query)?;
+                // The statement runs, so it always runs in a read-only
+                // transaction that is rolled back; the server refuses any
+                // write that got past the classifier.
+                let result = self.execute_plan_in_transaction(&sql, TransactionAccess::ReadOnly)?;
+                let raw = dbflux_core::plan_text_from_result(&result)?;
+
+                match self.kind {
+                    DbKind::MariaDB => crate::plan::parse_explain_json(&raw),
+                    _ => crate::plan::parse_analyze_tree(&raw),
+                }
+            }
+        }
     }
 
     fn describe_table(&self, request: &DescribeRequest) -> Result<QueryResult, DbError> {
@@ -3212,15 +3251,6 @@ mod sql_statement_tests {
     }
 
     #[test]
-    fn use_database_statement_keeps_a_backtick_name_inside_the_identifier() {
-        assert_eq!(use_database_statement("app"), "USE `app`");
-        assert_eq!(
-            use_database_statement("x`; DROP DATABASE prod; -- "),
-            "USE `x``; DROP DATABASE prod; -- `"
-        );
-    }
-
-    #[test]
     fn show_index_statement_quotes_database_and_table() {
         assert_eq!(
             show_index_statement("app", "x`;GRANT ALL ON *.* TO 'app'@'%';#"),
@@ -3326,9 +3356,10 @@ fn mysql_run_on_session(
         && state.current_database.as_ref() != Some(db)
     {
         log::debug!("[USE] Switching to database: {}", db);
+        let use_statement = use_database_statement(db)?;
         state
             .conn
-            .query_drop(use_database_statement(db))
+            .query_drop(use_statement)
             .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
         state.current_database = Some(db.clone());
     }
@@ -3452,8 +3483,9 @@ fn ensure_read_only_statements(statements: &[String]) -> Result<(), DbError> {
             .unwrap_or_default()
             .to_ascii_uppercase();
 
-        let allowed =
-            stripped.starts_with('(') || READ_ONLY_LEADING_KEYWORDS.contains(&first_word.as_str());
+        let allowed = stripped.starts_with('(')
+            || READ_ONLY_LEADING_KEYWORDS.contains(&first_word.as_str())
+            || is_analyze_plan_statement(stripped);
         if !allowed {
             return Err(DbError::NotSupported(
                 "MySQL/MariaDB: a read-only request may only contain SELECT, WITH, SHOW, DESCRIBE, EXPLAIN, TABLE or VALUES statements; the request was rejected before execution".to_string(),
@@ -3468,6 +3500,53 @@ fn ensure_read_only_statements(statements: &[String]) -> Result<(), DbError> {
     }
 
     Ok(())
+}
+
+/// Whether `statement` is MariaDB's `ANALYZE FORMAT=<format> <statement>` over
+/// a `SELECT` or `WITH`. The wrapped statement runs, so `ANALYZE FORMAT=JSON
+/// DELETE ...` stays refused (a non-transactional `TEMPORARY` table would
+/// accept it even in a read-only transaction), and so does `ANALYZE TABLE`,
+/// which refreshes index statistics.
+fn is_analyze_plan_statement(stripped: &str) -> bool {
+    let Some(after_analyze) = strip_keyword(stripped, "ANALYZE") else {
+        return false;
+    };
+    let Some(after_format) = strip_keyword(after_analyze, "FORMAT") else {
+        return false;
+    };
+    let Some(after_equals) = after_format.trim_start().strip_prefix('=') else {
+        return false;
+    };
+
+    let wrapped = after_equals
+        .trim_start()
+        .split_once(char::is_whitespace)
+        .map_or("", |(_format, wrapped)| wrapped);
+    let wrapped = dbflux_core::strip_leading_comments(wrapped).trim_start();
+
+    let first_word = wrapped
+        .split(|character: char| !character.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+
+    wrapped.starts_with('(')
+        || first_word.eq_ignore_ascii_case("SELECT")
+        // A CTE can front a `DELETE`, `INSERT` or `UPDATE` that a `TEMPORARY`
+        // table would accept in a read-only transaction.
+        || (first_word.eq_ignore_ascii_case("WITH") && dbflux_core::is_safe_read_query(wrapped))
+}
+
+/// `text` without its leading `keyword` (ASCII case-insensitive), when the
+/// keyword ends at a word boundary.
+fn strip_keyword<'text>(text: &'text str, keyword: &str) -> Option<&'text str> {
+    let text = text.trim_start();
+    let head = text.get(..keyword.len())?;
+    let rest = text.get(keyword.len()..)?;
+
+    (head.eq_ignore_ascii_case(keyword)
+        && !rest
+            .starts_with(|character: char| character.is_ascii_alphanumeric() || character == '_'))
+    .then_some(rest)
 }
 
 /// Whether `statement` contains a MySQL `/*! ... */` or MariaDB `/*M! ... */`
@@ -3604,13 +3683,68 @@ fn mysql_execute_read_only(
     cancelled: &AtomicBool,
     limit: Option<u32>,
 ) -> Result<QueryResult, DbError> {
+    mysql_execute_rolled_back(
+        conn,
+        sql,
+        statements,
+        TransactionAccess::ReadOnly,
+        start,
+        cancelled,
+        limit,
+    )
+}
+
+/// Sets the session's `explain_json_format_version` to 1 when it is something
+/// else, returning the value to restore. Servers without the variable (MariaDB,
+/// MySQL before 8.3) already return version 1 and yield `None`.
+fn pin_json_format_version(conn: &mut Conn) -> Option<String> {
+    let current: Option<String> = conn
+        .query_first("SELECT CAST(@@session.explain_json_format_version AS CHAR)")
+        .ok()
+        .flatten();
+    let current = current.filter(|version| version != "1")?;
+
+    match conn.query_drop("SET SESSION explain_json_format_version = 1") {
+        Ok(()) => Some(current),
+        Err(error) => {
+            log::warn!("[PLAN] could not set explain_json_format_version: {error}");
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TransactionAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Runs a request inside a transaction that is always rolled back: a read-only
+/// one, which the server refuses to write in, or a read-write one for an
+/// `EXPLAIN` of a write, which the server refuses in a read-only transaction.
+/// The probes are those of [`mysql_execute_read_only`].
+fn mysql_execute_rolled_back(
+    conn: &mut Conn,
+    sql: &str,
+    statements: &[String],
+    access: TransactionAccess,
+    start: Instant,
+    cancelled: &AtomicBool,
+    limit: Option<u32>,
+) -> Result<QueryResult, DbError> {
     if matches!(read_in_transaction_variable(conn), Ok(true)) {
         return Err(open_transaction_refusal());
     }
 
-    set_transaction_probe_verdict(conn.query_drop("SET TRANSACTION READ ONLY"))?;
+    let (probe, begin) = match access {
+        TransactionAccess::ReadOnly => ("SET TRANSACTION READ ONLY", "START TRANSACTION READ ONLY"),
+        TransactionAccess::ReadWrite => {
+            ("SET TRANSACTION READ WRITE", "START TRANSACTION READ WRITE")
+        }
+    };
+    set_transaction_probe_verdict(conn.query_drop(probe))?;
 
-    conn.query_drop("START TRANSACTION READ ONLY")
+    conn.query_drop(begin)
         .map_err(|error| format_mysql_query_error(&error))?;
 
     let outcome = if statements.len() > 1 {
@@ -3622,7 +3756,7 @@ fn mysql_execute_read_only(
     match conn.query_drop("ROLLBACK") {
         Ok(()) => outcome,
         Err(error) => {
-            log::warn!("[TRANSACTION] ROLLBACK of a read-only request failed: {error}");
+            log::warn!("[TRANSACTION] ROLLBACK of a rolled-back request failed: {error}");
             outcome.and(Err(format_mysql_query_error(&error)))
         }
     }
@@ -4336,11 +4470,12 @@ fn mysql_quote_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
-/// `USE` statement for a server-provided database name. The name can contain a
-/// backtick, and the connection allows several statements per query, so an
-/// unquoted name would run whatever follows it.
-fn use_database_statement(database: &str) -> String {
-    format!("USE {}", mysql_quote_ident(database))
+fn use_database_statement(database: &str) -> Result<String, DbError> {
+    if database.is_empty() {
+        return Err(DbError::query_failed("database name cannot be empty"));
+    }
+
+    Ok(format!("USE {}", mysql_quote_ident(database)))
 }
 
 /// `SHOW INDEX` takes no `?` placeholders, so both names are quoted.
@@ -4348,6 +4483,35 @@ fn show_index_statement(database: &str, table: &str) -> String {
     format!(
         "SHOW INDEX FROM {}",
         mysql_qualified_name(Some(database), table)
+    )
+}
+
+/// `SHOW CREATE FUNCTION` or `SHOW CREATE PROCEDURE` for a routine, which takes no
+/// `?` placeholders, so both names are quoted as identifiers.
+fn show_create_routine_statement(routine_type: &str, schema: &str, name: &str) -> String {
+    let kind = if routine_type == "FUNCTION" {
+        "FUNCTION"
+    } else {
+        "PROCEDURE"
+    };
+
+    format!(
+        "SHOW CREATE {kind} {}",
+        mysql_qualified_name(Some(schema), name)
+    )
+}
+
+/// A quoted name for a `--` comment line: a line break would end the comment
+/// and start a statement when the text is later run.
+fn comment_identifier(name: &str) -> String {
+    mysql_quote_ident(&name.replace(['\n', '\r'], " "))
+}
+
+fn routine_not_found_note(schema: &str, name: &str) -> String {
+    format!(
+        "-- Routine {} not found in schema {}.\n",
+        comment_identifier(name),
+        comment_identifier(schema)
     )
 }
 
@@ -4363,7 +4527,7 @@ fn mysql_qualified_name(schema: Option<&str>, name: &str) -> String {
 /// including `NO_BACKSLASH_ESCAPES`.
 ///
 /// If the value contains a single quote, a backslash, or any control character
-/// (which includes NUL), it is emitted as a hex string literal `X'<hex>'` — a form
+/// (which includes NUL), it is emitted as a hex string literal `_utf8mb4 X'<hex>'` — a form
 /// MySQL interprets identically regardless of `sql_mode`. Otherwise the value has no
 /// characters needing escaping and is emitted verbatim inside single quotes, keeping
 /// the common case human-readable.
@@ -4373,9 +4537,14 @@ fn mysql_qualified_name(schema: Option<&str>, name: &str) -> String {
 /// reopening injection. Quote-doubling-without-backslash is also rejected: under the
 /// DEFAULT mode a trailing backslash would escape the doubled closing quote. Conditional
 /// hex is the only form correct under BOTH modes.
+///
+/// A bare `X'..'` is a binary string, which MySQL stores byte-for-byte: a UTF-8
+/// default in a latin1 column would be stored mis-encoded. The `_utf8mb4`
+/// introducer types the bytes as UTF-8 text, so the server transcodes them to
+/// the target column's character set.
 fn mysql_text_literal(s: &str) -> String {
     if s.chars().any(|c| c == '\'' || c == '\\' || c.is_control()) {
-        format!("X'{}'", hex::encode(s.as_bytes()))
+        format!("_utf8mb4 X'{}'", hex::encode(s.as_bytes()))
     } else {
         format!("'{}'", s)
     }
@@ -4705,6 +4874,74 @@ fn index_key_part_label(column_name: Option<String>, expression: Option<String>)
 // Code generators
 
 impl MysqlConnection {
+    /// Runs an `EXPLAIN` of `explained` inside a transaction that is rolled back.
+    ///
+    /// Some servers (MySQL 5.7, for one) run a stored function that appears
+    /// in a derived table while explaining, so a plain `EXPLAIN` of a query
+    /// that calls a writing function would write and commit. An explained read
+    /// runs in a read-only transaction, so the server refuses that write. An
+    /// explained write cannot, because the server refuses to explain a write in
+    /// a read-only transaction; it runs in a read-write transaction that is
+    /// rolled back, which undoes the writes of transactional tables.
+    fn execute_plan_statement(&self, sql: &str, explained: &str) -> Result<QueryResult, DbError> {
+        let access = if ensure_read_only_statements(&QueryLanguage::Sql.split_statements(explained))
+            .is_ok()
+        {
+            TransactionAccess::ReadOnly
+        } else {
+            TransactionAccess::ReadWrite
+        };
+
+        self.execute_plan_in_transaction(sql, access)
+    }
+
+    /// Runs `sql` in a transaction of the given access that is always rolled
+    /// back, with the session's EXPLAIN JSON version pinned to 1.
+    fn execute_plan_in_transaction(
+        &self,
+        sql: &str,
+        access: TransactionAccess,
+    ) -> Result<QueryResult, DbError> {
+        self.cancelled.store(false, Ordering::SeqCst);
+        let start = Instant::now();
+
+        let mut state = match self.query_conn.lock() {
+            Ok(guard) => guard,
+            Err(poison_err) => poison_err.into_inner(),
+        };
+
+        if state.table_locks_possible {
+            return Err(DbError::NotSupported(
+                "MySQL/MariaDB: a query plan cannot run while this session may hold LOCK TABLES locks, which START TRANSACTION would release; run UNLOCK TABLES first. The request was rejected before execution".to_string(),
+            ));
+        }
+
+        let statements = QueryLanguage::Sql.split_statements(sql);
+        // MySQL 8.3+ can return a different JSON shape when the session asks
+        // for `explain_json_format_version = 2`; the plan parser reads version 1.
+        let restore_version = pin_json_format_version(&mut state.conn);
+
+        let result = mysql_execute_rolled_back(
+            &mut state.conn,
+            sql,
+            &statements,
+            access,
+            start,
+            &self.cancelled,
+            None,
+        );
+
+        if let Some(previous) = restore_version
+            && let Err(error) = state.conn.query_drop(format!(
+                "SET SESSION explain_json_format_version = {previous}"
+            ))
+        {
+            log::warn!("[PLAN] could not restore explain_json_format_version: {error}");
+        }
+
+        result
+    }
+
     fn mysql_generate_create_table(&self, table: &TableInfo) -> Result<String, DbError> {
         let mut conn = self
             .catalog_conn
@@ -5309,6 +5546,43 @@ fn resolve_write_privilege(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn use_database_statement_escapes_backticks() {
+        assert_eq!(
+            super::use_database_statement("shop").expect("valid name"),
+            "USE `shop`"
+        );
+        assert_eq!(
+            super::use_database_statement("x`; DROP DATABASE prod; -- ").expect("valid name"),
+            "USE `x``; DROP DATABASE prod; -- `"
+        );
+    }
+
+    #[test]
+    fn use_database_statement_rejects_an_empty_name() {
+        let error = super::use_database_statement("").expect_err("empty name");
+        assert!(error.to_string().contains("database name cannot be empty"));
+    }
+
+    #[test]
+    fn mysql_dialect_declares_backslash_string_escapes() {
+        use dbflux_core::SqlDialect;
+
+        assert!(super::MysqlDialect.string_backslash_escapes());
+    }
+
+    #[test]
+    fn show_index_statement_escapes_backticks() {
+        assert_eq!(
+            super::show_index_statement("shop", "orders"),
+            "SHOW INDEX FROM `shop`.`orders`"
+        );
+        assert_eq!(
+            super::show_index_statement("s`b", "t`; DROP TABLE users; -- "),
+            "SHOW INDEX FROM `s``b`.`t``; DROP TABLE users; -- `"
+        );
+    }
+
     #[test]
     fn column_defaults_are_returned_as_sql_text() {
         use super::column_default_as_sql_for_type;
@@ -6252,6 +6526,7 @@ mod tests {
                 type_name: Some("int".to_string()),
                 nullable: false,
                 is_primary_key: true,
+                kind: dbflux_core::ColumnKind::Unknown,
             }],
             if_not_exists: false,
         };
@@ -6349,7 +6624,7 @@ mod tests {
             "literal must not contain backslash-quote (unsafe under NO_BACKSLASH_ESCAPES): {lit}"
         );
         assert!(
-            lit.starts_with("X'"),
+            lit.starts_with("_utf8mb4 X'"),
             "literal containing a single quote must be hex-encoded: {lit}"
         );
     }
@@ -6360,7 +6635,7 @@ mod tests {
         let lit = mysql_text_literal(input);
         assert_eq!(
             lit,
-            format!("X'{}'", hex::encode(input.as_bytes())),
+            format!("_utf8mb4 X'{}'", hex::encode(input.as_bytes())),
             "trailing backslash must be hex-encoded, not quote-escaped"
         );
         assert!(
@@ -6397,6 +6672,160 @@ mod tests {
             statements,
             vec!["ALTER TABLE `users` ADD COLUMN `age` INT NOT NULL DEFAULT 0;"]
         );
+    }
+
+    #[test]
+    fn mysql_codegen_rejects_clause_smuggling_column_types() {
+        let generator = MysqlCodeGenerator;
+
+        let smuggled_add = AddColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "age",
+            type_name: "int, DROP COLUMN x",
+            nullable: true,
+            default: None,
+        };
+        assert!(generator.generate_add_column(&smuggled_add).is_err());
+
+        let smuggled_alter = AlterColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "age",
+            new_type: Some("int, DROP COLUMN x"),
+            nullable: None,
+            default: None,
+        };
+        assert!(generator.generate_alter_column(&smuggled_alter).is_err());
+    }
+
+    #[test]
+    fn mysql_codegen_accepts_set_columns_but_not_set_clauses() {
+        let generator = MysqlCodeGenerator;
+
+        let add_set = AddColumnRequest {
+            table_name: "t",
+            schema_name: None,
+            column_name: "c",
+            type_name: "SET('a','b')",
+            nullable: true,
+            default: None,
+        };
+        assert_eq!(
+            generator
+                .generate_add_column(&add_set)
+                .expect("SET type must be accepted on ADD"),
+            vec!["ALTER TABLE `t` ADD COLUMN `c` SET('a','b');"]
+        );
+
+        let alter_set = AlterColumnRequest {
+            table_name: "t",
+            schema_name: None,
+            column_name: "c",
+            new_type: Some("SET('a','b')"),
+            nullable: None,
+            default: None,
+        };
+        let statements = generator
+            .generate_alter_column(&alter_set)
+            .expect("SET type must be accepted on ALTER");
+        assert!(
+            statements
+                .iter()
+                .any(|statement| statement.contains("SET('a','b')")),
+            "{statements:?}"
+        );
+
+        let add_clause = AddColumnRequest {
+            type_name: "int SET DEFAULT 1",
+            ..add_set
+        };
+        assert!(generator.generate_add_column(&add_clause).is_err());
+    }
+
+    #[test]
+    fn mysql_codegen_accepts_enum_values_with_commas() {
+        let generator = MysqlCodeGenerator;
+        let request = AddColumnRequest {
+            table_name: "t",
+            schema_name: None,
+            column_name: "c",
+            type_name: "enum('a,b','c')",
+            nullable: true,
+            default: None,
+        };
+        assert_eq!(
+            generator
+                .generate_add_column(&request)
+                .expect("enum with a comma inside a literal"),
+            vec!["ALTER TABLE `t` ADD COLUMN `c` enum('a,b','c');"]
+        );
+    }
+
+    #[test]
+    fn mysql_hex_string_literals_carry_a_charset_introducer() {
+        let dialect = MysqlDialect;
+
+        let non_ascii = "é'";
+        assert_eq!(
+            dialect.value_to_literal(&Value::Text(non_ascii.to_string())),
+            format!("_utf8mb4 X'{}'", hex::encode(non_ascii.as_bytes()))
+        );
+
+        let ascii = "it's";
+        assert_eq!(
+            dialect.value_to_literal(&Value::Text(ascii.to_string())),
+            format!("_utf8mb4 X'{}'", hex::encode(ascii.as_bytes()))
+        );
+
+        assert_eq!(
+            dialect.value_to_literal(&Value::Bytes(vec![0xC3, 0xA9])),
+            "X'c3a9'",
+            "binary values stay binary"
+        );
+        assert_eq!(
+            dialect.value_to_literal(&Value::Text("plain".to_string())),
+            "'plain'"
+        );
+    }
+
+    #[test]
+    fn mysql_codegen_accepts_legitimate_column_types() {
+        let generator = MysqlCodeGenerator;
+
+        for type_name in [
+            "decimal(10,2)",
+            "varchar(255)",
+            "int unsigned",
+            "enum('a','b')",
+            "datetime(3)",
+        ] {
+            let add = AddColumnRequest {
+                table_name: "t",
+                schema_name: None,
+                column_name: "c",
+                type_name,
+                nullable: true,
+                default: None,
+            };
+            assert!(
+                generator.generate_add_column(&add).is_ok(),
+                "{type_name} must be accepted"
+            );
+
+            let alter = AlterColumnRequest {
+                table_name: "t",
+                schema_name: None,
+                column_name: "c",
+                new_type: Some(type_name),
+                nullable: None,
+                default: None,
+            };
+            assert!(
+                generator.generate_alter_column(&alter).is_ok(),
+                "{type_name} must be accepted"
+            );
+        }
     }
 
     #[test]
@@ -6753,6 +7182,33 @@ mod read_only_tests {
     }
 
     #[test]
+    fn a_read_only_request_accepts_analyze_format_but_not_analyze_table() {
+        assert!(ensure_read_only_statements(&statements("ANALYZE FORMAT=JSON SELECT 1")).is_ok());
+        assert!(ensure_read_only_statements(&statements("analyze format = json SELECT 1")).is_ok());
+        assert!(
+            ensure_read_only_statements(&statements(
+                "ANALYZE FORMAT=JSON WITH c AS (SELECT 1 AS id) SELECT * FROM c"
+            ))
+            .is_ok()
+        );
+        for write in [
+            "DELETE FROM tmp WHERE id IN (SELECT id FROM c)",
+            "INSERT INTO tmp SELECT id FROM c",
+            "UPDATE tmp SET id = 2 WHERE id IN (SELECT id FROM c)",
+        ] {
+            let sql = format!("ANALYZE FORMAT=JSON WITH c AS (SELECT 1 AS id) {write}");
+            assert!(
+                ensure_read_only_statements(&statements(&sql)).is_err(),
+                "{sql}"
+            );
+        }
+        assert!(ensure_read_only_statements(&statements("ANALYZE TABLE t")).is_err());
+        assert!(
+            ensure_read_only_statements(&statements("ANALYZE NO_WRITE_TO_BINLOG TABLE t")).is_err()
+        );
+    }
+
+    #[test]
     fn only_an_accepted_set_transaction_proves_no_transaction_is_open() {
         assert!(set_transaction_probe_verdict(Ok(())).is_ok());
 
@@ -6959,3 +7415,6 @@ mod row_statement_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod identifier_quoting_tests;

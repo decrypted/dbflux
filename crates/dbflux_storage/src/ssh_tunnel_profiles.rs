@@ -1,27 +1,34 @@
 use dbflux_core::{SshAuthMethod, SshTunnelConfig, SshTunnelProfile};
 
 use crate::bootstrap::StorageRuntime;
+use crate::error::StorageError;
 use crate::repositories::ssh_tunnel_profiles::{SshTunnelProfileDto, SshTunnelProfileRepository};
 
-/// Loads every SSH tunnel profile that can be used.
-///
-/// Callers keep working without the profiles, so a storage failure yields an
-/// empty list and a row that cannot be used is skipped, but both are logged:
-/// a connection that references a skipped tunnel later reports it as not
-/// found, and the log is the only place that says why.
-pub fn load_ssh_tunnel_profiles(runtime: &StorageRuntime) -> Vec<SshTunnelProfile> {
+/// Loads every SSH tunnel profile that can be used. A failed read of the list
+/// is an error, because code that saves the profiles would write a partial
+/// list back. A row that cannot be used is skipped and logged: saving only
+/// upserts, so a skipped row keeps its stored data, and a connection that
+/// references it later reports it as not found, with the log saying why.
+pub fn try_load_ssh_tunnel_profiles(
+    runtime: &StorageRuntime,
+) -> Result<Vec<SshTunnelProfile>, StorageError> {
     let repo = runtime.ssh_tunnels();
 
-    match repo.all() {
-        Ok(entries) => entries
-            .into_iter()
-            .filter_map(|dto| profile_from_dto(&repo, dto))
-            .collect(),
-        Err(error) => {
-            log::error!("Failed to load SSH tunnel profiles: {error}");
-            Vec::new()
-        }
-    }
+    Ok(repo
+        .all()?
+        .into_iter()
+        .filter_map(|dto| profile_from_dto(&repo, dto))
+        .collect())
+}
+
+/// Read-only convenience for callers that never write the profiles back: a
+/// failed read is logged and yields no profiles. Code that saves them must use
+/// [`try_load_ssh_tunnel_profiles`].
+pub fn load_ssh_tunnel_profiles(runtime: &StorageRuntime) -> Vec<SshTunnelProfile> {
+    try_load_ssh_tunnel_profiles(runtime).unwrap_or_else(|error| {
+        log::error!("Failed to load SSH tunnel profiles: {error}");
+        Vec::new()
+    })
 }
 
 fn profile_from_dto(
@@ -46,7 +53,7 @@ fn profile_from_dto(
     };
     let auth_method = match dto.auth_method.as_str() {
         "key" => SshAuthMethod::PrivateKey {
-            key_path: key_path(repo, &dto, &id),
+            key_path: key_path(repo, &dto, &id)?,
         },
         _ => SshAuthMethod::Password,
     };
@@ -65,21 +72,22 @@ fn profile_from_dto(
     })
 }
 
-/// A key path that cannot be read falls back to the SSH agent and default
-/// keys, as a profile without one does.
+/// The profile's key path, `Some(None)` when it has none. `None` when the
+/// path cannot be read: the profile is skipped rather than loaded without its
+/// key, which the next save would store over the real path.
 fn key_path(
     repo: &SshTunnelProfileRepository,
     dto: &SshTunnelProfileDto,
     id: &uuid::Uuid,
-) -> Option<std::path::PathBuf> {
+) -> Option<Option<std::path::PathBuf>> {
     match repo.get_auth(&dto.id) {
-        Ok(auth) => auth
-            .and_then(|auth| auth.key_path)
-            .map(std::path::PathBuf::from),
+        Ok(auth) => Some(
+            auth.and_then(|auth| auth.key_path)
+                .map(std::path::PathBuf::from),
+        ),
         Err(error) => {
             log::warn!(
-                "SSH tunnel profile '{}' ({id}): failed to read its key path, using the SSH agent \
-                 and default keys: {error}",
+                "Skipping SSH tunnel profile '{}' ({id}): failed to read its key path: {error}",
                 dto.name
             );
             None

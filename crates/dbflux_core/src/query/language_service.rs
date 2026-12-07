@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use crate::QueryLanguage;
+use crate::query::sql_format::{SqlFormatDialect, format_sql, format_sql_text};
 use dbflux_policy::ExecutionClassification;
 use tree_sitter::{Node, Parser};
 
@@ -312,11 +313,9 @@ pub fn classify_query_for_language(
 /// Classify a query's execution impact, optionally delegating driver-owned
 /// languages to the driver's own [`LanguageService`].
 ///
-/// `RedisCommands` has a shared heuristic in core and is classified directly
-/// from the language, ignoring `service`. `Sql` has one too, written for what
-/// its dialects share, and a driver whose dialect runs more than that text
-/// suggests rates it through `service`: the stricter class wins, so a driver
-/// can raise the shared rating and never lower it. `MongoQuery`
+/// `Sql` has a shared heuristic in core; a `service` that rates the text itself
+/// (the SQL Server driver) can only raise that rating. `RedisCommands` is
+/// classified directly from the language, ignoring `service`. `MongoQuery`
 /// consults `service.classify_execution` first — this is how a mongosh-style
 /// script's dispatch-boundary classification (computed method names, ops
 /// reached only inside a loop or conditional) reaches governance instead of
@@ -337,12 +336,15 @@ pub fn classify_query_for_language_with_service(
     service: Option<&dyn LanguageService>,
 ) -> ExecutionClassification {
     match query_language {
+        // The shared heuristic is the floor. A dialect whose service rates the
+        // text itself (T-SQL) can only raise it, so a driver cannot weaken the
+        // shared rules.
         QueryLanguage::Sql => {
             let shared = classify_sql_execution(query);
 
             service
                 .and_then(|service| service.classify_execution(query))
-                .map_or(shared, |driver| shared.max(driver))
+                .map_or(shared, |rated| rated.max(shared))
         }
 
         // These languages are fixed (non-`Custom`) variants, but like `Custom`
@@ -691,6 +693,19 @@ pub trait LanguageService: Send + Sync {
     ) -> Vec<CodeAction> {
         Vec::new()
     }
+
+    /// Whether [`Self::format`] can reformat text in this language. The
+    /// editor enables its Format command from this, never from a driver id.
+    fn can_format(&self) -> bool {
+        false
+    }
+
+    /// Reformats `text`, or returns `None` when the service has no
+    /// formatter or `text` is blank. Already formatted text comes back
+    /// unchanged.
+    fn format(&self, _text: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Default SQL language service that handles standard SQL dangerous-query detection.
@@ -719,6 +734,14 @@ impl LanguageService for SqlLanguageService {
         schema: &dyn SchemaColumns,
     ) -> Vec<CodeAction> {
         sql_code_actions(query, offset, schema)
+    }
+
+    fn can_format(&self) -> bool {
+        true
+    }
+
+    fn format(&self, text: &str) -> Option<String> {
+        format_sql_text(text, SqlFormatDialect::Generic)
     }
 }
 
@@ -956,13 +979,7 @@ fn format_statement_action(statement: &str, range: std::ops::Range<usize>) -> Op
         return None;
     }
 
-    let options = sqlformat::FormatOptions {
-        indent: sqlformat::Indent::Spaces(2),
-        uppercase: Some(true),
-        ..sqlformat::FormatOptions::default()
-    };
-
-    let formatted = sqlformat::format(statement, &sqlformat::QueryParams::None, &options);
+    let formatted = format_sql(statement, SqlFormatDialect::Generic);
 
     if formatted.trim() == statement.trim() {
         return None;
@@ -2764,6 +2781,77 @@ END $$;"#;
     }
 
     #[test]
+    fn sql_service_rating_can_raise_the_shared_rating() {
+        let service = DestructiveOnDropService;
+
+        assert_eq!(
+            classify_query_for_language_with_service(
+                &QueryLanguage::Sql,
+                "SELECT * FROM t WHERE note = 'DROP'",
+                Some(&service),
+            ),
+            ExecutionClassification::Destructive
+        );
+    }
+
+    #[test]
+    fn sql_service_rating_cannot_lower_the_shared_rating() {
+        struct AlwaysRead;
+        impl LanguageService for AlwaysRead {
+            fn validate(&self, _query: &str) -> ValidationResult {
+                ValidationResult::Valid
+            }
+            fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
+                None
+            }
+            fn classify_execution(&self, _query: &str) -> Option<ExecutionClassification> {
+                Some(ExecutionClassification::Read)
+            }
+        }
+
+        assert_eq!(
+            classify_query_for_language_with_service(
+                &QueryLanguage::Sql,
+                "DELETE FROM t",
+                Some(&AlwaysRead),
+            ),
+            ExecutionClassification::Write
+        );
+    }
+
+    #[test]
+    fn sql_without_a_rating_from_the_service_keeps_the_shared_rating() {
+        let service = NeverOverridesService;
+
+        for (query, expected) in [
+            ("SELECT * FROM t", ExecutionClassification::Read),
+            (
+                "SELECT * FROM t WHERE note = 'DROP'",
+                ExecutionClassification::Read,
+            ),
+            ("EXPLAIN SELECT 1", ExecutionClassification::Metadata),
+            ("INSERT INTO t VALUES (1)", ExecutionClassification::Write),
+            ("DROP TABLE t", ExecutionClassification::Destructive),
+            ("SELECT 1; SELECT 2", ExecutionClassification::Write),
+        ] {
+            assert_eq!(
+                classify_query_for_language_with_service(
+                    &QueryLanguage::Sql,
+                    query,
+                    Some(&service),
+                ),
+                expected,
+                "{query}"
+            );
+            assert_eq!(
+                classify_query_for_language_with_service(&QueryLanguage::Sql, query, None),
+                expected,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn influxquery_falls_back_to_write_when_service_returns_none() {
         assert_eq!(
             classify_query_for_language_with_service(
@@ -3238,6 +3326,36 @@ END $$;"#;
             );
             let titles = action_titles(&query, query.len());
             assert!(!titles.contains(&"Format statement".to_string()));
+        }
+
+        // ==================== Format command ====================
+
+        #[test]
+        fn sql_service_can_format_and_formats_like_the_code_action() {
+            assert!(SqlLanguageService.can_format());
+            assert_eq!(
+                SqlLanguageService.format("select id,name from   users where id=1"),
+                Some("SELECT\n  id,\n  name\nFROM\n  users\nWHERE\n  id = 1".to_string())
+            );
+        }
+
+        #[test]
+        fn sql_service_formats_an_already_formatted_statement_to_itself() {
+            let formatted = SqlLanguageService
+                .format("SELECT id FROM users")
+                .expect("SQL formats");
+            assert_eq!(SqlLanguageService.format(&formatted), Some(formatted));
+        }
+
+        #[test]
+        fn sql_service_does_not_format_blank_text() {
+            assert_eq!(SqlLanguageService.format("   \n"), None);
+        }
+
+        #[test]
+        fn a_service_without_a_formatter_cannot_format() {
+            assert!(!NeverOverridesService.can_format());
+            assert_eq!(NeverOverridesService.format("select 1"), None);
         }
 
         // ==================== No-action cases ====================

@@ -55,12 +55,12 @@ fn app_control_leaf() -> String {
 }
 
 /// Native Tokio pipe opening avoids interprocess's blocking connection waiter.
-#[cfg(all(windows, feature = "telemetry"))]
+#[cfg(all(windows, feature = "app-control-client"))]
 pub fn app_control_named_pipe_path() -> String {
     named_pipe_path(&app_control_leaf())
 }
 
-#[cfg(all(feature = "telemetry", any(windows, test)))]
+#[cfg(all(feature = "app-control-client", any(windows, test)))]
 fn named_pipe_path(leaf: &str) -> String {
     format!(r"\\.\pipe\{leaf}")
 }
@@ -166,7 +166,7 @@ impl IpcSocket {
     }
 
     /// [`connect`](Self::connect) for a Tokio client.
-    #[cfg(feature = "telemetry")]
+    #[cfg(feature = "app-control-client")]
     pub async fn connect_async(&self) -> io::Result<interprocess::local_socket::tokio::Stream> {
         use interprocess::local_socket::tokio::{Stream, prelude::*};
 

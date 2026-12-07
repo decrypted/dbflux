@@ -196,7 +196,10 @@ impl MigrationRegistry {
         registry.register(mod_049_general_settings_inspector_width::MigrationImpl);
         registry.register(mod_050_cfg_telemetry::MigrationImpl);
         registry.register(mod_050_session_tab_view_state::MigrationImpl);
+        registry.register(mod_051_general_settings_accent_color::MigrationImpl);
+        registry.register(mod_052_general_settings_mcp_approval_notifications::MigrationImpl);
         registry.register(mod_052_general_settings_grid_copy_column_names::MigrationImpl);
+        registry.register(mod_053_snp_snippets::MigrationImpl);
         registry.register(mod_054_general_settings_grid_review_before_save::MigrationImpl);
         registry.register(mod_056_general_settings_grid_filter_autoquote::MigrationImpl);
         registry.register(mod_058_general_settings_grid_header_click_sorts::MigrationImpl);
@@ -449,7 +452,10 @@ mod mod_049_connection_profile_connect_on_startup;
 mod mod_049_general_settings_inspector_width;
 mod mod_050_cfg_telemetry;
 mod mod_050_session_tab_view_state;
+mod mod_051_general_settings_accent_color;
 mod mod_052_general_settings_grid_copy_column_names;
+mod mod_052_general_settings_mcp_approval_notifications;
+mod mod_053_snp_snippets;
 mod mod_054_general_settings_grid_review_before_save;
 mod mod_056_general_settings_grid_filter_autoquote;
 mod mod_058_general_settings_grid_header_click_sorts;
@@ -1314,7 +1320,10 @@ mod tests {
             "049_general_settings_inspector_width",
             "050_cfg_telemetry",
             "050_session_tab_view_state",
+            "051_general_settings_accent_color",
+            "052_general_settings_mcp_approval_notifications",
             "052_general_settings_grid_copy_column_names",
+            "053_snp_snippets",
             "054_general_settings_grid_review_before_save",
             "056_general_settings_grid_filter_autoquote",
             "058_general_settings_grid_header_click_sorts",

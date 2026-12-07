@@ -38,7 +38,7 @@ pub use auth::{
 };
 
 pub use config::{
-    AppConfig, AppConfigWarning, AppStyle, DangerousAction, DriverKey,
+    AccentColor, AppConfig, AppConfigWarning, AppStyle, DangerousAction, DriverKey,
     EXTERNAL_SERVICES_CONFIG_KEY, EffectiveSettings, ExternalScriptRoot, GeneralSettings,
     GlobalOverrides, GovernanceSettings, InterfaceSizeChange, LoadedAppConfig, MountedScriptRoot,
     PolicyRoleConfig, RefreshPolicy, RefreshPolicySetting, RpcServiceKind, ScriptEntry,
@@ -70,17 +70,16 @@ pub use connection::{
     HookFailureMode, HookKind, HookPhase, HookPhaseOutcome, HookResult, HookRunner, Identifiable,
     InfluxVersion, InstallDatabaseConnectionOutcome, ItemManager, LuaCapabilities,
     MetricQuerySeries, MutationPolicy, NavigatorView, OffRuntimeDrop, OutputEvent, OutputReceiver,
-    OutputSender, OutputStreamKind, OwnedCacheEntry, PendingOperation, PrepareConnectError,
-    ProcessContainment, ProcessExecutionError, ProcessExecutor, ProfileManager,
-    ProfilePolicyResolver, ProxyAuth, ProxyKind, ProxyManager, ProxyProfile, ReadOnlyReason,
-    RedisKeyCache, RedisKeyCacheEntry, RefreshViewsParams, RefreshedViews, ResolvedProxy,
-    SchemaCacheKey, ScriptLanguage, ScriptSource, SshAuthMethod, SshTunnelConfig, SshTunnelManager,
-    SshTunnelProfile, SslInfo, SslMode, StaleFetchReason, StaleInstallReason, SwitchDatabaseParams,
-    SwitchDatabaseResult, SwitchRegionParams, SwitchRegionResult, TableDetailsPrepareError,
-    TestConnectionResult, TreeLoadResult, TreeStore, WritePrivilege, compose_mutation_policy,
-    detached_process_channel, execute_streaming_process, host_matches_no_proxy, output_channel,
-    ssl_mode_from_id, ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert,
-    ssl_mode_requires_root_cert,
+    OutputSender, OutputStreamKind, OwnedCacheEntry, PrepareConnectError, ProcessContainment,
+    ProcessExecutionError, ProcessExecutor, ProfileManager, ProfilePolicyResolver, ProxyAuth,
+    ProxyKind, ProxyManager, ProxyProfile, ReadOnlyReason, RedisKeyCache, RedisKeyCacheEntry,
+    RefreshViewsParams, RefreshedViews, ResolvedProxy, SchemaCacheKey, ScriptLanguage,
+    ScriptSource, SshAuthMethod, SshTunnelConfig, SshTunnelManager, SshTunnelProfile, SslInfo,
+    SslMode, StaleFetchReason, StaleInstallReason, SwitchDatabaseParams, SwitchDatabaseResult,
+    SwitchRegionParams, SwitchRegionResult, TableDetailsPrepareError, TestConnectionResult,
+    TreeLoadResult, TreeStore, WritePrivilege, compose_mutation_policy, detached_process_channel,
+    execute_streaming_process, host_matches_no_proxy, output_channel, ssl_mode_from_id,
+    ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert, ssl_mode_requires_root_cert,
 };
 
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
@@ -127,7 +126,8 @@ pub use connection::{
 
 pub use core::{
     BucketCreateOptions, BucketCreateOutcome, BucketDetails, BucketEncryption, BucketInfo,
-    BucketSizeEstimate, CancelToken, CodeGenScope, CodeGeneratorInfo, Connection,
+    BucketSizeEstimate, CancelAllSummary, CancelHook, CancelOutcome, CancelPolicy,
+    CancelRequestOutcome, CancelToken, CodeGenScope, CodeGeneratorInfo, Connection,
     ConnectionErrorFormatter, ConnectionExt, ConnectionOverrides, DbDriver, DbError,
     DefaultErrorFormatter, DeletePrefixOutcome, DocumentConnection, ErrorLocation,
     EventStreamTarget, ExecutionSession, ExecutionSessionFactory, ExecutionSessionScope,
@@ -136,9 +136,10 @@ pub use core::{
     PublicAccessStatus, QueryCancelHandle, QueryErrorFormatter, RelationalConnection,
     SchemaDropTarget, SchemaFeatures, SchemaLoadingStrategy, SchemaObjectKind,
     SchemaSnapshotAuthority, ShutdownCoordinator, ShutdownPhase, SourceContextSpec,
-    SourceQueryMode, TaskId, TaskKind, TaskManager, TaskSlot, TaskSnapshot, TaskStatus, TaskTarget,
-    TransactionStateNote, Value, VersioningStatus, redact_connection_credentials,
-    redact_uri_credentials, run_watching_cancel, sanitize_uri,
+    SourceQueryMode, StatementLocator, TaskBusy, TaskHandle, TaskId, TaskKind, TaskManager,
+    TaskRequest, TaskSlot, TaskSnapshot, TaskStatus, TaskTarget, TransactionStateNote, Value,
+    VersioningStatus, byte_offset_to_line_column, char_position_to_byte_offset,
+    redact_connection_credentials, redact_uri_credentials, run_watching_cancel, sanitize_uri,
 };
 pub use core::{
     DEFAULT_MAX_CONCURRENT_QUERIES, DEFAULT_MAX_CONNECTION_TASKS, DEFAULT_MAX_QUEUED_QUERIES,
@@ -191,10 +192,11 @@ pub use driver::{
     ExecutionClassification, ExportFieldHint, FieldEquals, FieldExportTransform, FormFieldDef,
     FormFieldKind, FormSection, FormSectionIcon, FormTab, FormValues, Icon, IsolationLevel,
     MutationCapabilities, NativeConsoleProfile, OperationClassifier, OrderByMode, PaginationStyle,
-    QueryCapabilities, QueryLanguage, RefreshTrigger, SelectOption, SslCertFields, SslModeKind,
-    SslModeOption, SyntaxInfo, TransactionCapabilities, TransferFamily, TransportWarning,
-    WhereOperator, field, field_file_path, field_password, field_required, field_use_uri, ssh_tab,
-    transfer_compatible, when_checked, when_field_equals, when_unchecked, with_default, with_help,
+    QueryCapabilities, QueryLanguage, RefreshTrigger, SelectOption, SqlSplitOptions, SslCertFields,
+    SslModeKind, SslModeOption, SyntaxInfo, TransactionCapabilities, TransferFamily,
+    TransportWarning, WhereOperator, field, field_file_path, field_password, field_required,
+    field_use_uri, ssh_tab, transfer_compatible, when_checked, when_field_equals, when_unchecked,
+    with_default, with_help,
 };
 pub use driver::{
     default_ssl_mode, find_ssl_mode, is_loopback_host, transport_warning,
@@ -206,8 +208,8 @@ pub use facade::{DangerousQuerySuppressions, SessionFacade};
 pub use query::types::ReadOnlyEnforcement;
 
 pub use query::{
-    AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin, Assignment,
-    AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
+    ActiveQuery, AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin,
+    Assignment, AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
     CollectionBrowseRequest, CollectionCountEstimate, CollectionCountRequest, CollectionRef,
     CollectionTemplateRequest, ColumnKind, ColumnMeta, ColumnOrigin, ColumnRef, Comparator,
     CountSpec, CreateTableSpec, DangerousQueryKind, DescribeRequest, Diagnostic,
@@ -223,19 +225,19 @@ pub use query::{
     SemanticFieldRef, SemanticFilter, SemanticPlan, SemanticPlanKind, SemanticPlanner,
     SemanticPredicate, SemanticRequest, SemanticRequestKind, ServerNotice, SortDirection,
     SortEntry, SourceTable, SpecError, SqlClause, SqlCompletionContext, SqlContextEngine,
-    SqlCursorAnalysis, SqlLanguageService, SqlMutationGenerator, StatementScope,
+    SqlCursorAnalysis, SqlFormatDialect, SqlLanguageService, SqlMutationGenerator, StatementScope,
     TableBrowseRequest, TableCountRequest, TableRef, TextPosition, TextPositionRange, TextRange,
     TransactionVocab, TransferColumn, ValidationResult, VisualAggregateSpec, VisualMutationSpec,
     VisualQuerySpec, VisualSortDirection, aggregate_writes_output, ceiling_permits,
     classify_query_for_governance, classify_query_for_language,
     classify_query_for_language_with_service, classify_sql_execution, classify_tsql_execution,
     classify_visual_mutation, contains_compound_block, contains_time_macros,
-    detect_dangerous_query, detect_dangerous_sql, explain_plan_only, infer_column_kind,
-    inline_params, is_plan_only_explain, is_safe_read_query, lower_keyset_predicate,
-    parse_semantic_filter_json, project_aggregate_kinds, render_filter_node_sql,
-    render_semantic_filter_sql, sql_statement_keywords, starts_with_explain,
-    strip_leading_comments, substitute_time_macros, tsql_batch_has_implicit_call,
-    tsql_drop_in_batch, tsql_write_behind_read,
+    detect_dangerous_query, detect_dangerous_sql, explain_plan_only, format_sql, format_sql_text,
+    infer_column_kind, inline_params, is_plan_only_explain, is_safe_read_query,
+    lower_keyset_predicate, parse_semantic_filter_json, project_aggregate_kinds,
+    render_filter_node_sql, render_semantic_filter_sql, sql_statement_keywords,
+    starts_with_explain, strip_leading_comments, substitute_time_macros,
+    tsql_batch_has_implicit_call, tsql_drop_in_batch, tsql_write_behind_read,
 };
 pub use query::{
     DocumentAccumulator, DocumentAccumulatorKind, DocumentCombinator, DocumentCondition,
@@ -246,11 +248,20 @@ pub use query::{
     UnrepresentableClause,
 };
 pub use query::{
+    ESTIMATE_GAP_THRESHOLD, EstimateGap, PlanCondition, PlanFormat, PlanNode, QueryPlan,
+    QueryPlanMode, QueryPlanRequest, analyze_allowed, analyze_statement, analyze_unsupported,
+    parse_sqlite_query_plan, plan_text_from_result, single_plan_statement, sqlite_plan_statement,
+};
+pub use query::{
     JOIN_CONDITION_FORM, JoinColumnRef, JoinComparison, JoinConditionError,
     is_plain_sql_identifier, join_on_conditions, parse_join_condition,
     semantic_filter_to_filter_node,
 };
 pub use query::{MAX_NAME_SUGGESTIONS, MAX_SUGGESTED_NAME_LENGTH, suggest_names};
+pub use query::{
+    ParsedSnippet, PlaceholderSpan, SnippetParseError, SnippetParseErrorKind, Tabstop,
+    parse_snippet, snippet_placeholder_spans,
+};
 pub use query::{normalize_relaxed_json, parse_relaxed_json};
 
 pub use query::relational_filter::{
@@ -317,7 +328,8 @@ pub use sql::{
     generate_drop_table, generate_insert_template, generate_select_star, generate_sql,
     generate_truncate, generate_update_template, is_numeric_literal,
     quote_double_quoted_identifier, quote_postgres_string_literal, type_family,
-    validate_ddl_fragment,
+    validate_check_condition, validate_column_type, validate_ddl_fragment,
+    validate_dialect_column_type,
 };
 
 pub use pipeline::{

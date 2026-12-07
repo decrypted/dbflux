@@ -47,6 +47,7 @@ members = [
     "crates/dbflux_approval",
     "crates/dbflux_audit",
     "crates/dbflux_storage",
+    "crates/dbflux_diagram",
     "crates/dbflux_schema_viz",
     "crates/dbflux_driver_influxdb",
     "crates/dbflux_portability",
@@ -62,13 +63,22 @@ members = [
 default-members = ["crates/dbflux"]
 # The website is not a crate. Excluding it keeps cargo from descending into it
 # when resolving paths or packaging.
-exclude = ["web"]
+exclude = [
+    "web",
+    # Patched in through [patch.crates-io] by path, not members: excluded so
+    # that `cargo metadata --manifest-path vendor/<crate>/Cargo.toml` works on
+    # its own (Nix importCargoLock and fetchCargoVendor locate git crates that
+    # way, and fail on a package that "believes it is in a workspace").
+    "vendor/gpui-component",
+    "vendor/gpui-pre",
+    "vendor/gpui-pre-linux",
+]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.88"
-version = "0.11.1"
+rust-version = "1.94.1"
+version = "0.12.1"
 authors = ["Ignacio Perez <ignacio@feuer.me>"]
 description = "A fast, keyboard-first database client"
 repository = "https://github.com/0xErwin1/dbflux"
@@ -112,6 +122,7 @@ dbflux_policy = { path = "crates/dbflux_policy" }
 dbflux_approval = { path = "crates/dbflux_approval" }
 dbflux_audit = { path = "crates/dbflux_audit" }
 dbflux_storage = { path = "crates/dbflux_storage" }
+dbflux_diagram = { path = "crates/dbflux_diagram" }
 dbflux_schema_viz = { path = "crates/dbflux_schema_viz" }
 dbflux_driver_influxdb = { path = "crates/dbflux_driver_influxdb" }
 dbflux_portability = { path = "crates/dbflux_portability" }
@@ -284,6 +295,10 @@ debug = "line-tables-only"
 # large reduction in target/ size and link-time memory.
 [profile.dev.package."*"]
 debug = false
+
+# xcap 0.9.10 linux/impl_window.rs:92 subtracts i16 window coordinates and wraps for windows on hidden Hyprland workspaces; the wrapped value is correct.
+[profile.dev.package.xcap]
+overflow-checks = false
 
 # Release build profile tuned for binary size and runtime speed.
 # `panic` is intentionally left at the default `unwind`: switching to `abort` is a

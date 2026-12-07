@@ -413,14 +413,14 @@ pub(crate) fn startup_needs_passphrase_label(name: &str) -> String {
 
 /// Translated toast shown when a connect/disconnect request is rejected
 /// because an operation is already pending for the same profile.
-pub(crate) fn connection_already_pending_toast_label() -> String {
-    dbflux_i18n::t!("sidebar.toast.connection_already_pending")
+/// Translated toast shown when a DROP is refused because other work on the
+/// same connection and database is still in flight.
+pub(crate) fn drop_target_busy_toast_label() -> String {
+    dbflux_i18n::t!("sidebar.toast.drop_target_busy")
 }
 
-/// Translated toast shown when a pending-operation slot was claimed by
-/// another thread between the check and the reservation.
-pub(crate) fn operation_started_elsewhere_toast_label() -> String {
-    dbflux_i18n::t!("sidebar.toast.operation_started_elsewhere")
+pub(crate) fn connection_already_pending_toast_label() -> String {
+    dbflux_i18n::t!("sidebar.toast.connection_already_pending")
 }
 
 /// Translated toast shown when a pre-connect hook cancels the connect flow.
@@ -799,6 +799,40 @@ pub(crate) fn refresh_schema_object_failed_label(error: &str) -> String {
     dbflux_i18n::t!("sidebar.toast.refresh_schema_object_failed", error = error)
 }
 
+/// Translated name of a connect stage's child task in the tasks panel.
+/// `auth_provider` names the provider of the authentication stage.
+pub(crate) fn connect_stage_label(
+    stage: crate::operations::ConnectStage,
+    auth_provider: Option<&str>,
+) -> String {
+    use crate::operations::ConnectStage;
+
+    match stage {
+        ConnectStage::PreConnectHooks => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.pre_connect_hooks")
+        }
+        ConnectStage::Authenticating => dbflux_i18n::t!(
+            "sidebar.task.pipeline.step.authenticating",
+            provider = auth_provider.unwrap_or_default()
+        ),
+        ConnectStage::ResolvingValues => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.resolving_values")
+        }
+        ConnectStage::OpeningAccess => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.opening_access")
+        }
+        ConnectStage::ConnectingDriver => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.connecting")
+        }
+        ConnectStage::FetchingSchema => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.fetching_schema")
+        }
+        ConnectStage::PostConnectHooks => {
+            dbflux_i18n::t!("sidebar.task.pipeline.step.post_connect_hooks")
+        }
+    }
+}
+
 /// Translated task-panel label for the current pipeline stage, shown as a
 /// subtask under the pipeline connect task. Returns `None` for stages with
 /// no user-facing subtask (idle and terminal states).
@@ -902,6 +936,22 @@ mod tests {
             let label = super::container_folder_label(category, 3);
             assert_eq!(label, format!("{} (3)", category.container_name()));
         }
+    }
+
+    /// A DROP refused because its database is busy explains why, in every
+    /// shipped locale, instead of being ignored.
+    #[test]
+    fn drop_target_busy_toast_resolves_in_every_locale() {
+        let key = "sidebar.toast.drop_target_busy";
+        for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
+            let value = dbflux_i18n::t!(key, locale = locale);
+            assert_ne!(value, key, "missing translation for {locale}.{key}");
+            assert_ne!(value, format!("{locale}.{key}"));
+        }
+        assert_eq!(
+            super::drop_target_busy_toast_label(),
+            dbflux_i18n::t!("sidebar.toast.drop_target_busy")
+        );
     }
 
     #[test]
@@ -1299,7 +1349,7 @@ mod tests {
         );
     }
 
-    const D1A_KEYS: [&str; 17] = [
+    const D1A_KEYS: [&str; 16] = [
         "sidebar.task.connecting",
         "sidebar.task.disconnecting",
         "sidebar.task.connection_hook_cancelled",
@@ -1307,7 +1357,6 @@ mod tests {
         "sidebar.task.disconnect_hook_cancelled",
         "sidebar.task.post_disconnect_hook_cancelled",
         "sidebar.toast.connection_already_pending",
-        "sidebar.toast.operation_started_elsewhere",
         "sidebar.toast.connection_cancelled_by_hook",
         "sidebar.toast.connection_cancelled_by_post_connect_hook",
         "sidebar.toast.disconnect_cancelled_by_hook",

@@ -4212,12 +4212,11 @@ fn run_in_a_tab_not_showing(console: &mut Fixture<'_>, sql: &str) -> Entity<Code
     let sql = sql.to_string();
     console.window.update(|window, cx| {
         handle.update(cx, |document, cx| {
-            document.execute_statement(
+            document.execute_query_internal(
                 None,
                 sql,
                 false,
                 dbflux_core::ReadOnlyEnforcement::None,
-                crate::code::explain::StatementRun::Query,
                 window,
                 cx,
             );

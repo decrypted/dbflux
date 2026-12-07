@@ -7,6 +7,7 @@
 
 use dbflux_audit::export::AuditExportFormat;
 use dbflux_audit::query::AuditQueryFilter;
+use dbflux_audit::{AuditEvent, AuditService};
 use rmcp::{
     ErrorData,
     handler::server::wrapper::Parameters,
@@ -19,138 +20,19 @@ use serde::Deserialize;
 use crate::{
     helper::{IntoErrorData, to_json_content},
     server::DbFluxServer,
-    state::ServerState,
 };
-use dbflux_audit::{AuditEvent, AuditEventDto, AuditService};
-use dbflux_core::LogErr;
-use std::collections::HashSet;
 
-/// Rows read per page while filtering audit events by visibility.
-const VISIBILITY_PAGE_SIZE: usize = 500;
+/// Entries returned when the caller does not pass a `limit`.
+pub const DEFAULT_AUDIT_LIMIT: usize = 100;
 
-/// Which audit events the calling client may read through one audit tool.
-///
-/// The audit log also holds the GUI's activity and other clients' calls on
-/// every connection, so a client sees its own events, and other events only on
-/// connections it may use that tool on (MCP-enabled, and a policy assigned on
-/// that connection allows the tool). Global scope is not enough, because every
-/// trusted client gets the read-only role there.
-pub(crate) struct AuditVisibility {
-    client_id: String,
-    connections: HashSet<String>,
-}
-
-impl AuditVisibility {
-    pub(crate) async fn for_tool(state: &ServerState, tool_id: &str) -> Self {
-        let connection_ids: Vec<String> = state
-            .profile_manager
-            .read()
-            .await
-            .profiles
-            .iter()
-            .map(|profile| profile.id.to_string())
-            .collect();
-
-        let policy_engine = {
-            let runtime = state.runtime.read().await;
-            dbflux_policy::PolicyEngine::new(
-                runtime.policy_assignments_for_engine(),
-                runtime.roles_for_engine(),
-                runtime.policies_for_engine(),
-            )
-        };
-
-        let mut connections = HashSet::new();
-        for connection_id in connection_ids {
-            if !state.is_mcp_enabled_for_connection(&connection_id).await {
-                continue;
-            }
-
-            let decision = policy_engine
-                .evaluate(&dbflux_policy::PolicyEvaluationRequest {
-                    actor_id: state.client_id.clone(),
-                    connection_id: connection_id.clone(),
-                    tool_id: tool_id.to_string(),
-                    classification: dbflux_policy::ExecutionClassification::Read,
-                })
-                .log_err_with("Failed to evaluate audit visibility for a connection");
-
-            if matches!(decision, Some(dbflux_policy::PolicyDecision::Allow)) {
-                connections.insert(connection_id);
-            }
-        }
-
-        Self {
-            client_id: state.client_id.clone(),
-            connections,
-        }
-    }
-
-    pub(crate) fn allows(&self, event: &AuditEventDto) -> bool {
-        event.actor_id == self.client_id
-            || event
-                .connection_id
-                .as_deref()
-                .is_some_and(|connection_id| self.connections.contains(connection_id))
-    }
-
-    /// The newest `filter.limit` visible matches (all when `None`), oldest
-    /// first like `AuditService::query`. Pages through the matches so the
-    /// limit counts visible events, not rows before filtering.
-    fn query(
-        &self,
-        audit_service: &AuditService,
-        filter: &AuditQueryFilter,
-    ) -> Result<Vec<AuditEvent>, String> {
-        let wanted = filter.limit;
-        let page_filter = AuditQueryFilter {
-            limit: Some(VISIBILITY_PAGE_SIZE),
-            ..filter.clone()
-        };
-
-        let mut visible = Vec::new();
-        let mut offset = 0;
-
-        loop {
-            let page = audit_service
-                .query_extended_page(&page_filter, offset)
-                .map_err(|e| format!("Failed to query audit logs: {}", e))?;
-            let page_len = page.len();
-
-            for event in page.into_iter().filter(|event| self.allows(event)) {
-                visible.push(legacy_event(event));
-
-                if wanted.is_some_and(|wanted| visible.len() >= wanted) {
-                    visible.reverse();
-                    return Ok(visible);
-                }
-            }
-
-            if page_len < VISIBILITY_PAGE_SIZE {
-                break;
-            }
-            offset += page_len;
-        }
-
-        visible.reverse();
-        Ok(visible)
-    }
-}
-
-fn legacy_event(event: AuditEventDto) -> AuditEvent {
-    AuditEvent {
-        tool_id: event.legacy_tool_id(),
-        decision: event.legacy_decision(),
-        id: event.id,
-        actor_id: event.actor_id,
-        reason: event.reason,
-        created_at_epoch_ms: event.created_at_epoch_ms,
-    }
-}
+/// Largest `limit` honored; a bigger one is lowered to this.
+pub const MAX_AUDIT_LIMIT: usize = 1000;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryAuditLogsParams {
-    #[schemars(description = "Filter by actor ID (optional)")]
+    #[schemars(
+        description = "Ignored: results are always limited to the calling client's own events (optional)"
+    )]
     pub actor_id: Option<String>,
 
     #[schemars(description = "Filter by tool ID (optional)")]
@@ -171,7 +53,9 @@ pub struct QueryAuditLogsParams {
     )]
     pub end_date: Option<String>,
 
-    #[schemars(description = "Maximum number of entries to return (optional)")]
+    #[schemars(
+        description = "Maximum number of entries to return (optional, default 100, maximum 1000)"
+    )]
     pub limit: Option<usize>,
 
     #[schemars(description = "Filter by category (e.g., 'mcp', 'query', 'governance') (optional)")]
@@ -194,7 +78,9 @@ pub struct GetAuditEntryParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExportAuditLogsParams {
-    #[schemars(description = "Filter by actor ID (optional)")]
+    #[schemars(
+        description = "Ignored: results are always limited to the calling client's own events (optional)"
+    )]
     pub actor_id: Option<String>,
 
     #[schemars(description = "Filter by tool ID (optional)")]
@@ -215,7 +101,9 @@ pub struct ExportAuditLogsParams {
     )]
     pub end_date: Option<String>,
 
-    #[schemars(description = "Maximum number of entries to return (optional)")]
+    #[schemars(
+        description = "Maximum number of entries to return (optional, default 100, maximum 1000)"
+    )]
     pub limit: Option<usize>,
 
     #[schemars(description = "Filter by category (e.g., 'mcp', 'query', 'governance') (optional)")]
@@ -244,7 +132,6 @@ fn parse_iso8601_to_epoch_ms(date_str: &str) -> Result<i64, String> {
 
 /// Common filter fields shared by query and export audit params.
 struct AuditFilterInput {
-    actor_id: Option<String>,
     tool_id: Option<String>,
     decision: Option<String>,
     start_date: Option<String>,
@@ -258,7 +145,6 @@ struct AuditFilterInput {
 impl AuditFilterInput {
     fn from_query(p: &QueryAuditLogsParams) -> Self {
         Self {
-            actor_id: p.actor_id.clone(),
             tool_id: p.tool_id.clone(),
             decision: p.decision.clone(),
             start_date: p.start_date.clone(),
@@ -272,7 +158,6 @@ impl AuditFilterInput {
 
     fn from_export(p: &ExportAuditLogsParams) -> Self {
         Self {
-            actor_id: p.actor_id.clone(),
             tool_id: p.tool_id.clone(),
             decision: p.decision.clone(),
             start_date: p.start_date.clone(),
@@ -284,7 +169,9 @@ impl AuditFilterInput {
         }
     }
 
-    fn into_filter(self) -> Result<AuditQueryFilter, String> {
+    /// Builds the filter for `client_id`: the actor is always the caller,
+    /// whatever the input asked for, and the limit is defaulted and capped.
+    fn into_filter(self, client_id: &str) -> Result<AuditQueryFilter, String> {
         let start_epoch_ms = self
             .start_date
             .as_deref()
@@ -298,12 +185,16 @@ impl AuditFilterInput {
             .transpose()?;
 
         Ok(AuditQueryFilter {
-            actor_id: self.actor_id,
+            actor_id: Some(client_id.to_string()),
             tool_id: self.tool_id,
             decision: self.decision,
             start_epoch_ms,
             end_epoch_ms,
-            limit: self.limit,
+            limit: Some(
+                self.limit
+                    .unwrap_or(DEFAULT_AUDIT_LIMIT)
+                    .min(MAX_AUDIT_LIMIT),
+            ),
             level: self.level,
             category: self.category,
             action: None,
@@ -316,10 +207,59 @@ impl AuditFilterInput {
     }
 }
 
+fn query_for_client(
+    audit_service: &AuditService,
+    client_id: &str,
+    input: AuditFilterInput,
+) -> Result<Vec<AuditEvent>, String> {
+    let filter = input.into_filter(client_id)?;
+
+    audit_service
+        .query(&filter)
+        .map_err(|e| format!("Failed to query audit logs: {}", e))
+}
+
+/// An entry written by another actor looks exactly like a missing one.
+fn get_for_client(
+    audit_service: &AuditService,
+    client_id: &str,
+    id: i64,
+) -> Result<AuditEvent, String> {
+    audit_service
+        .get(id)
+        .map_err(|e| format!("Failed to get audit entry: {}", e))?
+        .filter(|entry| entry.actor_id == client_id)
+        .ok_or_else(|| format!("Audit entry with ID {} not found", id))
+}
+
+fn export_for_client(
+    audit_service: &AuditService,
+    client_id: &str,
+    input: AuditFilterInput,
+    format: &str,
+) -> Result<String, String> {
+    let filter = input.into_filter(client_id)?;
+
+    let export_format = match format.to_lowercase().as_str() {
+        "csv" => AuditExportFormat::Csv,
+        "json" => AuditExportFormat::Json,
+        _ => {
+            return Err(format!(
+                "Invalid export format '{}'. Must be 'csv' or 'json'",
+                format
+            ));
+        }
+    };
+
+    audit_service
+        .export(&filter, export_format)
+        .map_err(|e| format!("Failed to export audit logs: {}", e))
+}
+
 #[tool_router(router = audit_router, vis = "pub")]
 impl DbFluxServer {
     #[tool(
-        description = "Query audit logs with optional filters (actor, tool, decision, date range, limit)"
+        description = "Query your own audit logs with optional filters (tool, decision, date range, limit). Only events recorded for the calling client are returned; actor_id is ignored. Default limit 100, maximum 1000"
     )]
     async fn query_audit_logs(
         &self,
@@ -337,16 +277,11 @@ impl DbFluxServer {
                 None,
                 ExecutionClassification::Read,
                 move || async move {
-                    let filter = filter_input
-                        .into_filter()
-                        .map_err(|e| e.into_error_data())?;
-
-                    let visibility = AuditVisibility::for_tool(&state, "query_audit_logs").await;
                     let runtime = state.runtime.read().await;
 
-                    let events = visibility
-                        .query(runtime.audit_service(), &filter)
-                        .map_err(|e| e.into_error_data())?;
+                    let events =
+                        query_for_client(runtime.audit_service(), &state.client_id, filter_input)
+                            .map_err(|e| e.into_error_data())?;
 
                     Ok(CallToolResult::success(vec![to_json_content(&events)?]))
                 },
@@ -354,7 +289,9 @@ impl DbFluxServer {
             .await
     }
 
-    #[tool(description = "Get a specific audit entry by ID")]
+    #[tool(
+        description = "Get a specific audit entry by ID. Only entries recorded for the calling client are visible; any other entry is reported as not found"
+    )]
     async fn get_audit_entry(
         &self,
         Parameters(params): Parameters<GetAuditEntryParams>,
@@ -371,31 +308,20 @@ impl DbFluxServer {
                 None,
                 ExecutionClassification::Read,
                 move || async move {
-                    let visibility = AuditVisibility::for_tool(&state, "get_audit_entry").await;
                     let runtime = state.runtime.read().await;
-                    let audit_service = runtime.audit_service();
 
-                    let event = audit_service
-                        .get_extended(id)
-                        .map_err(|e| format!("Failed to get audit entry: {}", e))
+                    let entry = get_for_client(runtime.audit_service(), &state.client_id, id)
                         .map_err(|e| e.into_error_data())?;
 
-                    // An entry the client may not see answers like a missing
-                    // one, so its existence does not leak either.
-                    match event.filter(|entry| visibility.allows(entry)) {
-                        Some(entry) => Ok(CallToolResult::success(vec![to_json_content(
-                            &legacy_event(entry),
-                        )?])),
-                        None => {
-                            Err(format!("Audit entry with ID {} not found", id).into_error_data())
-                        }
-                    }
+                    Ok(CallToolResult::success(vec![to_json_content(&entry)?]))
                 },
             )
             .await
     }
 
-    #[tool(description = "Export audit logs in CSV or JSON format with optional filters")]
+    #[tool(
+        description = "Export your own audit logs in CSV or JSON format with optional filters. Only events recorded for the calling client are exported; actor_id is ignored. Default limit 100, maximum 1000"
+    )]
     async fn export_audit_logs(
         &self,
         Parameters(params): Parameters<ExportAuditLogsParams>,
@@ -413,31 +339,15 @@ impl DbFluxServer {
                 None,
                 ExecutionClassification::Read,
                 move || async move {
-                    let filter = filter_input
-                        .into_filter()
-                        .map_err(|e| e.into_error_data())?;
-
-                    let export_format = match format.to_lowercase().as_str() {
-                        "csv" => AuditExportFormat::Csv,
-                        "json" => AuditExportFormat::Json,
-                        _ => {
-                            return Err(format!(
-                                "Invalid export format '{}'. Must be 'csv' or 'json'",
-                                format
-                            )
-                            .into_error_data());
-                        }
-                    };
-
-                    let visibility = AuditVisibility::for_tool(&state, "export_audit_logs").await;
                     let runtime = state.runtime.read().await;
 
-                    let events = visibility
-                        .query(runtime.audit_service(), &filter)
-                        .map_err(|e| e.into_error_data())?;
-                    let output = dbflux_audit::export::export_entries(&events, export_format)
-                        .map_err(|e| format!("Failed to export audit logs: {}", e))
-                        .map_err(|e| e.into_error_data())?;
+                    let output = export_for_client(
+                        runtime.audit_service(),
+                        &state.client_id,
+                        filter_input,
+                        &format,
+                    )
+                    .map_err(|e| e.into_error_data())?;
 
                     Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
                 },
@@ -445,3 +355,6 @@ impl DbFluxServer {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests;

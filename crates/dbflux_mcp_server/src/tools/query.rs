@@ -199,8 +199,12 @@ impl DbFluxServer {
         request: ExplainRequest,
         error_prefix: &'static str,
     ) -> Result<dbflux_core::QueryResult, String> {
-        tokio::task::spawn_blocking(move || {
-            match connection.plan_semantic_request(&SemanticRequest::Explain(request.clone())) {
+        crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(connection.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || match connection
+                .plan_semantic_request(&SemanticRequest::Explain(request.clone()))
+            {
                 Ok(plan) => {
                     let planned_query = plan.primary_query().cloned().ok_or_else(|| {
                         format!(
@@ -229,8 +233,19 @@ impl DbFluxServer {
                     .map_err(|e| format!("{} error: {}", error_prefix, e))
                 }
                 Err(DbError::NotSupported(_)) => {
+                    // `explain` runs the text a driver cannot plan, and with
+                    // `ANALYZE` that executes it, so it is classified first.
+                    if let Some(text) = request.query.as_deref()
+                        && !fallback_explain_is_safe(connection.as_ref(), text)
+                    {
+                        return Err(format!(
+                            "{} planning error: non-read-only preview query rejected",
+                            error_prefix
+                        ));
+                    }
+
                     // Without a planner the driver builds and runs its own
-                    // statement, so what it would run is classified first.
+                    // statement, so what it would run is classified too.
                     let classification =
                         fallback_explain_classification(connection.as_ref(), &request);
                     if !is_read_only_class(classification) {
@@ -246,10 +261,9 @@ impl DbFluxServer {
                         .map_err(|e| format!("{} error: {}", error_prefix, e))
                 }
                 Err(e) => Err(format!("{} planning error: {}", error_prefix, e)),
-            }
-        })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?
+            },
+        )
+        .await?
     }
 
     fn query_table_ref_for_connection(connection: &Arc<dyn Connection>, table: &str) -> TableRef {
@@ -336,6 +350,106 @@ fn run_planned_explain(
     }
 }
 
+/// Decides whether a query a driver cannot plan may go to `Connection::explain`,
+/// which prefixes it with the dialect's plan statement. A plain mutation is
+/// allowed, because explaining it without `ANALYZE` only plans it. Rejected:
+/// anything that makes the plan statement execute (`ANALYZE` options, a nested
+/// `EXPLAIN`, a second statement after the first) and Admin-class text such
+/// as dynamic SQL or file writes.
+fn fallback_explain_is_safe(connection: &dyn Connection, text: &str) -> bool {
+    use dbflux_policy::ExecutionClassification as Class;
+
+    let language = &connection.metadata().query_language;
+    let classify = |query: &str| {
+        classify_query_for_governance(language, query, Some(connection.language_service()))
+    };
+
+    // Text with no statement after its comments has nothing to plan, and an
+    // unterminated comment may hide a statement from this reading only.
+    let Some(head_word) = skip_leading_comments(text)
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .find(|word| !word.is_empty())
+    else {
+        return false;
+    };
+
+    let starts_with_plan_keyword = ["EXPLAIN", "ANALYZE", "ANALYSE", "DESC", "DESCRIBE"]
+        .iter()
+        .any(|keyword| head_word.eq_ignore_ascii_case(keyword));
+
+    if starts_with_plan_keyword {
+        return false;
+    }
+
+    let text_class = classify(text);
+    if matches!(
+        text_class,
+        Class::Admin | Class::AdminSafe | Class::AdminDestructive
+    ) {
+        return false;
+    }
+
+    // With plan keywords refused above, the prefix cannot make a statement
+    // the driver rates a read execute anything. A dialect whose explain is
+    // not `EXPLAIN` (SQL Server plans through SHOWPLAN) rightly rates the
+    // prefixed text a write, so for such a read the generic SQL reading of
+    // the prefix decides; every other text is still read by the driver too.
+    let prefixed = format!("EXPLAIN {text}");
+    let prefixed_class =
+        if *language == QueryLanguage::Sql && matches!(text_class, Class::Metadata | Class::Read) {
+            classify_query_for_governance(language, &prefixed, None)
+        } else {
+            classify(&prefixed)
+        };
+
+    matches!(prefixed_class, Class::Metadata | Class::Read)
+}
+
+/// Returns `text` without the whitespace, `--` line comments and `/* */`
+/// block comments before its first token. Block comments nest, as in
+/// PostgreSQL; an unterminated one swallows the rest of the text.
+fn skip_leading_comments(text: &str) -> &str {
+    let mut rest = text;
+
+    loop {
+        rest = rest.trim_start();
+
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.find('\n').map_or("", |end| &comment[end..]);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = skip_block_comment_body(comment);
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// `text` follows an opening `/*`; returns what follows its matching `*/`.
+fn skip_block_comment_body(text: &str) -> &str {
+    let mut depth = 1_usize;
+    let mut rest = text;
+
+    while depth > 0 {
+        let Some(position) = rest.find(['*', '/']) else {
+            return "";
+        };
+
+        let tail = &rest[position..];
+
+        if let Some(after) = tail.strip_prefix("*/") {
+            depth -= 1;
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("/*") {
+            depth += 1;
+            rest = after;
+        } else {
+            rest = &tail[1..];
+        }
+    }
+
+    rest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +516,35 @@ mod tests {
         }
     }
 
+    /// Rates `EXPLAIN ...` a write and everything else a read, as SQL
+    /// Server's service does: T-SQL has no `EXPLAIN` statement.
+    struct ExplainIsWriteLanguageService;
+
+    impl LanguageService for ExplainIsWriteLanguageService {
+        fn validate(&self, _query: &str) -> ValidationResult {
+            ValidationResult::Valid
+        }
+
+        fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
+            None
+        }
+
+        fn classify_execution(
+            &self,
+            query: &str,
+        ) -> Option<dbflux_policy::ExecutionClassification> {
+            let starts_with_explain = query
+                .trim_start()
+                .get(..7)
+                .is_some_and(|word| word.eq_ignore_ascii_case("explain"));
+            Some(if starts_with_explain {
+                dbflux_policy::ExecutionClassification::Write
+            } else {
+                dbflux_policy::ExecutionClassification::Read
+            })
+        }
+    }
+
     /// `TEST_METADATA` for a driver that enforces read-only execution.
     static ENFORCING_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| {
         let mut metadata = TEST_METADATA.clone();
@@ -420,6 +563,7 @@ mod tests {
         executed_read_only: std::sync::Mutex<Vec<bool>>,
         explain_queries: std::sync::Mutex<Vec<Option<String>>>,
         language_service_override: bool,
+        explain_is_write: bool,
         enforces_read_only: bool,
     }
 
@@ -434,6 +578,7 @@ mod tests {
                 executed_read_only: std::sync::Mutex::new(Vec::new()),
                 explain_queries: std::sync::Mutex::new(Vec::new()),
                 language_service_override: false,
+                explain_is_write: false,
                 enforces_read_only: false,
             }
         }
@@ -445,6 +590,11 @@ mod tests {
 
         fn with_destructive_language_service(mut self) -> Self {
             self.language_service_override = true;
+            self
+        }
+
+        fn with_explain_is_write_language_service(mut self) -> Self {
+            self.explain_is_write = true;
             self
         }
     }
@@ -506,6 +656,8 @@ mod tests {
         fn language_service(&self) -> &dyn LanguageService {
             if self.language_service_override {
                 &DestructiveOverrideLanguageService
+            } else if self.explain_is_write {
+                &ExplainIsWriteLanguageService
             } else {
                 &SqlLanguageService
             }
@@ -613,6 +765,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_explain_request_rejects_non_read_only_queries_when_planning_is_unsupported() {
+        for query in [
+            "ANALYZE DELETE FROM users",
+            "(ANALYZE) DELETE FROM users",
+            "SELECT 1; DELETE FROM users",
+            "EXEC xp_cmdshell 'whoami'",
+            "COPY users TO '/tmp/users.csv'",
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "DO $$ BEGIN DELETE FROM users; END $$",
+        ] {
+            let connection = Arc::new(TestConnection::new(None, false));
+            let request = ExplainRequest::new(TableRef::new("users")).with_query(query);
+
+            let error = DbFluxServer::run_explain_request(connection.clone(), request, "Preview")
+                .await
+                .expect_err(query);
+
+            assert!(
+                error.contains("non-read-only preview query"),
+                "{query}: {error}"
+            );
+            assert!(
+                connection
+                    .explain_queries
+                    .lock()
+                    .expect("explain queries mutex poisoned")
+                    .is_empty(),
+                "{query}"
+            );
+            assert!(
+                connection
+                    .executed_queries
+                    .lock()
+                    .expect("executed queries mutex poisoned")
+                    .is_empty(),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_explain_request_ignores_comments_before_the_statement_head() {
+        for query in [
+            "/* ANALYZE */ SELECT * FROM users",
+            "-- ANALYZE\nSELECT * FROM users",
+            "  /* a /* nested */ ANALYZE */ SELECT * FROM users",
+        ] {
+            let connection = Arc::new(TestConnection::new(None, false));
+            let request = ExplainRequest::new(TableRef::new("users")).with_query(query);
+
+            DbFluxServer::run_explain_request(connection.clone(), request, "Preview")
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+
+            assert_eq!(
+                connection
+                    .explain_queries
+                    .lock()
+                    .expect("explain queries mutex poisoned")
+                    .as_slice(),
+                [Some(query.to_string())],
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_explain_request_rejects_plan_statements_behind_comments() {
+        for query in [
+            "/* x */ ANALYZE DELETE FROM users",
+            "-- c\nEXPLAIN ANALYZE DELETE FROM users",
+            "/* a /* b */ c */ ANALYZE DELETE FROM users",
+            "/* x */ /* y */ (ANALYZE) DELETE FROM users",
+            "/* unterminated ANALYZE DELETE FROM users",
+        ] {
+            let connection = Arc::new(TestConnection::new(None, false));
+            let request = ExplainRequest::new(TableRef::new("users")).with_query(query);
+
+            DbFluxServer::run_explain_request(connection.clone(), request, "Preview")
+                .await
+                .expect_err(query);
+
+            assert!(
+                connection
+                    .explain_queries
+                    .lock()
+                    .expect("explain queries mutex poisoned")
+                    .is_empty(),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn run_explain_request_rejects_non_read_only_plans() {
         let connection = Arc::new(TestConnection::new(
             Some(SemanticPlan::single_query(
@@ -680,7 +926,7 @@ mod tests {
     #[tokio::test]
     async fn a_sql_drivers_rating_of_the_prefix_does_not_refuse_its_own_explain() {
         let connection =
-            Arc::new(TestConnection::new(None, true).with_destructive_language_service());
+            Arc::new(TestConnection::new(None, true).with_explain_is_write_language_service());
 
         DbFluxServer::run_explain_request(
             connection,
@@ -715,7 +961,10 @@ mod tests {
             .await
             .expect_err("an explain that executes a write must be refused");
 
-            assert!(error.contains("refused"), "{sql}: {error}");
+            assert!(
+                error.contains("refused") || error.contains("non-read-only preview query"),
+                "{sql}: {error}"
+            );
             assert!(
                 connection
                     .explain_queries
@@ -729,10 +978,7 @@ mod tests {
 
     #[tokio::test]
     async fn fallback_explain_still_previews_a_mutation_without_running_it() {
-        for sql in [
-            "DELETE FROM users WHERE id = 1",
-            "ANALYZE SELECT * FROM users",
-        ] {
+        for sql in ["DELETE FROM users WHERE id = 1"] {
             let connection = Arc::new(TestConnection::new(None, false));
             DbFluxServer::run_explain_request(
                 connection.clone(),
@@ -835,13 +1081,27 @@ mod tests {
             Value::Int(2)
         );
 
-        DbFluxServer::run_explain_request(
+        // DuckDB runs its explain read-only, which accepts SELECT only, so a
+        // plain EXPLAIN of the delete is refused before it runs. Either way it
+        // deletes nothing, and a read still previews.
+        let delete_preview = DbFluxServer::run_explain_request(
             connection.clone(),
             ExplainRequest::new(TableRef::new("t")).with_query("DELETE FROM t"),
             "Preview",
         )
+        .await;
+        if let Err(error) = &delete_preview {
+            assert!(error.contains("read-only"), "{error}");
+        }
+        assert_eq!(count(&connection), Value::Int(3));
+
+        DbFluxServer::run_explain_request(
+            connection.clone(),
+            ExplainRequest::new(TableRef::new("t")).with_query("SELECT * FROM t"),
+            "Preview",
+        )
         .await
-        .expect("a plain EXPLAIN previews the delete");
+        .expect("a plain EXPLAIN previews a read");
         assert_eq!(count(&connection), Value::Int(3));
     }
 }

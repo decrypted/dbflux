@@ -7,13 +7,13 @@
 
 use crate::{
     DbFluxServer,
-    governance::{AuditDetails, GovernanceMiddleware, current_tool_call_arguments},
+    governance::{AuditDetails, Authorization, CallBinding, GovernanceMiddleware},
     helper::{IntoErrorData, to_json_content},
     state::ServerState,
 };
 use dbflux_core::{
     Connection, DbError, HookKind, LanguageService, QueryLanguage, QueryRequest,
-    ReadOnlyEnforcement, ScriptSource, ScriptsDirectory, script_content_sha256,
+    ReadOnlyEnforcement, ScriptSource,
 };
 use dbflux_mcp::server::authorization::AuthorizationOutcome;
 use dbflux_policy::ExecutionClassification;
@@ -49,7 +49,9 @@ pub struct CreateScriptParams {
     #[schemars(description = "Script content")]
     pub content: String,
 
-    #[schemars(description = "File extension (e.g., 'sql', 'js', 'lua', 'py', 'sh')")]
+    #[schemars(
+        description = "File extension of a query language: sql, js (MongoDB shell), mongodb, redis, red, cypher, cyp, influxql, flux, cql, cwli or ppl. Lua, Python and shell scripts cannot be created"
+    )]
     pub extension: String,
 
     #[schemars(description = "Optional subfolder path (relative to scripts root)")]
@@ -222,7 +224,9 @@ impl DbFluxServer {
             .await
     }
 
-    #[tool(description = "Update script content")]
+    #[tool(
+        description = "Update the content of an existing query-language script (sql, js, redis, ...); other script types cannot be edited"
+    )]
     async fn update_script(
         &self,
         Parameters(params): Parameters<UpdateScriptParams>,
@@ -285,212 +289,146 @@ impl DbFluxServer {
         &self,
         Parameters(params): Parameters<ExecuteScriptParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        // Read script content to detect language and determine classification
         let state = self.state.clone();
-        let connection_id = params.connection_id.as_str();
+        let script_path = params.path.clone();
 
-        // Read once: the text that is classified, hashed into the approval
-        // and run is the same, whatever happens to the file meanwhile.
-        let (content, language) = Self::read_script_for_execution(&state, &params.path)
+        let (content, language) = Self::read_script_for_execution(&state, &script_path)
             .await
             .map_err(|e| e.into_error_data())?;
-        let authorizations = ScriptAuthorizations::new(&self.governance, connection_id, &content);
 
-        let mut connection = None;
-        if runs_database_query(&language) {
-            connection = Self::cached_connection(&state, connection_id).await;
+        // The hash covers the exact buffer that is classified, approved and run:
+        // the file is read once, so a rewrite after this point changes nothing
+        // about this call and a rewrite before the next one changes the hash an
+        // approval was given for.
+        let content_sha256 = crate::governance::content_sha256(content.as_bytes());
 
+        // Refuse a client that cannot run this before a connection is opened,
+        // which runs PreConnect hooks and reads the keyring. The exact
+        // classification needs the connection's language service, so the gate
+        // uses the one the language alone gives.
+        let gate_classes = gate_classifications(
+            &language,
+            Self::detect_execution_classification(&content, &language, None),
+        );
+        self.governance
+            .refuse_before_connect("execute_script", &params.connection_id, &gate_classes)
+            .await?;
+
+        let authorizations = ScriptAuthorizations {
+            governance: &self.governance,
+            connection_id: &params.connection_id,
+            path: &params.path,
+            content: &content,
+            content_sha256: &content_sha256,
+            granted: Mutex::new(Vec::new()),
+        };
+
+        // Non-query script languages (Lua/Python/Bash) are always classified
+        // as Admin without needing a connection; only resolve one for
+        // languages that actually run a query.
+        let connection_for_classification = if matches!(
+            language,
+            QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash
+        ) {
+            None
+        } else {
             // Connecting runs the profile's hooks, SSO login, SSH tunnel and
-            // ProxyCommand, so a connection that is not open yet is only
-            // opened for a call authorized by what its text alone shows.
-            if connection.is_none() {
+            // ProxyCommand, so a connection that is not open yet is opened
+            // only for a call authorized, approval included, by what its
+            // text alone shows. The driver's class is authorized after.
+            if Self::cached_connection(&state, &params.connection_id)
+                .await
+                .is_none()
+            {
                 let unconnected = Self::detect_execution_classification(&content, &language, None);
-                let outcome = authorizations.authorize(unconnected).await?;
-
-                match Self::get_or_connect(state.clone(), connection_id).await {
-                    Ok(opened) => connection = Some(opened),
-                    Err(error) => {
-                        return self
-                            .governance
-                            .run_authorized_audited(
-                                "execute_script",
-                                Some(connection_id),
-                                &outcome,
-                                || async move { Err(error.into_error_data()) },
-                            )
-                            .await;
-                    }
+                if let Authorization::Stopped(answer) = authorizations.authorize(unconnected).await
+                {
+                    return answer;
                 }
             }
-        }
 
-        // The driver's language service can see more than the generic
-        // heuristic, so the class is decided again with the connection.
+            match Self::get_or_connect(state.clone(), &params.connection_id).await {
+                Ok(connection) => Some(connection),
+                Err(error) => {
+                    log::debug!(
+                        "Failed to resolve connection '{}' for script classification, \
+                         falling back to language-only classification: {}",
+                        params.connection_id,
+                        error
+                    );
+                    None
+                }
+            }
+        };
+
+        // Detect classification based on content, consulting the connection's
+        // driver-owned language service when one was resolved.
         let classification = Self::detect_execution_classification(
             &content,
             &language,
-            connection
+            connection_for_classification
                 .as_deref()
                 .map(|connection| connection.language_service()),
         );
-        let enforces_read_only = connection
+
+        let enforces_read_only = connection_for_classification
             .as_deref()
             .is_some_and(|connection| connection.metadata().enforces_read_only());
         let (classification, read_only) = govern_read_only(classification, enforces_read_only);
 
-        let governance = &self.governance;
+        let connection_id = params.connection_id.as_str();
         let authorizations = &authorizations;
 
         govern_script_attempts(classification, read_only, |classification, read_only| {
-            let content = content.clone();
-            let language = language.clone();
-            let connection = connection.clone();
-
-            async move {
-                let outcome = match authorizations.authorize(classification).await {
-                    Ok(outcome) => outcome,
-                    Err(error) => return ScriptAttempt::Completed(Err(error)),
-                };
-
-                let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-                let handler_refusal = refusal.clone();
-
-                let result = governance
-                    .run_authorized_audited(
-                        "execute_script",
-                        Some(connection_id),
-                        &outcome,
-                        move || async move {
-                            let outcome = Self::execute_script_impl(
-                                connection,
-                                &content,
-                                &language,
-                                classification,
-                                read_only,
-                            )
-                            .await
-                            .map_err(|e| e.into_error_data())?;
-
-                            match outcome {
-                                ScriptOutcome::Completed(value) => Ok((
-                                    CallToolResult::success(vec![to_json_content(&value)?]),
-                                    AuditDetails::default(),
-                                )),
-                                ScriptOutcome::ReadOnlyRefused(reason) => {
-                                    if let Ok(mut slot) = handler_refusal.lock() {
-                                        *slot = Some(reason.clone());
-                                    }
-                                    Err(ErrorData::internal_error(reason, None))
-                                }
-                            }
-                        },
-                    )
-                    .await;
-
-                let refused = refusal.lock().ok().and_then(|mut slot| slot.take());
-                match refused {
-                    Some(reason) => ScriptAttempt::ReadOnlyRefused(reason),
-                    None => ScriptAttempt::Completed(result),
-                }
-            }
+            Self::attempt_bound_script(
+                authorizations,
+                BoundScript {
+                    state: state.clone(),
+                    content: content.clone(),
+                    language: language.clone(),
+                    connection_id: connection_id.to_string(),
+                },
+                classification,
+                read_only,
+            )
         })
         .await
     }
 }
 
-/// Whether `execute_script` runs a script in `language` as a database query,
-/// and so needs a connection. Other languages are refused after governance.
-fn runs_database_query(language: &QueryLanguage) -> bool {
-    matches!(
-        language,
-        QueryLanguage::Sql
-            | QueryLanguage::CloudWatchLogsInsightsQl
-            | QueryLanguage::OpenSearchPpl
-            | QueryLanguage::OpenSearchSql
-            | QueryLanguage::MongoQuery
-            | QueryLanguage::RedisCommands
-            | QueryLanguage::Cql
-            | QueryLanguage::Cypher
-            | QueryLanguage::InfluxQuery
-            | QueryLanguage::Flux
-    )
-}
-
-/// Longest script text an approval shows. The hash covers all of it.
-const APPROVAL_SCRIPT_TEXT_BYTES: usize = 16 * 1024;
-
-/// What an `execute_script` approval is queued with and matched against: the
-/// call's arguments plus the script's hash, its class and its text.
-///
-/// The arguments name only a path, and the file can change after a person
-/// approves it, so the hash makes changed content need a new approval. The
-/// class is part of it because the same text can be authorized under
-/// several classes in one call (before and after connecting), and an
-/// approval given for one must not authorize another.
-fn script_approval_payload(
-    arguments: serde_json::Value,
-    content: &str,
-    classification: ExecutionClassification,
-) -> serde_json::Value {
-    let mut payload = match arguments {
-        serde_json::Value::Object(map) => map,
-        _ => serde_json::Map::new(),
-    };
-
-    let mut text_end = APPROVAL_SCRIPT_TEXT_BYTES.min(content.len());
-    while !content.is_char_boundary(text_end) {
-        text_end -= 1;
-    }
-
-    payload.insert(
-        "script_sha256".to_string(),
-        serde_json::Value::String(script_content_sha256(content)),
-    );
-    payload.insert(
-        "script_classification".to_string(),
-        serde_json::to_value(classification).unwrap_or(serde_json::Value::Null),
-    );
-    payload.insert(
-        "script_text".to_string(),
-        serde_json::Value::String(content.get(..text_end).unwrap_or_default().to_string()),
-    );
-    if text_end < content.len() {
-        payload.insert(
-            "script_text_truncated".to_string(),
-            serde_json::Value::Bool(true),
-        );
-    }
-
-    serde_json::Value::Object(payload)
+/// What one governed attempt at a script runs: the buffer that was classified
+/// and hashed.
+struct BoundScript {
+    state: ServerState,
+    content: String,
+    language: QueryLanguage,
+    connection_id: String,
 }
 
 /// The authorizations one `execute_script` call has obtained, by class.
 ///
-/// A call can be authorized before it connects (by the text alone) and
-/// again once the driver has classified it, and a read the driver refused to
-/// enforce is retried as a write. Each class is authorized once per call.
-/// Classes are compared for equality only: policies decide per class, so an
-/// authorization for one class never stands in for another.
+/// A call can be authorized before it connects (by its text alone) and again
+/// once the driver has classified it, and a read the driver refused to
+/// enforce is retried as a write. Each class is authorized once per call, so
+/// one approval is not asked for twice. Classes are compared for equality
+/// only: policies decide per class, so an authorization for one class never
+/// stands in for another.
 struct ScriptAuthorizations<'a> {
     governance: &'a GovernanceMiddleware,
     connection_id: &'a str,
+    path: &'a str,
     content: &'a str,
+    content_sha256: &'a str,
     granted: Mutex<Vec<(ExecutionClassification, AuthorizationOutcome)>>,
 }
 
-impl<'a> ScriptAuthorizations<'a> {
-    fn new(governance: &'a GovernanceMiddleware, connection_id: &'a str, content: &'a str) -> Self {
-        Self {
-            governance,
-            connection_id,
-            content,
-            granted: Mutex::new(Vec::new()),
-        }
+impl ScriptAuthorizations<'_> {
+    fn binding(&self, classification: ExecutionClassification) -> CallBinding {
+        script_binding(self.path, self.content, self.content_sha256, classification)
     }
 
-    async fn authorize(
-        &self,
-        classification: ExecutionClassification,
-    ) -> Result<AuthorizationOutcome, ErrorData> {
+    async fn authorize(&self, classification: ExecutionClassification) -> Authorization {
         let earlier = self.granted.lock().ok().and_then(|granted| {
             granted
                 .iter()
@@ -498,27 +436,186 @@ impl<'a> ScriptAuthorizations<'a> {
                 .map(|(_, outcome)| outcome.clone())
         });
         if let Some(outcome) = earlier {
-            return Ok(outcome);
+            return Authorization::Allowed(outcome);
         }
 
-        let payload =
-            script_approval_payload(current_tool_call_arguments(), self.content, classification);
-        let outcome = self
+        let authorization = self
             .governance
-            .authorize_with_payload(
+            .authorize_bound(
                 "execute_script",
                 Some(self.connection_id),
                 classification,
-                payload,
+                &self.binding(classification),
             )
-            .await?;
+            .await;
 
-        if let Ok(mut granted) = self.granted.lock() {
+        if let Authorization::Allowed(outcome) = &authorization
+            && let Ok(mut granted) = self.granted.lock()
+        {
             granted.push((classification, outcome.clone()));
         }
 
-        Ok(outcome)
+        authorization
     }
+}
+
+impl DbFluxServer {
+    /// Authorizes one attempt at a script with its binding and, when allowed,
+    /// runs it. A read-only refusal from the driver is returned as
+    /// [`ScriptAttempt::ReadOnlyRefused`] instead of an error, so the caller
+    /// can govern the script again as a write.
+    async fn attempt_bound_script(
+        authorizations: &ScriptAuthorizations<'_>,
+        script: BoundScript,
+        classification: ExecutionClassification,
+        read_only: ReadOnlyEnforcement,
+    ) -> ScriptAttempt {
+        let BoundScript {
+            state,
+            content,
+            language,
+            connection_id,
+        } = script;
+        let outcome = match authorizations.authorize(classification).await {
+            Authorization::Allowed(outcome) => outcome,
+            Authorization::Stopped(answer) => return ScriptAttempt::Completed(answer),
+        };
+        let binding = authorizations.binding(classification);
+        let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let handler_refusal = refusal.clone();
+        let handler_connection_id = connection_id.clone();
+
+        let result = authorizations
+            .governance
+            .run_authorized_bound(
+                "execute_script",
+                Some(&connection_id),
+                classification,
+                &outcome,
+                &binding,
+                move || async move {
+                    let outcome = Self::execute_script_impl(
+                        state,
+                        &content,
+                        &handler_connection_id,
+                        &language,
+                        classification,
+                        read_only,
+                    )
+                    .await
+                    .map_err(|e| e.into_error_data())?;
+
+                    match outcome {
+                        ScriptOutcome::Completed(value) => Ok((
+                            CallToolResult::success(vec![to_json_content(&value)?]),
+                            AuditDetails::default(),
+                        )),
+                        ScriptOutcome::ReadOnlyRefused(reason) => {
+                            if let Ok(mut slot) = handler_refusal.lock() {
+                                *slot = Some(reason.clone());
+                            }
+                            Err(ErrorData::internal_error(reason, None))
+                        }
+                    }
+                },
+            )
+            .await;
+
+        let refused = refusal.lock().ok().and_then(|mut slot| slot.take());
+        match refused {
+            Some(reason) => ScriptAttempt::ReadOnlyRefused(reason),
+            None => ScriptAttempt::Completed(result),
+        }
+    }
+}
+
+/// The classes a script may be authorized as, given the classification the
+/// language alone produced.
+///
+/// A query script's final class comes from the connection's driver-owned
+/// language service, which the gate cannot consult without connecting, and it
+/// may differ from the language-only one in either direction (MongoDB's
+/// service rates `db.getCollectionNames()` a read where the fallback says
+/// write). A read is also governed as a write on a driver that cannot enforce
+/// read-only execution (see [`govern_read_only`]). The gate therefore covers
+/// every class, with the language-only one first, and the exact authorization
+/// runs after the connection. A script that is never run as a query has the
+/// one class it was given.
+fn gate_classifications(
+    language: &QueryLanguage,
+    classification: ExecutionClassification,
+) -> Vec<ExecutionClassification> {
+    if matches!(
+        language,
+        QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash
+    ) {
+        return vec![classification];
+    }
+
+    let mut classes = vec![classification];
+    classes.extend(
+        [
+            ExecutionClassification::Metadata,
+            ExecutionClassification::Read,
+            ExecutionClassification::Write,
+            ExecutionClassification::Destructive,
+            ExecutionClassification::AdminSafe,
+            ExecutionClassification::Admin,
+            ExecutionClassification::AdminDestructive,
+        ]
+        .into_iter()
+        .filter(|class| *class != classification),
+    );
+    classes
+}
+
+/// Longest script text an approval shows. The hash covers all of it.
+const APPROVAL_SCRIPT_TEXT_BYTES: usize = 16 * 1024;
+
+/// What an `execute_script` approval and audit record bind to: the script's
+/// path and the hash of the exact content that runs, and the classification it
+/// is governed as. An approval given for one hash does not cover another. The
+/// approval also carries the script's text, so the person approving reads
+/// what runs instead of a path.
+fn script_binding(
+    path: &str,
+    content: &str,
+    content_sha256: &str,
+    classification: ExecutionClassification,
+) -> CallBinding {
+    let mut binding = CallBinding::default();
+
+    binding.payload.insert(
+        "content_sha256".to_string(),
+        serde_json::json!(content_sha256),
+    );
+    binding.payload.insert(
+        "classification".to_string(),
+        serde_json::json!(format!("{classification:?}")),
+    );
+
+    let mut text_end = APPROVAL_SCRIPT_TEXT_BYTES.min(content.len());
+    while !content.is_char_boundary(text_end) {
+        text_end -= 1;
+    }
+    binding.payload.insert(
+        "script_text".to_string(),
+        serde_json::json!(content.get(..text_end).unwrap_or_default()),
+    );
+    if text_end < content.len() {
+        binding
+            .payload
+            .insert("script_text_truncated".to_string(), serde_json::json!(true));
+    }
+    binding
+        .target
+        .insert("path".to_string(), serde_json::json!(path));
+    binding.target.insert(
+        "content_sha256".to_string(),
+        serde_json::json!(content_sha256),
+    );
+
+    binding
 }
 
 /// What running a script's query produced.
@@ -614,11 +711,15 @@ async fn run_script_query(
     classification: ExecutionClassification,
     read_only: ReadOnlyEnforcement,
 ) -> Result<ScriptOutcome, String> {
-    use crate::helper::{script_failure_message, serialize_query_result};
+    use crate::helper::script_failure_message;
 
     let request = QueryRequest {
         sql: query.to_string(),
         params: Vec::new(),
+        // No driver row limit: a limit moves a multi-statement script off the
+        // driver's batch path (PostgreSQL would run it statement by statement
+        // instead of as one implicit transaction). The rows returned to the
+        // client are capped after execution instead.
         limit: None,
         offset: None,
         statement_timeout: None,
@@ -628,15 +729,17 @@ async fn run_script_query(
         read_only,
     };
 
-    let outcome = DbFluxServer::execute_connection_blocking(connection, move |connection| {
-        match connection.execute(&request) {
+    let outcome = DbFluxServer::execute_connection_blocking(
+        connection,
+        crate::execution::DriverWork::for_classification(classification),
+        move |connection| match connection.execute(&request) {
             Ok(result) => Ok(Ok(result)),
             Err(DbError::NotSupported(reason)) if request.read_only.is_required() => {
                 Ok(Err(reason))
             }
             Err(error) => Err(format!("Query execution failed: {}", error)),
-        }
-    })
+        },
+    )
     .await?;
 
     let result = match outcome {
@@ -648,7 +751,77 @@ async fn run_script_query(
         return Err(failure);
     }
 
-    Ok(ScriptOutcome::Completed(serialize_query_result(&result)))
+    Ok(ScriptOutcome::Completed(capped_script_json(result)))
+}
+
+/// Caps the rows a script returns to the client, per result set, at the
+/// limit every read tool uses.
+pub(crate) fn cap_script_rows(mut result: dbflux_core::QueryResult) -> dbflux_core::QueryResult {
+    let cap = crate::tools::read::SelectDataParams::MAX_LIMIT as usize;
+
+    result.rows.truncate(cap);
+    for additional in &mut result.additional_results {
+        additional.rows.truncate(cap);
+    }
+
+    result
+}
+
+/// Serializes a script result capped by [`cap_script_rows`], saying where rows
+/// were dropped: `truncated` on the response is true when any result set lost
+/// rows, and each entry of `result_sets` carries its own flag, so a client
+/// never reads a capped result as complete.
+pub(crate) fn capped_script_json(result: dbflux_core::QueryResult) -> serde_json::Value {
+    let cap = crate::tools::read::SelectDataParams::MAX_LIMIT as usize;
+    let truncated: Vec<bool> = result
+        .iter_result_sets()
+        .map(|set| set.rows.len() > cap)
+        .collect();
+
+    let mut json = crate::helper::serialize_query_result(&cap_script_rows(result));
+
+    if let Some(sets) = json
+        .get_mut("result_sets")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (set, was_truncated) in sets.iter_mut().zip(&truncated) {
+            if let Some(object) = set.as_object_mut() {
+                object.insert("truncated".to_string(), serde_json::json!(was_truncated));
+            }
+        }
+    }
+    if let Some(object) = json.as_object_mut() {
+        object.insert(
+            "truncated".to_string(),
+            serde_json::json!(truncated.iter().any(|was_truncated| *was_truncated)),
+        );
+    }
+
+    json
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scripts root a test uses instead of the user's data directory. Tests run
+    /// on a current-thread runtime, so the thread that sets it serves the call.
+    static TEST_SCRIPTS_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the managed scripts directory every script tool works in: the
+/// server's configured root when it has one, else the user's data directory.
+fn open_scripts_directory(state: &ServerState) -> Result<dbflux_core::ScriptsDirectory, String> {
+    #[cfg(test)]
+    if let Some(root) = TEST_SCRIPTS_ROOT.with(|slot| slot.borrow().clone()) {
+        return dbflux_core::ScriptsDirectory::new_at(root)
+            .map_err(|e| format!("Failed to initialize scripts directory: {}", e));
+    }
+
+    match &state.scripts_root {
+        Some(root) => dbflux_core::ScriptsDirectory::new_at(root.clone()),
+        None => dbflux_core::ScriptsDirectory::new(),
+    }
+    .map_err(|e| format!("Failed to initialize scripts directory: {}", e))
 }
 
 /// Resolves a client-supplied path against the scripts root.
@@ -702,8 +875,38 @@ fn ensure_resolves_inside_root(root: &Path, path: &Path) -> Result<(), String> {
     Err(OUTSIDE_SCRIPTS_ROOT.to_string())
 }
 
+/// The extensions of the query languages a script may have, the ones
+/// `QueryLanguage::from_path` maps to a language that runs against a database.
+/// The script tools never create or edit anything else (Lua, Python, shell...):
+/// those run with the user's full capabilities when the user opens them.
+const QUERY_SCRIPT_EXTENSIONS: [&str; 12] = [
+    "sql", "js", "mongodb", "redis", "red", "cypher", "cyp", "influxql", "flux", "cql", "cwli",
+    "ppl",
+];
+
+/// Whether `file_name` ends in the extension of a query language, in any case.
+fn has_query_script_extension(file_name: &str) -> bool {
+    !matches!(
+        QueryLanguage::from_path(Path::new(file_name)),
+        None | Some(QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash)
+    )
+}
+
+/// Rejects a script file whose extension is not a query language's.
+fn validate_script_extension(file_name: &str) -> Result<(), String> {
+    if has_query_script_extension(file_name) {
+        return Ok(());
+    }
+
+    Err(format!(
+        "Scripts must be query-language files; allowed extensions: {}",
+        QUERY_SCRIPT_EXTENSIONS.join(", ")
+    ))
+}
+
 /// Rejects a script name or extension that is not a single plain path segment,
-/// since both are joined into the file name of the created script.
+/// since both are joined into the file name of the created script, and a file
+/// that would not be a query-language script.
 fn validate_script_file_name(name: &str, extension: &str) -> Result<(), String> {
     let is_single_segment = |value: &str| {
         let mut components = Path::new(value).components();
@@ -718,15 +921,13 @@ fn validate_script_file_name(name: &str, extension: &str) -> Result<(), String> 
         return Err("Script name and extension must not contain path separators".to_string());
     }
 
-    Ok(())
-}
-
-fn open_scripts_directory(state: &ServerState) -> Result<ScriptsDirectory, String> {
-    match &state.scripts_root {
-        Some(root) => ScriptsDirectory::new_at(root.clone()),
-        None => ScriptsDirectory::new(),
+    // The file name `ScriptsDirectory::create_file` builds: a name with a dot is
+    // kept whole, so it, not the extension argument, decides the file type.
+    if name.contains('.') {
+        validate_script_extension(name)
+    } else {
+        validate_script_extension(&format!("{name}.{extension}"))
     }
-    .map_err(|e| format!("Failed to initialize scripts directory: {}", e))
 }
 
 /// The folder under the scripts root that holds file-backed connection hooks.
@@ -793,7 +994,7 @@ async fn ensure_not_hook_script(
     }
 
     #[cfg(not(unix))]
-    let _ = write;
+    let _write = write;
 
     Ok(())
 }
@@ -1044,6 +1245,12 @@ impl DbFluxServer {
         let root = scripts_dir.root_path();
         let full_path = resolve_in_scripts_root(root, script_path)?;
 
+        // The extension check reads the path, but a write follows a link to its
+        // target, so a `.sql` link could rewrite a script of another language.
+        if std::fs::symlink_metadata(&full_path).is_ok_and(|metadata| metadata.is_symlink()) {
+            return Err("Script is a symbolic link and cannot be updated".to_string());
+        }
+
         if !full_path.exists() {
             return Err("Script not found".to_string());
         }
@@ -1052,6 +1259,7 @@ impl DbFluxServer {
             return Err("Path is not a file".to_string());
         }
 
+        validate_script_extension(&full_path.to_string_lossy())?;
         ensure_not_hook_script(&state, root, &full_path, HookWrite::Overwrite).await?;
 
         std::fs::write(&full_path, content)
@@ -1127,27 +1335,60 @@ impl DbFluxServer {
 
     #[allow(dead_code)]
     async fn execute_script_impl(
-        connection: Option<Arc<dyn Connection>>,
+        state: ServerState,
         content: &str,
+        connection_id: &str,
         language: &QueryLanguage,
         classification: dbflux_policy::ExecutionClassification,
         read_only: ReadOnlyEnforcement,
     ) -> Result<ScriptOutcome, String> {
+        // Only SQL/MongoDB/Redis queries are supported for execution
         match language {
+            QueryLanguage::Sql
+            | QueryLanguage::CloudWatchLogsInsightsQl
+            | QueryLanguage::OpenSearchPpl
+            | QueryLanguage::OpenSearchSql
+            | QueryLanguage::MongoQuery
+            | QueryLanguage::RedisCommands
+            | QueryLanguage::Cql
+            | QueryLanguage::Cypher
+            | QueryLanguage::InfluxQuery
+            | QueryLanguage::Flux => {
+                // Execute as query
+                Self::execute_query_content(
+                    state,
+                    connection_id,
+                    content,
+                    classification,
+                    read_only,
+                )
+                .await
+            }
             QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash => Err(
                 "Script language not supported for execution (only database queries)".to_string(),
             ),
             QueryLanguage::Custom(_) => {
                 Err("Custom language not supported for execution".to_string())
             }
-            _ => {
-                let connection =
-                    connection.ok_or_else(|| "No connection to run the script on".to_string())?;
-                run_script_query(connection, content, classification, read_only).await
-            }
         }
     }
+
+    #[allow(dead_code)]
+    async fn execute_query_content(
+        state: ServerState,
+        connection_id: &str,
+        query: &str,
+        classification: dbflux_policy::ExecutionClassification,
+        read_only: ReadOnlyEnforcement,
+    ) -> Result<ScriptOutcome, String> {
+        let conn = Self::get_or_connect(state, connection_id).await?;
+
+        run_script_query(conn, query, classification, read_only).await
+    }
 }
+
+#[cfg(test)]
+mod governed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1248,6 +1489,70 @@ mod tests {
     fn accepts_a_plain_file_name_and_extension() {
         assert!(validate_script_file_name("weekly", "sql").is_ok());
         assert!(validate_script_file_name("weekly.sql", "sql").is_ok());
+    }
+
+    #[test]
+    fn accepts_every_query_language_extension_in_any_case() {
+        for extension in super::QUERY_SCRIPT_EXTENSIONS {
+            assert!(
+                validate_script_file_name("job", extension).is_ok(),
+                "{extension} must be accepted"
+            );
+            assert!(
+                validate_script_file_name("job", &extension.to_uppercase()).is_ok(),
+                "{extension} must be accepted in upper case"
+            );
+        }
+        assert!(validate_script_file_name("job", "Sql").is_ok());
+    }
+
+    #[test]
+    fn rejects_extensions_that_are_not_a_query_language() {
+        for extension in [
+            "lua", "py", "sh", "bash", "zsh", "ps1", "rb", "pl", "LUA", "Sh", "exe", "txt",
+        ] {
+            let error = validate_script_file_name("job", extension)
+                .expect_err(&format!("{extension:?} must be rejected"));
+
+            assert!(
+                error.contains("sql") && error.contains("redis") && error.contains("js"),
+                "the error must name the allowed extensions: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_name_that_carries_its_own_non_query_extension() {
+        // `ScriptsDirectory::create_file` keeps a name that contains a dot as the
+        // whole file name, so the extension argument does not decide the file type.
+        for name in ["job.lua", "job.sql.sh", "job.v2", ".lua"] {
+            assert!(
+                validate_script_file_name(name, "sql").is_err(),
+                "{name:?} must be rejected"
+            );
+        }
+        assert!(validate_script_file_name("job.sql", "lua").is_ok());
+    }
+
+    #[test]
+    fn the_listed_extensions_are_the_query_languages_the_script_mapping_knows() {
+        for extension in super::QUERY_SCRIPT_EXTENSIONS {
+            let language = dbflux_core::QueryLanguage::from_path(std::path::Path::new(&format!(
+                "x.{extension}"
+            )));
+            assert!(
+                matches!(
+                    language,
+                    Some(ref language) if !matches!(
+                        language,
+                        dbflux_core::QueryLanguage::Lua
+                            | dbflux_core::QueryLanguage::Python
+                            | dbflux_core::QueryLanguage::Bash
+                    )
+                ),
+                "{extension} is not a query language: {language:?}"
+            );
+        }
     }
 
     #[test]

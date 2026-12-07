@@ -212,17 +212,26 @@ the cursor, in the database and schema the editor runs in and with the same row
 limit, so a `SELECT *` reads the same rows as Run. When the limit cuts them, a
 toast says so and the toolbar's point count shows "row limit reached".
 
-A chart runs its query on its own, on opening and on every refresh, so it takes
-one statement that reads. Every run checks this, saved charts and dashboard panels
-included, in the language the query is written in: the query mode's when the
-driver has modes (a CloudWatch connection's default is Logs Insights), otherwise
-the connection's. The query classifier decides where the language has one (SQL,
-MongoDB, Redis and the drivers that classify their own language), and the driver's
-danger check otherwise. From the editor, a refused statement or a transaction
-boundary gets a notice and opens no chart. An open chart that is refused shows the
-reason in its area, also when the connection's profile turned read-only after the
-chart was saved. A chart tab then stops auto-refreshing. A dashboard panel shows
-the reason with one notice, and the dashboard goes on refreshing its other panels.
+A chart runs its query again on open, on every refresh (manual or on an interval)
+and when the time range changes, with nobody reading the text. So each run first
+classifies the query text, saved charts and dashboard panels included: it must be
+a single statement, counted by `;`, that the classifier rates as a read (or a
+metadata read), on every profile, read-only or not. The text is classified in the
+language the query is written in: the query mode's when the driver has modes (a
+CloudWatch connection's default is Logs Insights), otherwise the connection's. The
+query classifier decides where the language has one (SQL, MongoDB, Redis and the
+drivers that classify their own language), and the driver's danger check
+otherwise. A chart on a write, or on a buffer with more than one `;`-separated
+statement, does not run, and the text is not sent. From the editor, a refused
+statement or a transaction boundary gets a notice and opens no chart. An open
+chart that is refused shows the reason in its area, also when the connection's
+profile turned read-only after the chart was saved. A chart tab then stops
+auto-refreshing. A dashboard panel shows the reason with one notice, and the
+dashboard goes on refreshing its other panels. The check reads text only. It does
+not see what a function called from a `SELECT` does, and a dialect that separates
+statements without `;` (SQL Server) or runs a script as one input (MongoDB) can
+pass several statements as one. The database role is the boundary: point a chart
+at a connection whose role cannot write.
 
 ### Chart this query
 

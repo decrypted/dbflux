@@ -1257,9 +1257,56 @@ fn an_inspector_run_that_never_reached_the_driver_cleans_nothing_up(cx: &mut Tes
     assert_eq!(rig.cleanups.load(Ordering::SeqCst), 0);
 }
 
-/// A run cancelled while in the driver still gets its cleanup.
+/// A run cancelled from the task list after it reached the driver still gets its
+/// cleanup: the driver took the cancel, so the task is cancelling when the result
+/// comes back.
 #[gpui::test]
 fn a_run_cancelled_in_the_driver_is_cleaned_up(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let chart = rig.open_new_chart();
+    rig.settle();
+
+    let before = rig.statements();
+    let finished = rig.finished.get();
+    rig.request(&chart);
+
+    // One task at a time until the statement is in the driver; the chart has
+    // not seen its result yet.
+    let executor = rig.window.executor();
+    while rig.statements() == before {
+        assert!(executor.tick(), "the run never reached the driver");
+    }
+
+    let app_state = rig.app_state.clone();
+    rig.window.update(|_, cx| {
+        let task_id = app_state
+            .read(cx)
+            .tasks()
+            .running_tasks()
+            .into_iter()
+            .map(|task| task.id)
+            .find(|id| chart.read(cx).runner.owns_primary(*id))
+            .expect("the chart's run is in the task list");
+        app_state.update(cx, |state, _| {
+            assert!(
+                state.tasks_mut().cancel(task_id),
+                "the driver takes the cancel"
+            );
+        });
+    });
+    rig.settle();
+
+    assert_eq!(rig.statements() - before, 1);
+    assert_eq!(rig.finished.get() - finished, 1);
+    assert_eq!(rig.cleanups.load(Ordering::SeqCst), 1);
+}
+
+/// A token cancelled behind the task list's back is a run whose cancel the
+/// driver never took (a newer run replaced it while its driver refused to stop
+/// it): the statement ran to its end, and cleaning up would undo the user's
+/// transaction.
+#[gpui::test]
+fn a_run_whose_cancel_the_driver_never_took_is_not_cleaned_up(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let chart = rig.open_new_chart();
     rig.settle();
@@ -1268,7 +1315,7 @@ fn a_run_cancelled_in_the_driver_is_cleaned_up(cx: &mut TestAppContext) {
     let cancelled = rig.count(|rig| rig.request(&chart));
 
     assert_eq!(cancelled, ran(1));
-    assert_eq!(rig.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.cleanups.load(Ordering::SeqCst), 0);
 }
 
 /// A removed panel's run may still be on the server, so its slot stays taken until

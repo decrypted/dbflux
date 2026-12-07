@@ -29,7 +29,8 @@ use dbflux_core::{
     TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
     field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
     generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked, when_unchecked, with_default,
+    sanitize_uri, ssh_tab, validate_ddl_fragment, validate_dialect_column_type, when_checked,
+    when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
@@ -206,7 +207,8 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         supports_case_expressions: true,
         supports_window_functions: true,
         supports_ctes: true,
-        supports_explain: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
         max_query_parameters: 2100,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -289,6 +291,10 @@ pub struct MssqlDialect;
 static MSSQL_DIALECT: MssqlDialect = MssqlDialect;
 
 impl SqlDialect for MssqlDialect {
+    fn bracket_quoted_identifiers(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -558,7 +564,7 @@ impl CodeGenerator for MssqlCodeGenerator {
     /// T-SQL's `ALTER TABLE ... ADD` grammar has no `COLUMN` keyword (unlike
     /// `DROP COLUMN` / `ALTER COLUMN`, which both require it).
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        validate_dialect_column_type(req.type_name, "column type", &MSSQL_DIALECT)?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
@@ -609,7 +615,7 @@ impl CodeGenerator for MssqlCodeGenerator {
         }
 
         if let Some(new_type) = req.new_type {
-            validate_ddl_fragment(new_type, "column type")?;
+            validate_dialect_column_type(new_type, "column type", &MSSQL_DIALECT)?;
         }
 
         let table = self.qualified(req.schema_name, req.table_name);
@@ -1094,6 +1100,14 @@ fn build_runtime() -> Result<Runtime, DbError> {
         })
 }
 
+/// Removes tiberius's per-response deadline (30 seconds by default since
+/// 0.13). The driver cannot honor a statement timeout safely, so a slow query
+/// runs until it finishes or the user cancels it, as it did before.
+fn without_command_timeout(mut config: Config) -> Config {
+    config.command_timeout(None);
+    config
+}
+
 /// Where a session connects. tiberius checks the server certificate against
 /// the config's host; `dial`, when set, is the TCP address to use instead,
 /// so a tunneled session dials the tunnel's local end while the certificate
@@ -1117,16 +1131,17 @@ async fn establish_tiberius(config: Config) -> Result<TiberiusClient, tiberius::
 async fn establish_endpoint(
     endpoint: MssqlEndpoint,
 ) -> Result<TiberiusClient, tiberius::error::Error> {
+    let config = without_command_timeout(endpoint.config);
     // `connect_named` falls back to a direct `host:port` connect when no
     // instance is set, and performs a SQL Browser (UDP 1434) lookup when
     // one is. Using it unconditionally keeps the two paths in one place.
     let tcp = match &endpoint.dial {
         Some((host, port)) => TcpStream::connect((host.as_str(), *port)).await?,
-        None => TcpStream::connect_named(&endpoint.config).await?,
+        None => TcpStream::connect_named(&config).await?,
     };
     tcp.set_nodelay(true)?;
     enable_tcp_keepalive(&tcp)?;
-    Client::connect(endpoint.config, tcp.compat_write()).await
+    Client::connect(config, tcp.compat_write()).await
 }
 
 /// How long a session may sit idle before the OS starts probing the peer.
@@ -1239,16 +1254,25 @@ impl MssqlDriver {
         let config = if is_mssql_url {
             parse_mssql_url(&uri).map_err(|e| format_mssql_uri_error(&e, base_uri))?
         } else {
-            let mut config = Config::from_ado_string(&uri)
-                .or_else(|_| Config::from_jdbc_string(&uri))
-                .map_err(|e| format_mssql_uri_error(&e, base_uri))?;
+            let (mut config, dialect) = match Config::from_ado_string(&uri) {
+                Ok(config) => (config, ConnectionStringDialect::Ado),
+                Err(_) => (
+                    Config::from_jdbc_string(&uri)
+                        .map_err(|e| format_mssql_uri_error(&e, base_uri))?,
+                    ConnectionStringDialect::Jdbc,
+                ),
+            };
 
             // tiberius parses `Application Name=` / `ApplicationName=` out of
             // the raw string but exposes no getter on `Config`, so we scan
             // the same raw string ourselves to decide whether the caller
             // already set one before applying our default.
-            if !ado_sets_application_name(&uri) {
+            if !ado_sets_application_name(&uri, dialect) {
                 config.application_name(dbflux_core::client_identity());
+            }
+
+            if !ado_sets_encrypt(&uri, dialect) {
+                config.encryption(EncryptionLevel::Off);
             }
 
             config
@@ -1631,6 +1655,155 @@ impl MssqlConnection {
         }
     }
 
+    /// Capture the estimated plan of one statement with `SHOWPLAN_XML`.
+    ///
+    /// `SHOWPLAN_XML` is session state, so ON, the statement and OFF run in a
+    /// single `block_on` while this method holds the `inner` lock. No other
+    /// request can interleave on the shared client, and OFF is issued on every
+    /// path by `capture_showplan`. When OFF cannot be confirmed the client is
+    /// dropped and the connection poisoned, so the next use opens a fresh
+    /// session instead of returning plans where rows were expected.
+    fn run_showplan(&self, statement: &str) -> Result<Vec<String>, DbError> {
+        self.recover_session()?;
+
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poison_err) => poison_err.into_inner(),
+        };
+        let inner = &mut *guard;
+        // The client is taken out of the shared slot for the ON..OFF window and
+        // only put back once OFF succeeded. If anything unwinds in between, the
+        // client is dropped with the stack and the guard marks the connection
+        // poisoned, so a poisoned mutex can never hand out a client that is
+        // still in plan mode.
+        let mut client = inner.client.take().ok_or_else(|| {
+            DbError::ConnectionFailed("SQL Server connection has been closed".to_string().into())
+        })?;
+        let mut unwind_guard = crate::plan::RestoreGuard::new(|| {
+            self.poisoned.store(true, Ordering::SeqCst);
+        });
+
+        let mut session = ShowplanClient {
+            client: &mut client,
+            transport_lost: false,
+        };
+        let run = inner
+            .runtime
+            .block_on(crate::plan::capture_showplan(&mut session, statement));
+        let transport_lost = session.transport_lost;
+
+        if run.restore.is_ok() && !transport_lost {
+            inner.client = Some(client);
+            unwind_guard.disarm();
+        } else {
+            self.poisoned.store(true, Ordering::SeqCst);
+            unwind_guard.disarm();
+        }
+        drop(guard);
+
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(DbError::Cancelled);
+        }
+
+        match run.restore {
+            Err(restore_error) => {
+                if let Err(plan_error) = &run.plan {
+                    log::warn!("[PLAN] Plan request failed before SHOWPLAN reset: {plan_error}");
+                }
+                log::error!(
+                    "[PLAN] SET SHOWPLAN_XML OFF failed, dropping the session: {restore_error}"
+                );
+                Err(DbError::query_failed(format!(
+                    "SET SHOWPLAN_XML OFF failed, so the connection was reset: {restore_error}"
+                )))
+            }
+            Ok(()) => run.plan,
+        }
+    }
+
+    /// The plan as `SHOWPLAN_XML` documents, in the same shape as a batch run
+    /// through `execute`: the last document is the primary result and the
+    /// earlier ones follow in `additional_results`.
+    fn explain_structured(&self, query: &str) -> Result<QueryResult, DbError> {
+        let start = Instant::now();
+        let mut plans = self.run_showplan(query)?;
+        let Some(primary) = plans.pop() else {
+            return Err(DbError::query_failed("SHOWPLAN_XML returned no plan"));
+        };
+
+        let column = ColumnMeta {
+            name: "Microsoft SQL Server 2005 XML Showplan".to_string(),
+            type_name: "NVarChar".to_string(),
+            kind: dbflux_core::ColumnKind::Text,
+            nullable: true,
+            is_primary_key: false,
+        };
+
+        let elapsed = start.elapsed();
+        let plan_set = |plan: String| {
+            QueryResult::table(
+                vec![column.clone()],
+                vec![vec![Value::Text(plan)]],
+                None,
+                elapsed,
+            )
+        };
+
+        let mut result = plan_set(primary);
+        for plan in plans {
+            result.push_additional_result(plan_set(plan));
+        }
+        Ok(result)
+    }
+
+    /// The plan as `SHOWPLAN_TEXT` shows it to a person: one table of text lines.
+    fn explain_readable(&self, query: String) -> Result<QueryResult, DbError> {
+        let showplan = "SHOWPLAN_TEXT";
+
+        let start = Instant::now();
+        let as_cancelled = |error: DbError| {
+            if self.cancelled.load(Ordering::SeqCst) || is_kill_error(&error) {
+                DbError::Cancelled
+            } else {
+                error
+            }
+        };
+
+        let (plan_batch, off_batch) = self
+            .with_client(|runtime, client| {
+                runtime.block_on(async move {
+                    run_collected_batch(client, format!("SET {showplan} ON")).await?;
+                    let plan_batch = run_collected_batch(client, query).await;
+                    let off_batch =
+                        run_collected_batch(client, format!("SET {showplan} OFF")).await;
+                    Ok((plan_batch, off_batch))
+                })
+            })
+            .map_err(as_cancelled)?;
+
+        // If the cleanup batch fails, every subsequent query on this session
+        // keeps returning plan rows instead of real data (SHOWPLAN is
+        // session-scoped). Mark the connection poisoned so the next
+        // `execute()` rebuilds the tiberius client via `cleanup_after_cancel`,
+        // which starts a fresh session with SHOWPLAN off.
+        if let Err(off_err) = off_batch {
+            log::error!(
+                "[EXPLAIN] SET {} OFF failed, poisoning session: {}",
+                showplan,
+                off_err
+            );
+            self.poisoned.store(true, Ordering::SeqCst);
+        }
+
+        let collected = plan_batch.map_err(as_cancelled)?;
+
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(DbError::Cancelled);
+        }
+
+        Ok(build_text_plan(collected, start.elapsed()))
+    }
+
     /// Re-establish the session if a cancel or a lost transport left it dead.
     fn recover_session(&self) -> Result<(), DbError> {
         if self.poisoned.load(Ordering::SeqCst) {
@@ -1815,6 +1988,43 @@ impl MssqlConnection {
                     error.with_transaction_note(TransactionStateNote::StillOpen)
                 }
             },
+        }
+    }
+}
+
+/// Runs the batches of one SHOWPLAN capture on the locked client, noting a
+/// lost transport so the caller can drop the dead session.
+struct ShowplanClient<'client> {
+    client: &'client mut TiberiusClient,
+    transport_lost: bool,
+}
+
+impl crate::plan::ShowplanSession for ShowplanClient<'_> {
+    async fn batch(&mut self, sql: &str) -> Result<Vec<String>, DbError> {
+        let outcome = async {
+            let results = self
+                .client
+                .simple_query(sql.to_string())
+                .await?
+                .into_results()
+                .await?;
+            Ok::<_, tiberius::error::Error>(results)
+        }
+        .await;
+
+        match outcome {
+            Ok(results) => Ok(results
+                .iter()
+                .filter_map(|set| set.first())
+                .filter_map(|row| match tiberius_value_to_value(row, 0) {
+                    Value::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect()),
+            Err(error) => {
+                self.transport_lost |= is_transport_lost(&error);
+                Err(format_mssql_query_error(&error))
+            }
         }
     }
 }
@@ -3422,20 +3632,13 @@ impl Connection for MssqlConnection {
     }
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
-        // SQL Server requires SET SHOWPLAN to be the only statement in its
-        // batch, so three separate batches run: turn it on, run the query
-        // (which compiles but does not execute, returning the plan), turn it
-        // off. The client stays locked across them: any other request on this
-        // session while SHOWPLAN is on would be planned instead of run and
-        // would still report success.
-
-        // Mirror `execute()`'s poison/cleanup pattern: a prior cancel may
-        // have left the underlying tiberius client dead. Without this an
-        // EXPLAIN issued after a cancel would hit a closed socket and
-        // surface a protocol-level error instead of triggering reconnect.
-        if self.poisoned.load(Ordering::SeqCst) {
-            self.cleanup_after_cancel()?;
-        }
+        // SQL Server requires SET SHOWPLAN_XML or SET SHOWPLAN_TEXT to be the
+        // only statement in its batch. ON, the query (which compiles but does
+        // not execute, returning the plan) and OFF run while the client lock is
+        // held, so no other request can interleave and make the query really
+        // run or the session keep returning plans. A prior cancel may have left
+        // the client dead, so the session is re-established first.
+        self.recover_session()?;
 
         if let Some(database) = request.database.as_deref() {
             self.set_active_database(Some(database))?;
@@ -3449,56 +3652,30 @@ impl Connection for MssqlConnection {
             ),
         };
 
-        let showplan = match request.format {
-            ExplainFormat::Structured => "SHOWPLAN_XML",
-            ExplainFormat::Readable => "SHOWPLAN_TEXT",
-        };
+        match request.format {
+            ExplainFormat::Structured => self.explain_structured(&query),
+            ExplainFormat::Readable => self.explain_readable(query),
+        }
+    }
 
-        let start = Instant::now();
-        let as_cancelled = |error: DbError| {
-            if self.cancelled.load(Ordering::SeqCst) || is_kill_error(&error) {
-                DbError::Cancelled
-            } else {
-                error
-            }
-        };
-
-        let (plan_batch, off_batch) = self
-            .with_client(|runtime, client| {
-                runtime.block_on(async move {
-                    run_collected_batch(client, format!("SET {showplan} ON")).await?;
-                    let plan_batch = run_collected_batch(client, query).await;
-                    let off_batch =
-                        run_collected_batch(client, format!("SET {showplan} OFF")).await;
-                    Ok((plan_batch, off_batch))
-                })
-            })
-            .map_err(as_cancelled)?;
-
-        // If the cleanup batch fails, every subsequent query on this session
-        // keeps returning plan rows instead of real data (SHOWPLAN is
-        // session-scoped). Mark the connection poisoned so the next
-        // `execute()` rebuilds the tiberius client via `cleanup_after_cancel`,
-        // which starts a fresh session with SHOWPLAN off.
-        if let Err(off_err) = off_batch {
-            log::error!(
-                "[EXPLAIN] SET {} OFF failed, poisoning session: {}",
-                showplan,
-                off_err
-            );
-            self.poisoned.store(true, Ordering::SeqCst);
+    fn query_plan(
+        &self,
+        request: &dbflux_core::QueryPlanRequest,
+    ) -> Result<dbflux_core::QueryPlan, DbError> {
+        if request.mode == dbflux_core::QueryPlanMode::Analyze {
+            return Err(dbflux_core::analyze_unsupported());
         }
 
-        let collected = plan_batch.map_err(as_cancelled)?;
+        let statement = crate::plan::plan_statement(&request.query)?;
 
-        if self.cancelled.load(Ordering::SeqCst) {
-            return Err(DbError::Cancelled);
+        match self.run_showplan(&statement) {
+            Ok(plans) => match plans.first() {
+                Some(raw) => crate::plan::parse_showplan_xml(raw),
+                None => Err(DbError::query_failed("SHOWPLAN_XML returned no plan")),
+            },
+            Err(error) if is_kill_error(&error) => Err(DbError::Cancelled),
+            Err(error) => Err(error),
         }
-
-        Ok(match request.format {
-            ExplainFormat::Structured => build_multi_result(collected, start.elapsed()),
-            ExplainFormat::Readable => build_text_plan(collected, start.elapsed()),
-        })
     }
 
     fn dialect(&self) -> &dyn SqlDialect {
@@ -4797,14 +4974,107 @@ fn split_mssql_uri(uri: &str) -> Result<ParsedMssqlUri<'_>, tiberius::error::Err
 ///
 /// `Config` parses this out internally but exposes no getter, so we scan the
 /// same raw string tiberius parsed rather than re-deriving it from a `Config`.
-fn ado_sets_application_name(s: &str) -> bool {
-    s.split(';').any(|pair| {
-        let Some((key, _)) = pair.split_once('=') else {
-            return false;
-        };
-        let normalized = key.trim().to_ascii_lowercase();
-        normalized == "application name" || normalized == "applicationname"
+fn ado_sets_application_name(s: &str, dialect: ConnectionStringDialect) -> bool {
+    ado_declares_key(s, dialect, &["application name", "applicationname"])
+}
+
+/// Detects whether a raw ADO/JDBC connection string declares `Encrypt`.
+///
+/// tiberius 0.13 defaults a missing `Encrypt` to `Required` (it was `Off`
+/// before), which validates the server certificate and would break existing
+/// connection strings that never asked for encryption.
+fn ado_sets_encrypt(s: &str, dialect: ConnectionStringDialect) -> bool {
+    ado_declares_key(s, dialect, &["encrypt"])
+}
+
+/// The connection-string syntax tiberius accepted, which decides how a value
+/// may be quoted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionStringDialect {
+    /// ADO.NET: single quotes, double quotes and braces delimit a value.
+    Ado,
+    /// JDBC: only braces delimit a value; quotes are ordinary characters.
+    Jdbc,
+}
+
+fn ado_declares_key(s: &str, dialect: ConnectionStringDialect, keys: &[&str]) -> bool {
+    ado_property_keys(s, dialect).any(|key| keys.contains(&key.as_str()))
+}
+
+/// Yields the lowercased top-level property keys of an ADO/JDBC connection
+/// string. A quoted value may hold `;` and `=`, so a key-looking text inside
+/// a quoted password is not a property. ADO quotes with single quotes, double
+/// quotes or braces, and a doubled quote is an escaped quote; JDBC quotes only
+/// with braces, so an unclosed apostrophe cannot hide a later key. A segment without `=`, such as the
+/// `jdbc:sqlserver://host:1433` prefix, yields nothing.
+fn ado_property_keys(
+    s: &str,
+    dialect: ConnectionStringDialect,
+) -> impl Iterator<Item = String> + '_ {
+    let mut chars = s.chars().peekable();
+
+    std::iter::from_fn(move || {
+        loop {
+            chars.peek()?;
+
+            let mut key = String::new();
+            let mut has_value = false;
+            for character in chars.by_ref() {
+                match character {
+                    '=' => {
+                        has_value = true;
+                        break;
+                    }
+                    ';' => break,
+                    _ => key.push(character),
+                }
+            }
+
+            if !has_value {
+                continue;
+            }
+
+            skip_ado_value(&mut chars, dialect);
+
+            let normalized = key.trim().to_ascii_lowercase();
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
+        }
     })
+}
+
+/// Consumes one property value and the `;` that ends it.
+fn skip_ado_value(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    dialect: ConnectionStringDialect,
+) {
+    while chars.next_if_eq(&' ').is_some() {}
+
+    let closing = match (dialect, chars.peek()) {
+        (_, Some('{')) => Some('}'),
+        (ConnectionStringDialect::Ado, Some('\'')) => Some('\''),
+        (ConnectionStringDialect::Ado, Some('"')) => Some('"'),
+        _ => None,
+    };
+
+    if let Some(closing) = closing {
+        chars.next();
+        while let Some(character) = chars.next() {
+            if character == closing {
+                let escaped = closing != '}' && chars.next_if_eq(&closing).is_some();
+                if !escaped {
+                    break;
+                }
+            }
+        }
+    }
+
+    for character in chars.by_ref() {
+        if character == ';' {
+            break;
+        }
+    }
 }
 
 fn parse_uri_query_params(params: &str) -> Result<UriQueryParams, tiberius::error::Error> {
@@ -5733,6 +6003,22 @@ fn dependents_from_rows(rows: Vec<(String, String, String)>) -> Vec<dbflux_core:
 #[cfg(test)]
 mod tests {
     #[test]
+    fn mssql_declares_bracket_quoted_identifiers_for_check_conditions() {
+        use dbflux_core::SqlDialect as _;
+
+        let dialect = &super::MSSQL_DIALECT;
+        assert!(dialect.bracket_quoted_identifiers());
+        assert!(
+            dbflux_core::validate_check_condition(
+                "[qty)name] > 0 AND [it's] <> 'x'",
+                "check condition",
+                dialect.bracket_quoted_identifiers()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn mssql_type_value_expressions() {
         use dbflux_core::SqlDialect as _;
 
@@ -6456,7 +6742,7 @@ mod tests {
             let debug = tiberius_debug(&mode, trust, None);
 
             assert_eq!(
-                !debug.contains("trust: TrustAll"),
+                !debug.contains("bypass: true"),
                 option.kind.verifies_hostname(),
                 "{}: {debug}",
                 option.id
@@ -6538,13 +6824,23 @@ mod tests {
             debug.contains("host: Some(\"db.corp.example.com\")"),
             "{debug}"
         );
-        assert!(!debug.contains("trust: TrustAll"), "{debug}");
+        assert!(debug.contains("bypass: false"), "{debug}");
+    }
+
+    #[test]
+    fn without_command_timeout_clears_the_tiberius_default() {
+        let config = Config::new();
+        assert!(config.get_command_timeout().is_some());
+        assert_eq!(without_command_timeout(config).get_command_timeout(), None);
     }
 
     #[test]
     fn tiberius_off_mode_never_uses_ca() {
         let debug = tiberius_debug("off", true, Some("/etc/ssl/corp-ca.pem"));
-        assert!(debug.contains("trust: TrustAll"), "{debug}");
+        assert!(
+            debug.contains("trust: TrustConfig { source: Native, extra_cas: [], bypass: true }"),
+            "{debug}"
+        );
     }
 
     #[test]
@@ -6575,20 +6871,28 @@ mod tests {
     #[test]
     fn tiberius_on_mode_trusts_any_cert_even_with_ca() {
         let debug = tiberius_debug("on", true, Some("/etc/ssl/corp-ca.pem"));
-        assert!(debug.contains("trust: TrustAll"), "{debug}");
+        assert!(
+            debug.contains("trust: TrustConfig { source: Native, extra_cas: [], bypass: true }"),
+            "{debug}"
+        );
     }
 
     #[test]
     fn tiberius_required_without_ca_validates_against_system_roots() {
         let debug = tiberius_debug("required", false, None);
-        assert!(debug.contains("trust: Default"), "{debug}");
+        assert!(
+            debug.contains("trust: TrustConfig { source: Native, extra_cas: [], bypass: false }"),
+            "{debug}"
+        );
     }
 
     #[test]
     fn tiberius_required_with_ca_trusts_the_given_ca() {
         let debug = tiberius_debug("required", false, Some("/etc/ssl/corp-ca.pem"));
         assert!(
-            debug.contains("trust: CaCertificateLocation(\"/etc/ssl/corp-ca.pem\")"),
+            debug.contains(
+                "trust: TrustConfig { source: Native, extra_cas: [File(\"/etc/ssl/corp-ca.pem\")], bypass: false }"
+            ),
             "{debug}"
         );
     }
@@ -6656,18 +6960,109 @@ mod tests {
     #[test]
     fn ado_sets_application_name_detects_space_and_no_space_keys() {
         assert!(ado_sets_application_name(
-            "Server=host;Application Name=Foo;User Id=sa"
+            "Server=host;Application Name=Foo;User Id=sa",
+            ConnectionStringDialect::Ado
         ));
-        assert!(ado_sets_application_name("Server=host;ApplicationName=Foo"));
+        assert!(ado_sets_application_name(
+            "Server=host;ApplicationName=Foo",
+            ConnectionStringDialect::Ado
+        ));
         // Case-insensitive and tolerant of surrounding whitespace.
         assert!(ado_sets_application_name(
-            "Server=host; APPLICATION NAME = Foo "
+            "Server=host; APPLICATION NAME = Foo ",
+            ConnectionStringDialect::Ado
+        ));
+    }
+
+    #[test]
+    fn ado_sets_encrypt_detects_key_case_insensitively() {
+        assert!(ado_sets_encrypt(
+            "Server=host;Encrypt=true;User Id=sa",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(ado_sets_encrypt(
+            "Server=host; ENCRYPT = false",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;encrypt=true",
+            ConnectionStringDialect::Jdbc
+        ));
+    }
+
+    #[test]
+    fn ado_sets_encrypt_ignores_absent_key_and_value_substring() {
+        assert!(!ado_sets_encrypt(
+            "Server=host;User Id=sa",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(!ado_sets_encrypt(
+            "Server=host;Description=Encrypt lookalike",
+            ConnectionStringDialect::Ado
+        ));
+    }
+
+    #[test]
+    fn ado_sets_encrypt_ignores_key_text_inside_quoted_values() {
+        assert!(!ado_sets_encrypt(
+            "Server=host;User Id=sa;Password='a;Encrypt=true'",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(!ado_sets_encrypt(
+            "Server=host;User Id=sa;Password=\"a;Encrypt=true\"",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(!ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;user=sa;password={a;Encrypt=true}",
+            ConnectionStringDialect::Jdbc
+        ));
+        // A doubled quote is an escaped quote, not the end of the value.
+        assert!(!ado_sets_encrypt(
+            "Server=host;Password='it''s;Encrypt=true'",
+            ConnectionStringDialect::Ado
+        ));
+    }
+
+    #[test]
+    fn ado_sets_encrypt_detects_key_after_quoted_value() {
+        assert!(ado_sets_encrypt(
+            "Server=host;Password='a;b';Encrypt=true",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;password={a;b};encrypt=false",
+            ConnectionStringDialect::Jdbc
+        ));
+    }
+
+    #[test]
+    fn jdbc_quotes_do_not_hide_a_later_encrypt_key() {
+        // JDBC treats quotes as ordinary characters, so an unclosed
+        // apostrophe must not swallow the explicit encryption request.
+        assert!(ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;user=sa;password='demo;encrypt=true",
+            ConnectionStringDialect::Jdbc
+        ));
+        assert!(ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;password=\"demo;encrypt=true",
+            ConnectionStringDialect::Jdbc
+        ));
+    }
+
+    #[test]
+    fn ado_sets_application_name_ignores_key_text_inside_quoted_values() {
+        assert!(!ado_sets_application_name(
+            "Server=host;Password='x;Application Name=y'",
+            ConnectionStringDialect::Ado
         ));
     }
 
     #[test]
     fn ado_sets_application_name_ignores_absent_key() {
-        assert!(!ado_sets_application_name("Server=host;User Id=sa"));
+        assert!(!ado_sets_application_name(
+            "Server=host;User Id=sa",
+            ConnectionStringDialect::Ado
+        ));
     }
 
     #[test]
@@ -6675,7 +7070,8 @@ mod tests {
         // A value that merely contains the text must not be mistaken for the
         // key itself.
         assert!(!ado_sets_application_name(
-            "Server=host;Description=Application Name lookalike"
+            "Server=host;Description=Application Name lookalike",
+            ConnectionStringDialect::Ado
         ));
     }
 
@@ -7123,6 +7519,7 @@ mod tests {
                 type_name: Some("INT".to_string()),
                 nullable: false,
                 is_primary_key: true,
+                kind: dbflux_core::ColumnKind::Unknown,
             }],
             if_not_exists: false,
         };
@@ -7371,6 +7768,46 @@ mod tests {
             statements,
             vec!["ALTER TABLE [dbo].[users] ADD [age] INT NOT NULL DEFAULT 0;"]
         );
+    }
+
+    #[test]
+    fn mssql_codegen_accepts_bracket_quoted_alias_types() {
+        let generator = MssqlCodeGenerator;
+        let add = |type_name: &str| {
+            generator.generate_add_column(&AddColumnRequest {
+                table_name: "users",
+                schema_name: Some("dbo"),
+                column_name: "code",
+                type_name,
+                nullable: true,
+                default: None,
+            })
+        };
+
+        assert_eq!(
+            add("[dbo].[Order Code]").expect("bracketed alias type"),
+            vec!["ALTER TABLE [dbo].[users] ADD [code] [dbo].[Order Code];"]
+        );
+
+        for smuggled in [
+            "[dbo].[Order Code], DROP COLUMN x",
+            "[dbo].[Order Code] DROP COLUMN x",
+            "[x]; DROP TABLE t",
+            "[a'b]",
+            "int, [x]",
+        ] {
+            assert!(add(smuggled).is_err(), "{smuggled} must be rejected");
+        }
+
+        let alter = generator.generate_alter_column(&AlterColumnRequest {
+            table_name: "users",
+            schema_name: Some("dbo"),
+            column_name: "code",
+            new_type: Some("[dbo].[Order Code]"),
+            nullable: Some(true),
+            default: None,
+        });
+        assert!(alter.is_ok(), "{alter:?}");
     }
 
     #[test]

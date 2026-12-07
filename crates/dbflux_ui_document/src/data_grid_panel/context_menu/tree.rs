@@ -27,6 +27,9 @@ pub(in crate::data_grid_panel) enum MenuTarget {
     RowAction(dbflux_core::InspectorRowAction),
     /// A button of the results toolbar or header.
     Toolbar(ToolbarAction),
+    /// Explain this query: hands the result's query to the hosting
+    /// document's plan view.
+    ExplainQuery,
 }
 
 /// Color of a header row's icon.

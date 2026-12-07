@@ -29,8 +29,16 @@ BUILD_CALL = "./.github/workflows/build.yml"
 # test_every_workflow_is_classified until someone decides where it belongs.
 FORK = {"fork-build.yml", "fork-release.yml"}
 REUSABLE = {"build.yml"}
-# Publish upstream's release, tap, site or nightly: never run in the fork.
-UPSTREAM_ONLY = {"release.yml", "nightly.yml", "web.yml"}
+# Publish upstream's release, tap, site, nightly or release channels (AUR, metadata PRs): never run
+# in the fork.
+UPSTREAM_ONLY = {
+    "release.yml",
+    "nightly.yml",
+    "web.yml",
+    "sync-release-channels.yml",
+    "sync-release-metadata.yml",
+    "sync-release-aur.yml",
+}
 # Run only on upstream's main/dev events, publish nothing and skip cleanly without upstream's
 # secrets; GitHub keeps tests/style disabled in the fork.
 UPSTREAM_HARMLESS = {"installer.yml", "tests.yml", "style.yml"}

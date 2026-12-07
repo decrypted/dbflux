@@ -345,12 +345,12 @@ impl InspectorPanel {
         self.pending_initial_exec = false;
 
         let request = build_inspector_request(&self.metric_id);
-        let (task_id, cancel_token) = self.runner.start_primary(
-            dbflux_core::TaskKind::Query,
+        let (task_id, cancel_token) = self.runner.start_primary_query(
             dbflux_i18n::t!(
                 "document.instance_inspector.task_label",
                 metric_id = self.metric_id
             ),
+            conn.clone(),
             cx,
         );
 
@@ -371,14 +371,21 @@ impl InspectorPanel {
             conn.execute(&request)
         });
 
+        let app_state = self.app_state.clone();
         cx.spawn(async move |this, cx| {
             let result = task.await;
 
             cx.update(|cx| {
                 if cancel_token.is_cancelled() {
-                    // A run that never reached the driver left nothing, and a client
-                    // lock taken here for nothing would hold up the UI.
-                    if reached_driver.load(Ordering::SeqCst)
+                    // Read before settling: a refused cancel leaves the task
+                    // running, and the statement was not stopped. A run that
+                    // never reached the driver left nothing, and a client lock
+                    // taken here for nothing would hold up the UI.
+                    let cancel_accepted = crate::task_runner::settle_task_after_cancel(
+                        &app_state, task_id, &result, cx,
+                    );
+                    if cancel_accepted
+                        && reached_driver.load(Ordering::SeqCst)
                         && let Err(e) = conn_cleanup.cleanup_after_cancel()
                     {
                         log::warn!("[inspector] cleanup after cancel failed: {}", e);
@@ -409,8 +416,12 @@ impl InspectorPanel {
         true
     }
 
-    /// A cancelled run ended. Unless a newer run took over, nothing runs now: the
-    /// cancel can come from the task list, which doesn't know this panel.
+    /// A cancelled run's driver call returned and its result was dropped.
+    /// Leaves `Loading` unless a newer run took over, cancelled or not: the
+    /// grid still holds the last result (or the empty message), so `Clean`
+    /// shows exactly what the panel has, where `Error` would pause
+    /// auto-refresh for a stop the user asked for. The cancel can come from the
+    /// task list, which doesn't know this panel.
     fn finish_cancelled_run(
         &mut self,
         task_id: dbflux_core::TaskId,
@@ -419,7 +430,7 @@ impl InspectorPanel {
     ) {
         self.runner.clear_primary(task_id);
 
-        if !self.runner.is_primary_active() && self.state == DocumentState::Loading {
+        if !self.runner.has_primary_occupant() && self.state == DocumentState::Loading {
             self.state = DocumentState::Clean;
             cx.emit(DocumentEvent::MetaChanged);
             cx.notify();
@@ -952,6 +963,121 @@ mod tests {
         assert!(
             !uf.summary.is_empty(),
             "summary must not be empty even for NotSupported errors"
+        );
+    }
+
+    fn panel_with_state(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<AppStateEntity>, Entity<super::InspectorPanel>) {
+        use dbflux_storage::bootstrap::StorageRuntime;
+
+        let app_state: Entity<AppStateEntity> = cx.update(|cx| {
+            cx.new(|_| {
+                let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+                AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+            })
+        });
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                super::InspectorPanel::new(
+                    uuid::Uuid::new_v4(),
+                    "pg.activity".to_string(),
+                    app_state.clone(),
+                    cx,
+                )
+            })
+        });
+        (app_state, panel)
+    }
+
+    #[gpui::test]
+    fn a_cancelled_run_that_stopped_leaves_the_loading_state(cx: &mut gpui::TestAppContext) {
+        let (_app_state, panel) = panel_with_state(cx);
+
+        let state = cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                let (task_id, _token) = panel.runner.start_primary_for_target(
+                    dbflux_core::TaskKind::Query,
+                    "inspector",
+                    None,
+                    cx,
+                );
+                panel.state = DocumentState::Loading;
+
+                panel.finish_cancelled_run(task_id, false, cx);
+                panel.state
+            })
+        });
+
+        assert_eq!(
+            state,
+            DocumentState::Clean,
+            "the stop ends the loading state"
+        );
+    }
+
+    #[gpui::test]
+    fn a_cancelled_run_does_not_end_the_loading_of_a_newer_run(cx: &mut gpui::TestAppContext) {
+        let (_app_state, panel) = panel_with_state(cx);
+
+        let state = cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                let (older, _token) = panel.runner.start_primary_for_target(
+                    dbflux_core::TaskKind::Query,
+                    "older",
+                    None,
+                    cx,
+                );
+                let (_newer, _token) = panel.runner.start_primary_for_target(
+                    dbflux_core::TaskKind::Query,
+                    "newer",
+                    None,
+                    cx,
+                );
+                panel.state = DocumentState::Loading;
+
+                panel.finish_cancelled_run(older, false, cx);
+                panel.state
+            })
+        });
+
+        assert_eq!(state, DocumentState::Loading, "the newer run still loads");
+    }
+
+    #[gpui::test]
+    fn a_cancelled_run_does_not_end_the_loading_of_a_newer_cancelled_run(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_app_state, panel) = panel_with_state(cx);
+
+        let state = cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                let (older, _token) = panel.runner.start_primary_for_target(
+                    dbflux_core::TaskKind::Query,
+                    "older",
+                    None,
+                    cx,
+                );
+                let (_newer, newer_token) = panel.runner.start_primary_for_target(
+                    dbflux_core::TaskKind::Query,
+                    "newer",
+                    None,
+                    cx,
+                );
+                // The user cancelled the newer run from the tasks panel; its
+                // driver call is still in flight and it keeps the slot.
+                newer_token.cancel();
+                panel.state = DocumentState::Loading;
+
+                panel.finish_cancelled_run(older, false, cx);
+                panel.state
+            })
+        });
+
+        assert_eq!(
+            state,
+            DocumentState::Loading,
+            "the newer run still owns the slot"
         );
     }
 

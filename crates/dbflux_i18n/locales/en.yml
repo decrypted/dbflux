@@ -627,6 +627,8 @@ connection_manager:
       hide_passphrase: Hide passphrase
     hint:
       no_native_picker: No native file picker on this system — type or paste the bundle path above.
+      external_refs: Listed value references are read on this machine
+      external_refs_body: "When you connect, each reference listed above (environment variable, file, dotenv, SSM or Secrets Manager) is read on this machine, and a reference that fills the password is sent to the host the connection uses. Import only bundles you trust."
       leave_empty_skip: Leave empty to skip.
       select_profile_or_skip: "Select a profile or skip:"
     modal_title: Import
@@ -652,6 +654,11 @@ connection_manager:
         one: "%{count} value may be required after import — secrets omitted from the bundle can be entered or skipped."
         many: "%{count} values may be required after import — secrets omitted from the bundle can be entered or skipped."
       driver_not_installed_banner: One or more connections reference a driver not installed on this machine and will be skipped.
+      hooks_disabled_banner: "Imported hooks are disabled"
+      hooks_disabled_body: "Hooks from a bundle never run until you enable them in the connection's Hooks tab. Read each one below first."
+      hooks_title: "Hooks in “%{name}”"
+      value_refs_title_host: "“%{name}” reads these on this machine and connects to %{host}"
+      value_refs_title: "“%{name}” reads these on this machine"
     review:
       intro: "Check what each connection would run and read on this computer:"
       connection: "%{name} (%{host})"
@@ -673,7 +680,7 @@ connection_manager:
       param_flagged: "%{key} = %{value} (needs confirmation)"
     consent:
       hooks_title: "Hooks run programs on this computer"
-      hooks_body: "The hooks listed above run with your permissions whenever their connection connects or disconnects. They are only imported if you tick the box below. Tick it only if you trust whoever made this bundle."
+      hooks_body: "The hooks listed above run programs with your permissions when their connection connects or disconnects. They are only imported if you tick the box below, and they arrive disabled: none runs until you enable it in the connection's Hooks tab. Tick it only if you trust whoever made this bundle."
       hooks_checkbox: "Import the hooks listed above"
       values_title: "Some value sources and driver parameters need your confirmation"
       values_body: "The highlighted value sources read environment variables, files or cloud secrets on this computer and send the value to the connection's host. The highlighted driver parameters can weaken how the password is sent. Without the box ticked, the connections are imported without them and you enter those values yourself."
@@ -1358,6 +1365,9 @@ document:
       source: "Chart source error: %{error}"
       no_connection_selected: No connection selected
       connection_not_found: Connection not found
+      connection_error: "Connection error: %{error}"
+      several_statements: "A chart runs one statement; this query has %{count}."
+      not_a_read: "A chart only runs statements that read data."
       collection_source_unsupported: "Collection source not supported in ChartDocument; open via DataDocument"
       database_missing: "This chart was saved for database '%{database}', which is not on this connection, so it did not run. If the database is new, refresh the connection."
       database_not_opened: "Could not open database '%{database}' for this chart."
@@ -1387,6 +1397,169 @@ document:
         empty: No dimension combinations
         connection_not_found: Connection not found or not active
         catalog_unsupported: Connection does not support metric catalog
+  query_plan:
+    tab:
+      title: Plan
+      analyzed: "analyzed"
+    view:
+      switch: Plan view
+      diagram: Diagram
+      tree: Tree
+      raw: Raw
+    rows:
+      one: "%{count} row"
+      many: "%{count} rows"
+    run_mode:
+      switch: "Plan mode"
+      estimate: "Estimate"
+      analyze: "Analyze"
+    analyze:
+      refusal:
+        title: "Analyze is off for this statement."
+        changes_data: "It changes data, so only the estimate runs."
+        several: "Analyze runs one statement at a time."
+      gate:
+        title: "Analyze runs this query on %{connection}"
+        body: "The statement really runs to measure real time and rows. What it does outside the transaction, such as locks or remote calls, still happens."
+        production: "%{connection} is a production connection."
+        cancel: "Cancel"
+        run: "Run analyze"
+    scope:
+      selection: "Selection L%{start}–%{end}"
+      script: "Whole script · %{count} statements"
+    totals:
+      cost: total cost
+      rows: rows
+      planning: "planning"
+      execution: "execution"
+    controls:
+      zoom_out: Zoom out
+      zoom_in: Zoom in
+      zoom_reset: Reset zoom
+      fit: Fit
+    warnings:
+      one: 1 warning.
+      many: "%{count} warnings."
+      estimate_gap: "%{node} returned %{actual} against an estimate of %{estimated} (%{ratio})."
+    node:
+      costliest: COSTLIEST
+      table: table
+      index: index
+      cost: cost
+      rows: rows
+      self: self
+      slowest: "SLOWEST"
+      est: "est."
+      actual: "actual"
+    tree:
+      node: Node
+      index: Index
+      cost: Cost
+      self_cost: Self cost
+      rows: Rows
+      on_relation: on
+      est_rows: "Est. rows"
+      actual_rows: "Actual rows"
+      time: "Time"
+      loops: "Loops"
+      self_time: "Self time"
+    raw:
+      copy: Copy
+    footer:
+      nodes:
+        one: "%{count} node"
+        many: "%{count} nodes"
+      not_run: query not run
+      analyze_cancelled: "Analyze cancelled"
+      analyze_failed: "Analyze failed"
+      format:
+        json: JSON plan
+        xml: XML plan
+        text: Text plan
+      analyzed: "Analyzed · query was run"
+    inspector:
+      node: "node %{id}"
+      estimate: Estimate
+      reads: Reads
+      details: Details
+      startup_cost: Startup cost
+      total_cost: Total cost
+      self_cost: Self cost
+      rows: Rows
+      relation: Relation
+      index: Index
+      actual: "Actual"
+      rows_per_loop: "Rows per loop"
+      startup_time: "Startup time"
+      total_time: "Total time"
+      self_time: "Self time"
+      loops: "Loops"
+      versus: "Versus estimate"
+      versus_more: "%{ratio} more rows"
+      versus_fewer: "%{ratio} fewer rows"
+      versus_same: "As estimated"
+    loading:
+      running: Planning the query…
+      cancel: Cancel
+      analyzing: "Running the query to measure it…"
+    state:
+      retry: Retry
+      unsupported:
+        title: Query plans are not supported by this driver
+        body: "%{connection} has no plan to show for its commands."
+      multi_statement:
+        title: More than one statement
+      failed:
+        title: Plan failed
+      origin_gone: "The connection this result came from is no longer connected. Reconnect it and run the query again to explain it."
+      origin_database_changed: "The database this result ran on (%{origin}) is no longer the one this connection is using (%{current}). Switch back to %{origin} and explain the query again; a plan taken now would describe the wrong database."
+      editor_database_changed: "The database this editor is on (%{origin}) is no longer the one this connection is using (%{current}). Switch back to %{origin} and explain the query again; a plan taken now would describe the wrong database."
+      analyze_connection_changed: "The editor now points at a different connection than the one this plan was made on. Run Explain again on the new connection before analyzing."
+      analyze_database_changed: "The editor is on a different database than the one this plan was made on. Run Explain again before analyzing."
+      analyze_query_running: "A query is still running in this editor. Wait for it to finish or cancel it, then run analyze."
+      cancelled:
+        title: Plan cancelled
+    explain:
+      unavailable: "%{connection} does not provide query plans"
+    tooltip:
+      diagram_body: "The plan as a graph: one box per step, read from the left and ending in the final result."
+      tree_body: "The plan as an indented list, with the numbers in columns."
+      raw_body: The plan exactly as the engine returned it.
+      totals_title: Plan totals
+      totals_body: "Total cost of the whole plan, in planner units, and the rows it expects to return."
+      cost_title: Estimated cost
+      cost_body: "In the planner's own units, children included. Compare it only inside this plan."
+      startup_cost_title: Startup cost
+      startup_cost_body: Estimated cost before the first row can be returned.
+      self_cost_title: Self cost
+      self_cost_node_body: "Share of the plan total spent in this node alone, without its children."
+      self_cost_column_body: "Node cost minus its children, as a share of the plan total. The bar shows the same share."
+      rows_title: Estimated rows
+      rows_body: Rows this step passes to the next one. A thicker line means more rows.
+      costliest_title: Costliest
+      costliest_body: The node with the highest self cost in this plan.
+      index_title: Index
+      index_body: The index this step uses to find rows.
+      relation_title: Relation
+      relation_body: The table or view this step reads.
+      condition_body: "The condition that best explains this step, as the engine reports it."
+      estimate_body: "Plans the query without running it."
+      analyze_body: "Runs the query and measures real time and rows. Estimate only plans it."
+      totals_analyzed_body: "Planning is the time spent building the plan. Execution is the time spent running it. Both are measured on the server."
+      edge_actual_title: "Actual rows"
+      edge_actual_body: "Rows this step passed to the next one, over all its runs. A thicker line means more rows."
+      gap_title: "Rows off the estimate"
+      gap_body: "%{actual} came back against an estimate of %{estimated}, the largest gap in this plan."
+      slowest_title: "Slowest"
+      slowest_body: "The node with the highest self time in this plan."
+      actual_rows_title: "Actual rows"
+      actual_rows_body: "Rows this step returned for each run of it, to compare with the estimate beside it."
+      time_title: "Time"
+      time_body: "Time spent in this step and its children, added up over all its runs."
+      self_time_title: "Self time"
+      self_time_body: "Time spent in this node alone, without its children, as a share of the execution time. The bar shows the same share."
+      loops_title: "Loops"
+      loops_body: "How many times the engine ran this step. Time is the total across loops; rows are per loop, like the estimate."
   code:
     gutter:
       run_statement: Run this statement
@@ -1406,11 +1579,12 @@ document:
       refresh: Refresh
       cancel: Cancel
       run: Run
-      last_run: "last run %{seconds} s"
       read_only: Read-only
       saved: Saved
       save: Save
+      format: Format
       formatter_unavailable: Formatter unavailable
+      go_to_query_error: Go to query error
       query_history: Query history
       explain_query: Explain query
       explain_tooltip: Show the plan of the selection or the statement under the cursor, without running it
@@ -1426,6 +1600,31 @@ document:
       show_results: "Show results"
       results_right: "Show results on the right"
       results_bottom: "Show results below"
+    completion_kind:
+      table: "table"
+      view: "view"
+      schema: "schema"
+      column: "column"
+      alias: "alias"
+      keyword: "keyword"
+      cte: "cte"
+      snippet: "snippet"
+    snippets:
+      picker:
+        title: "Insert snippet"
+        search_placeholder: "Search %{language} snippets"
+        builtin: "Built-in"
+        no_match: "No snippets match “%{query}”"
+        empty: "No %{language} snippets yet"
+        empty_hint: "Snippets belong to one query language and only appear in editors of that language. Add yours in Settings › Snippets."
+        count_one: "1 snippet"
+        count_many: "%{count} snippets"
+        hint_insert: "Enter Insert"
+        hint_close: "Esc Close"
+        load_error: "Could not load the snippets"
+        invalid_body: "The snippet “%{prefix}” has an invalid body and was not inserted"
+    layout:
+      split_save_failed: "Could not save the editor and results split: %{error}"
     vim:
       normal: "NORMAL"
       insert: "INSERT"
@@ -1579,6 +1778,7 @@ document:
       task:
         run_script: "Run %{name} script"
       copy_error: Copy error
+      go_to_error: Go to error
       result_tab_title: "Result %{index}"
       count_rows_failed: Could not count the rows of the query
       next_rows_failed: "Could not load more rows of the query"
@@ -1764,7 +1964,7 @@ document:
         copy_as_json: "Copy as JSON"
         copy_as_sql_in_list: "Copy as SQL IN list"
         copy_as_insert_statements: "Copy as INSERT statements"
-        copy_as_markdown: "Copy as Markdown table"
+        copy_as_markdown: Copy as Markdown
         copy_column_name: Copy column name
         view_document: View document
         add_document: Add document
@@ -1791,6 +1991,7 @@ document:
         duplicate_row: Duplicate row
         delete_row: Delete row
         chart_this_query: Chart this query
+        explain_this_query: Explain this query
       submenu:
         copy_query:
           sql: Copy as SQL
@@ -4413,6 +4614,9 @@ form:
     detached_hook_cleanup_failed: "Failed to release detached test hook tasks for profile '%{profile_name}' (%{profile_id}); scoped task IDs [%{task_ids}]: %{error}"
     aws_credentials_missing: "AWS credentials for profile '%{name}' could not be resolved. Add the credentials to ~/.aws/credentials (or use environment variables / IAM role) and retry. DBFlux does not store AWS access keys — credentials are read directly by the AWS SDK."
     pipeline_stage_failed: "Pipeline stage '%{stage}': %{source}"
+  task:
+    test_connection: "Test connection — %{name}"
+    test_connection_point_of_no_return: "The connection attempt is already in progress and can no longer be interrupted."
 hooks:
   kind:
     lua: "Lua"
@@ -4734,6 +4938,12 @@ palette:
       name: "Add external scripts folder…"
     toggle_comment:
       name: Toggle line comment
+    format_query:
+      name: Format query
+    insert_snippet:
+      name: "Insert snippet"
+    go_to_query_error:
+      name: Go to query error
     open_history:
       name: Open query history
     cancel_query:
@@ -4750,6 +4960,8 @@ palette:
       name: Move tab right
     export_results:
       name: Export results
+    results_copy_as_markdown:
+      name: Copy as Markdown
     open_connection_manager:
       name: Open connection manager
     disconnect:
@@ -4872,9 +5084,16 @@ settings:
       milliseconds: "ms"
     header:
       title: General
-      subtitle: "Appearance, startup, refresh and the safety net for dangerous statements."
+      subtitle: "Startup, refresh and the safety net for dangerous statements."
     appearance:
-      group: Appearance
+      subtitle: "Theme, accent color, density, language, fonts and scrollbars."
+      accent:
+        label: "Accent color"
+        dark: "Dark"
+        light: "Light"
+        reset: "Reset"
+        error: "Use a color as #RRGGBB."
+        help: "Primary buttons, checked boxes, the progress bar, the text cursor, the selection, the focus ring and selected rows. Syntax colors keep their own."
     startup:
       group: "Startup and session"
     refresh:
@@ -5057,6 +5276,9 @@ settings:
         "8s": "8 seconds"
         "15s": "15 seconds"
         never: "Keep until dismissed"
+    mcp_approval_notifications:
+      label: "Notify when an MCP agent requests approval"
+      hint: "Shows a desktop notification, or a toast when DBFlux is focused."
     share_stable_db:
       label: Use the stable database
       error: Failed to update the shared-database setting
@@ -5183,6 +5405,9 @@ settings:
       open_script_file: Open script file…
       add_external_scripts_folder: "Add external scripts folder…"
       toggle_comment: Toggle line comment
+      format_query: Format query
+      insert_snippet: "Insert snippet"
+      go_to_query_error: Go to query error
       export_results: Export results
       clear_filter: Clear filter
       search_filter_history: Search filter history
@@ -5200,6 +5425,7 @@ settings:
       results_duplicate_row: Duplicate row
       results_copy_row: Copy row
       results_copy_cell: Copy cell
+      results_copy_as_markdown: Copy as Markdown
       toggle_record_view: Toggle record view
       cycle_document_view: Cycle tree / table / JSON
       cycle_result_view: "Cycle result view"
@@ -5585,6 +5811,9 @@ settings:
       get_pending_execution:
         name: Get Pending
         description: Retrieve details of a specific pending execution
+      wait_for_approval:
+        name: Wait for Approval
+        description: Wait until a pending execution is approved, rejected or expires
       query_audit_logs:
         name: Query Audit Logs
         description: Search and filter the audit trail
@@ -5781,6 +6010,8 @@ settings:
       timeout_invalid: Timeout must be a valid number (milliseconds)
       duplicate_socket_id: "A service with socket ID '%{id}' already exists"
       save_failed: "Failed to save RPC service config: %{error}"
+      load_failed: "Could not read the saved RPC services: %{error}"
+      save_blocked: "RPC services were not saved because the saved list could not be read. Restart DBFlux and try again."
     toast:
       saved: RPC service saved. Restart required to apply changes.
       deleted: RPC service deleted. Restart required to apply changes.
@@ -5940,6 +6171,58 @@ settings:
       save_failed_copy: "Failed to save: %{error}"
     toast:
       saved: Audit settings saved.
+  snippets:
+    header:
+      title: "Snippets"
+      subtitle: "Templates you insert into the query editor by prefix or from the snippet picker. Each snippet belongs to one query language."
+    list:
+      new: "New snippet"
+      empty: "No snippets yet"
+      builtin: "Built-in"
+    empty:
+      title: "No snippets yet"
+      hint: "Create one to insert it from the completion menu or the snippet picker."
+    form:
+      group:
+        snippet: "Snippet"
+        body: "Body"
+      name: "Name"
+      name_placeholder: "Snippet name"
+      prefix: "Prefix"
+      prefix_placeholder: "prefix"
+      prefix_hint: "Type it in the editor to see the snippet in the completion menu"
+      language: "Language"
+      language_hint: "Snippets only appear in editors of this language"
+      body: "Body"
+      body_hint: "Use $1, $2… for fields, ${1:default} for a field with a default, and $0 for where the cursor ends. Repeating a number mirrors that field."
+    language:
+      sql: "SQL"
+    action:
+      save: "Save"
+      update: "Update"
+      delete: "Delete"
+      cancel: "Cancel"
+    delete:
+      title: "Delete snippet"
+      message: "Are you sure you want to delete snippet \"%{name}\"?"
+    validation:
+      name_required: "Name is required"
+      prefix_required: "Prefix is required"
+      body_required: "Body is required"
+      duplicate_prefix: "Another %{language} snippet already uses the prefix %{prefix}"
+      parse:
+        unclosed_placeholder: "Unclosed placeholder at line %{line}, column %{column}: %{excerpt}"
+        nested_placeholder: "Nested placeholder at line %{line}, column %{column}: %{excerpt}"
+        unsupported_choice: "Choices are not supported at line %{line}, column %{column}: %{excerpt}"
+        unsupported_variable: "Variables are not supported at line %{line}, column %{column}: %{excerpt}"
+        invalid_placeholder: "Invalid placeholder at line %{line}, column %{column}: %{excerpt}"
+    toast:
+      saved: "Snippet saved"
+      deleted: "Snippet deleted"
+    error:
+      save: "Could not save the snippet"
+      delete: "Could not delete the snippet"
+      load: "Could not load the snippets"
   reset:
     title: "Reset"
     subtitle: "Clear what DBFlux remembers, one kind at a time."
@@ -6013,7 +6296,9 @@ settings:
     search_placeholder: "Search settings"
     general_group: General
     general: General
+    appearance: Appearance
     keybindings: Keybindings
+    snippets: "Snippets"
     updates: Updates & privacy
     audit: Audit
     reset: "Reset"
@@ -6119,6 +6404,9 @@ sidebar:
     copy_path: Copy path
     copy_column_name: Copy column name
     copy_field_name: Copy field name
+    copy_table_name: Copy table name
+    copy_view_name: Copy view name
+    copy_collection_name: Copy collection name
     schema_diff_unsupported: Schema diff is only available for relational connections.
     new_dashboard: New dashboard…
     import_dashboard: Import dashboard from JSON…
@@ -6195,6 +6483,14 @@ sidebar:
         opening_access: "Pipeline: Opening access (%{method})"
         connecting: "Pipeline: Connecting driver (%{driver})"
         fetching_schema: "Pipeline: Fetching schema"
+      step:
+        pre_connect_hooks: "Pre-connect hooks"
+        authenticating: "Authenticating via %{provider}"
+        resolving_values: "Resolving values"
+        opening_access: "Opening tunnel"
+        connecting: "Connecting driver"
+        fetching_schema: "Fetching schema"
+        post_connect_hooks: "Post-connect hooks"
     listing_secret_paths: "Listing secret paths: %{name}"
   toast:
     edit_reconnect_updated: "'%{name}' updated"
@@ -6206,6 +6502,8 @@ sidebar:
     startup_needs_passwords: "%{names} were not connected on startup because their passwords are not saved. Connect to each one to enter it."
     startup_needs_passphrase: "'%{name}' was not connected on startup because its SSH tunnel needs a passphrase that is not saved. Connect to enter it."
     operation_started_elsewhere: Operation started by another thread
+    drop_target_busy: "Another operation on this database is still running. Wait for it to finish before dropping."
+    background_task_limit: Too many background tasks running, please wait
     connection_cancelled_by_hook: Connection cancelled by hook
     connection_cancelled_by_post_connect_hook: Connection cancelled by post-connect hook
     disconnect_cancelled_by_hook: Disconnect cancelled by hook
@@ -6213,6 +6511,7 @@ sidebar:
     disconnected_hook_error: "Disconnected from %{name}, but %{error}"
     profile_not_found: Profile not found
     schema_drop_cancelled: Schema drop cancelled
+    schema_drop_cancelled_after_release: "The drop of \"%{database}\" was cancelled and nothing was dropped, but DBFlux had already released its connection to it. Select the database in the sidebar to connect again."
     drop_failed: "Failed to drop: %{error}"
     reveal_failed: "Failed to reveal in file manager: %{error}"
     schema_snapshot_failed: "Failed to capture schema snapshot: %{error}"
@@ -6412,6 +6711,7 @@ status_bar:
   ready: "Ready"
   connected_to: "Connected to %{name}"
   tasks_failed: "%{count} failed"
+  tasks_cancelling: "%{count} cancelling"
   background_tasks:
     one: "1 background task"
     many: "%{count} background tasks"
@@ -6445,6 +6745,51 @@ tasks_panel:
   waiting_count: "%{count} waiting"
   clear_queue: "Clear queue (%{count})"
   clear_queue_on: "Clear queue on %{connection} (%{count})"
+  query_cancel_unsupported: "%{driver} does not support cancelling a running command."
+  query_cancel_not_sent: "Could not send the cancel request to %{driver}: %{error}. Try cancelling again."
+  query_cancel_rejected: "%{driver} did not accept the cancel request: %{error}. The query keeps running until it finishes."
+  drop_point_of_no_return: "The DROP reached the dispatch stage and can no longer be cancelled."
+  mutation_point_of_no_return: "Changes are applied without a transaction and can no longer be cancelled."
+  cancelling_count: "%{count} cancelling"
+  cancelling_badge: "Cancelling…"
+  cancelling_reason_query: "Cancel requested. Waiting for the server to confirm the query stopped."
+  cancelling_reason: "Cancel requested. Waiting for the work to confirm it stopped."
+  stage_waiting: "Waiting"
+  stage_not_started: "Not started"
+  stage_cancelled: "Cancelled"
+  stage_failed: "Failed"
+  cancelled_with_stages: "Cancelled with its stages."
+  cancelled_with_stages_stopped: "Cancelled with its stages. %{stage} was stopped; the stages after it did not start."
+  kind_with_database: "%{kind}: %{database}"
+  kind_mcp_tool: "MCP · %{tool}"
+  mcp_client_details: "MCP client: %{client}"
+  mcp_point_of_no_return: "The call already sent its statement and can no longer be cancelled."
+  mcp_cancel_not_tracked: "DBFlux stopped tracking this call, so it cannot cancel it."
+  mcp_execution_failed: "The MCP tool call failed."
+  mcp_execution_failed_after_cancel: "The MCP tool call ended with an error after a cancel was requested."
+  mcp_cancel_already_finished: "The MCP tool call already finished."
+  mcp_execution_lost: "The MCP process stopped reporting this call, so its outcome is unknown."
+  kind:
+    query: "Query"
+    connect: "Connect"
+    disconnect: "Disconnect"
+    switch_database: "Switch database"
+    load_schema: "Load schema"
+    schema_refresh: "Schema refresh"
+    schema_drop: "Drop"
+    export: "Export"
+    import: "Import"
+    migrate: "Migrate"
+    key_scan: "Key scan"
+    key_get: "Key get"
+    key_mutation: "Key mutation"
+    dump_analysis: "Dump analysis"
+    test_connection: "Test connection"
+    mcp: "MCP"
+    hook_pre_connect: "Pre-connect hook"
+    hook_post_connect: "Post-connect hook"
+    hook_pre_disconnect: "Pre-disconnect hook"
+    hook_post_disconnect: "Post-disconnect hook"
 work_queue:
   waiting_for_slot: "Waiting for a free query slot on %{connection}"
   waiting_for_connection_tasks: "Waiting for a free connection-task slot"
@@ -6638,6 +6983,9 @@ notifications:
     title: You are up to date
     message: Approvals, updates and failed tasks show up here. Read items are kept until you clear them.
   approval:
+    alert_title: "Approval requested"
+    alert_body: "%{client} wants to run %{tool} (%{classification}) on %{connection}"
+    alert_body_many: "%{count} MCP requests are waiting for your approval"
     meta: "%{connection} · %{client} · %{waiting}"
     review: Review
   update:

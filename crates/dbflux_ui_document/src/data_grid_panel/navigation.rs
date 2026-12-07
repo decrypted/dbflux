@@ -1057,6 +1057,10 @@ impl DataGridPanel {
                 );
                 true
             }
+            Command::ResultsCopyAsMarkdown => {
+                self.copy_cells_as_markdown(cx);
+                true
+            }
             // The document tree does not drive the grid selection the
             // filter reads; elsewhere the key propagates when the grid has
             // no WHERE filter to add to.

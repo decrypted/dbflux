@@ -95,13 +95,32 @@ enum TokenKind {
 #[derive(Clone, Debug)]
 struct Token {
     kind: TokenKind,
+    /// The uppercased content of a quoted identifier (`"x"`, `` `x` ``, `[x]`).
+    /// String literals and dollar-quoted bodies keep `None`.
+    identifier_text: Option<String>,
 }
 
 impl Token {
+    fn new(kind: TokenKind) -> Self {
+        Self {
+            kind,
+            identifier_text: None,
+        }
+    }
+
     fn word(&self) -> Option<&str> {
         match &self.kind {
             TokenKind::Word(word) => Some(word),
             _ => None,
+        }
+    }
+
+    /// The name this token spells: an unquoted word or a quoted identifier.
+    fn name(&self) -> Option<&str> {
+        match &self.kind {
+            TokenKind::Word(word) => Some(word),
+            TokenKind::Quoted => self.identifier_text.as_deref(),
+            TokenKind::Symbol(_) => None,
         }
     }
 
@@ -115,9 +134,23 @@ impl Token {
 ///
 /// This is a lexical heuristic, not a security boundary on its own. It finds
 /// writes hidden in data-modifying CTEs, `EXPLAIN ANALYZE`, `INTO` clauses,
-/// locking reads, multi-statement batches and calls to the built-in functions
-/// in [`side_effecting_function`]. It cannot see what a user-defined function
-/// does, so a database role without write privileges stays the real boundary.
+/// locking reads and multi-statement batches. Dynamic SQL (`DO`, `EXEC`,
+/// `EXECUTE`, also when hidden in a T-SQL batch without `;`), a bare T-SQL
+/// procedure call (a statement that starts with a name instead of a statement
+/// keyword, such as `xp_cmdshell 'x'` or `master..xp_cmdshell 'x'`), `INSTALL`
+/// / `LOAD`, and statements that write local files or run programs
+/// (`COPY ... TO`, `COPY ... FROM PROGRAM`, `SELECT ... INTO OUTFILE|DUMPFILE`,
+/// `EXPORT DATABASE`, `VACUUM INTO`) are `Admin`. A call to a known
+/// side-effect function escalates any statement kind (`VALUES`,
+/// `INSERT ... SELECT`, `UPDATE ... SET`, ...), also when the function name is
+/// quoted: `SIDE_EFFECT_ADMIN_FUNCTIONS` (`dblink_exec`,
+/// `pg_terminate_backend`, `lo_export`, `load_file`, `load_extension`,
+/// `OPENROWSET`, `OPENQUERY`, `OPENDATASOURCE`, ...) to `Admin`, the
+/// sequence functions `setval` / `nextval` to `Write`, and the further
+/// built-ins in [`side_effecting_function`] to their class. It still cannot see side
+/// effects of functions that are not on those lists, such as user-defined
+/// functions or a function reached through a view. Enforcing read-only
+/// execution at the database is tracked separately.
 pub fn classify_sql_execution(sql: &str) -> ExecutionClassification {
     DIALECT_RULES
         .iter()
@@ -205,6 +238,7 @@ fn begin_is_identifier(previous: Option<&Token>, next: Option<&Token>) -> bool {
     match next {
         Some(Token {
             kind: TokenKind::Symbol(symbol),
+            ..
         }) => *symbol != ';',
         Some(token) => matches!(
             token.word(),
@@ -284,39 +318,243 @@ fn classify_with_rules(sql: &str, rules: &LexRules) -> ExecutionClassification {
     }
 }
 
+/// Functions whose call has an effect outside the result set: they reach other
+/// servers, signal backends, change server configuration or touch server-side
+/// files and large objects.
+const SIDE_EFFECT_ADMIN_FUNCTIONS: &[&str] = &[
+    "DBLINK_EXEC",
+    "DBLINK",
+    "DBLINK_CONNECT",
+    "DBLINK_CONNECT_U",
+    "DBLINK_SEND_QUERY",
+    "PG_TERMINATE_BACKEND",
+    "PG_CANCEL_BACKEND",
+    "PG_RELOAD_CONF",
+    "PG_READ_FILE",
+    "PG_READ_BINARY_FILE",
+    "PG_LS_DIR",
+    "LO_IMPORT",
+    "LO_EXPORT",
+    "LO_UNLINK",
+    "PG_FILE_WRITE",
+    "LOAD_FILE",
+    "LOAD_EXTENSION",
+    "OPENROWSET",
+    "OPENQUERY",
+    "OPENDATASOURCE",
+];
+
+/// Sequence functions that advance or reset server state.
+const SIDE_EFFECT_WRITE_FUNCTIONS: &[&str] = &["SETVAL", "NEXTVAL"];
+
 fn classify_statement(tokens: &[Token]) -> ExecutionClassification {
+    let classification = classify_statement_head(tokens);
+
+    if contains_dynamic_exec(tokens) {
+        classification.max(ExecutionClassification::Admin)
+    } else {
+        classification
+    }
+}
+
+/// `EXEC` / `EXECUTE` run dynamic SQL or a stored procedure, and T-SQL lets
+/// them follow another statement without a `;`.
+fn contains_dynamic_exec(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| {
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous| tokens.get(previous));
+        let is_lone_bracketed_name = previous.is_some_and(|previous| previous.is_symbol('['))
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| next.is_symbol(']'));
+
+        matches!(token.word(), Some("EXEC" | "EXECUTE"))
+            && !previous.is_some_and(|previous| previous.is_symbol('.'))
+            && !is_lone_bracketed_name
+    })
+}
+
+fn classify_statement_head(tokens: &[Token]) -> ExecutionClassification {
     let Some((first, rest)) = skip_leading_symbols(tokens).split_first() else {
         return ExecutionClassification::Write;
     };
 
+    // A head that is not an unquoted word is a quoted name (`[xp_cmdshell] 'x'`)
+    // or a string: T-SQL runs a procedure by its bare name.
     let Some(keyword) = first.word() else {
-        return ExecutionClassification::Write;
+        return ExecutionClassification::Admin.max(function_call_class(tokens));
     };
 
-    match keyword {
-        "EXPLAIN" | "DESC" | "DESCRIBE" => classify_explain(rest),
-        "SHOW" => ExecutionClassification::Metadata,
+    let classification = match keyword {
+        "EXPLAIN" | "DESC" | "DESCRIBE" => return classify_explain(rest),
+        "SHOW" => return ExecutionClassification::Metadata,
         "SELECT" | "WITH" => classify_read_body(rest),
-        "EXEC" | "EXECUTE" => classify_procedure_call(rest),
+        "COPY" if copies_to_or_from_program(rest) || contains_word(rest, "TO") => {
+            ExecutionClassification::Admin
+        }
+        "VACUUM" if contains_word(rest, "INTO") => ExecutionClassification::Admin,
         _ => classify_leading_keyword(keyword),
+    };
+
+    classification.max(function_call_class(tokens))
+}
+
+/// Whether `COPY` reads from or writes to a shell command (`FROM PROGRAM`).
+fn copies_to_or_from_program(tokens: &[Token]) -> bool {
+    tokens
+        .windows(2)
+        .any(|pair| matches!(pair, [from, program] if from.word() == Some("FROM") && program.word() == Some("PROGRAM")))
+}
+
+/// The most restrictive class among the side-effect functions called anywhere
+/// in a statement, quoted names included, or `Metadata` when it calls none.
+fn function_call_class(tokens: &[Token]) -> ExecutionClassification {
+    let mut classification = ExecutionClassification::Metadata;
+    let declared_names = cte_declaration_names(tokens);
+
+    for (index, pair) in tokens.windows(2).enumerate() {
+        let [name, open] = pair else {
+            continue;
+        };
+
+        if declared_names.contains(&index) {
+            continue;
+        }
+
+        let Some(name) = name.name().filter(|_| open.is_symbol('(')) else {
+            continue;
+        };
+
+        if SIDE_EFFECT_ADMIN_FUNCTIONS.contains(&name) {
+            classification = classification.max(ExecutionClassification::Admin);
+        } else if SIDE_EFFECT_WRITE_FUNCTIONS.contains(&name) {
+            classification = classification.max(ExecutionClassification::Write);
+        }
+
+        if let Some(found) = side_effecting_function(name) {
+            classification = classification.max(found);
+        }
+    }
+
+    classification
+}
+
+/// Token indexes of the names a leading `WITH` clause declares, such as
+/// `pg_read_file` in `WITH pg_read_file(value) AS (SELECT 1) ...`. A declared
+/// name followed by a column list is a definition, not a function call. Stops
+/// at the first declaration it cannot read, so an odd shape stays classified
+/// as a call.
+fn cte_declaration_names(tokens: &[Token]) -> Vec<usize> {
+    let mut names = Vec::new();
+    let mut index = tokens
+        .iter()
+        .position(|token| !matches!(token.kind, TokenKind::Symbol(_)))
+        .unwrap_or(tokens.len());
+
+    if tokens.get(index).and_then(Token::word) != Some("WITH") {
+        return names;
+    }
+
+    index += 1;
+
+    if tokens.get(index).and_then(Token::word) == Some("RECURSIVE") {
+        index += 1;
+    }
+
+    loop {
+        if tokens.get(index).and_then(Token::name).is_none() {
+            return names;
+        }
+
+        let name_index = index;
+        index += 1;
+
+        if tokens.get(index).is_some_and(|token| token.is_symbol('(')) {
+            let Some(close) = column_list_end(tokens, index) else {
+                return names;
+            };
+
+            index = close + 1;
+        }
+
+        if tokens.get(index).and_then(Token::word) != Some("AS") {
+            return names;
+        }
+
+        names.push(name_index);
+        index += 1;
+
+        if tokens.get(index).and_then(Token::word) == Some("NOT") {
+            index += 1;
+        }
+
+        if tokens.get(index).and_then(Token::word) == Some("MATERIALIZED") {
+            index += 1;
+        }
+
+        let Some(close) = matching_paren(tokens, index) else {
+            return names;
+        };
+
+        index = close + 1;
+
+        if tokens.get(index).is_some_and(|token| token.is_symbol(',')) {
+            index += 1;
+        } else {
+            return names;
+        }
     }
 }
 
-/// SQL Server's extended procedures (`xp_cmdshell`, `xp_regwrite`, ...) and
-/// its server configuration procedures act on the host or the instance, not
-/// on data.
-fn classify_procedure_call(tokens: &[Token]) -> ExecutionClassification {
-    let procedure = tokens
-        .iter()
-        .take_while(|token| token.word().is_some() || token.is_symbol('.'))
-        .filter_map(Token::word)
-        .last();
+/// Index of the `)` closing a CTE column list that opens at `open`, when the
+/// list holds only names and commas.
+fn column_list_end(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut index = open + 1;
 
-    classify_procedure_name(procedure)
+    loop {
+        let token = tokens.get(index)?;
+
+        if token.is_symbol(')') {
+            return Some(index);
+        }
+
+        if !token.is_symbol(',') && token.name().is_none() {
+            return None;
+        }
+
+        index += 1;
+    }
+}
+
+/// Index of the `)` matching the `(` at `open`, or `None` when `open` is not
+/// an opening parenthesis or it is never closed.
+fn matching_paren(tokens: &[Token], open: usize) -> Option<usize> {
+    if !tokens.get(open)?.is_symbol('(') {
+        return None;
+    }
+
+    let mut depth = 0_usize;
+
+    for (index, token) in tokens.iter().enumerate().skip(open) {
+        if token.is_symbol('(') {
+            depth += 1;
+        } else if token.is_symbol(')') {
+            depth -= 1;
+
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+
+    None
 }
 
 /// The class of a call to the procedure `name`, uppercased and without its
-/// qualifiers; `None` when the name is not plain text.
+/// qualifiers; `None` when the name is not plain text. SQL Server's extended
+/// procedures (`xp_cmdshell`, `xp_regwrite`, ...) and its server
+/// configuration procedures act on the host or the instance, not on data.
 pub(super) fn classify_procedure_name(name: Option<&str>) -> ExecutionClassification {
     match name {
         Some(name)
@@ -430,18 +668,75 @@ fn skip_leading_symbols(tokens: &[Token]) -> &[Token] {
     tokens.get(first_index..).unwrap_or_default()
 }
 
+fn contains_word(tokens: &[Token], expected: &str) -> bool {
+    tokens.iter().any(|token| token.word() == Some(expected))
+}
+
 fn classify_leading_keyword(keyword: &str) -> ExecutionClassification {
     match keyword {
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" => ExecutionClassification::Write,
         "TRUNCATE" | "DROP" | "ALTER" => ExecutionClassification::Destructive,
         "GRANT" | "REVOKE" | "CREATE" | "SET" | "SYSTEM" | "KILL" | "ATTACH" | "OPTIMIZE"
-        | "BACKUP" | "RESTORE" | "UNDROP" | "MOVE" | "INSTALL" | "LOAD" => {
+        | "BACKUP" | "RESTORE" | "UNDROP" | "MOVE" | "DO" | "EXEC" | "EXECUTE" | "EXPORT" => {
             ExecutionClassification::Admin
         }
         "DETACH" | "RENAME" | "EXCHANGE" => ExecutionClassification::Destructive,
-        _ => ExecutionClassification::Write,
+        "INSTALL" | "LOAD" => ExecutionClassification::Admin,
+        keyword if WRITE_STATEMENT_KEYWORDS.contains(&keyword) => ExecutionClassification::Write,
+        // Not a statement keyword: a T-SQL bare procedure name such as
+        // `xp_cmdshell 'x'` or `master..xp_cmdshell 'x'`.
+        _ => ExecutionClassification::Admin,
     }
 }
+
+/// Statement keywords that are not rated above `Write`: transaction control,
+/// session and maintenance statements, and procedural flow. A statement that
+/// starts with any other word is read as a call to a bare procedure name.
+const WRITE_STATEMENT_KEYWORDS: &[&str] = &[
+    "ABORT",
+    "ANALYSE",
+    "ANALYZE",
+    "BEGIN",
+    "CALL",
+    "CHECKPOINT",
+    "CLOSE",
+    "CLUSTER",
+    "COMMENT",
+    "COMMIT",
+    "COPY",
+    "DEALLOCATE",
+    "DECLARE",
+    "DELIMITER",
+    "DISCARD",
+    "END",
+    "FETCH",
+    "GO",
+    "IF",
+    "IMPORT",
+    "LISTEN",
+    "LOCK",
+    "NOTIFY",
+    "PRAGMA",
+    "PREPARE",
+    "PRINT",
+    "RAISERROR",
+    "REFRESH",
+    "REINDEX",
+    "RELEASE",
+    "RESET",
+    "RETURN",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "START",
+    "TABLE",
+    "UNLISTEN",
+    "UPSERT",
+    "USE",
+    "VACUUM",
+    "VALUES",
+    "WAITFOR",
+    "WHILE",
+];
 
 /// `EXPLAIN` only plans a statement, unless `ANALYZE` makes it execute the
 /// statement, in which case the explained statement decides the class.
@@ -535,28 +830,21 @@ fn classify_read_body(tokens: &[Token]) -> ExecutionClassification {
     let mut classification = ExecutionClassification::Read;
 
     for (index, token) in tokens.iter().enumerate() {
-        let previous = index
-            .checked_sub(1)
-            .and_then(|previous| tokens.get(previous));
-        let next = tokens.get(index + 1);
-        let is_function_call = next.is_some_and(|next| next.is_symbol('('));
-
-        // A quoted name can call any function (`"pg_terminate_backend"(1)`)
-        // and its text is not kept, so the call counts as a write.
-        if token.kind == TokenKind::Quoted && is_function_call {
-            classification = classification.max(ExecutionClassification::Write);
-            continue;
-        }
-
         let Some(word) = token.word() else {
             continue;
         };
 
-        // Checked before the qualified-name skip, so `pg_catalog.setval(...)`
-        // counts like `setval(...)`.
-        if is_function_call && let Some(found) = side_effecting_function(word) {
-            classification = classification.max(found);
-            continue;
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous| tokens.get(previous));
+        let next = tokens.get(index + 1);
+
+        if word == "OUTFILE" || word == "DUMPFILE" {
+            let follows_into = previous.is_some_and(|previous| previous.word() == Some("INTO"));
+
+            if follows_into {
+                classification = classification.max(ExecutionClassification::Admin);
+            }
         }
 
         let qualifier = index
@@ -579,10 +867,19 @@ fn classify_read_body(tokens: &[Token]) -> ExecutionClassification {
             continue;
         }
 
+        let is_function_call = next.is_some_and(|next| next.is_symbol('('));
+
         let found = match word {
             "REPLACE" | "INSERT" | "TRUNCATE" if is_function_call => None,
             "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "UPSERT" | "COPY" | "CALL"
-            | "DO" | "LOCK" | "INTO" => Some(ExecutionClassification::Write),
+            | "LOCK" | "INTO" => Some(ExecutionClassification::Write),
+            "DO" if next
+                .and_then(Token::word)
+                .is_some_and(|next| matches!(next, "NOTHING" | "UPDATE")) =>
+            {
+                None
+            }
+            "DO" | "EXEC" | "EXECUTE" | "EXPORT" => Some(ExecutionClassification::Admin),
             "TRUNCATE" | "DROP" | "ALTER" => Some(ExecutionClassification::Destructive),
             "CREATE" | "GRANT" | "REVOKE" => Some(ExecutionClassification::Admin),
             "FOR"
@@ -630,6 +927,15 @@ fn dollar_tag_len(chars: &[(usize, char)], start: usize) -> Option<usize> {
     }
 
     None
+}
+
+fn push_identifier_char(tokens: &mut [Token], character: char) {
+    if let Some(text) = tokens
+        .last_mut()
+        .and_then(|token| token.identifier_text.as_mut())
+    {
+        text.push(character.to_ascii_uppercase());
+    }
 }
 
 /// Splits `sql` into words and symbols outside comments, string literals and
@@ -722,9 +1028,13 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
                     let backslash_escapes = matches!(current, '\'' | '"')
                         && (rules.backslash_escapes || escape_prefixed);
 
-                    tokens.push(Token {
-                        kind: TokenKind::Quoted,
-                    });
+                    let mut token = Token::new(TokenKind::Quoted);
+
+                    if current != '\'' {
+                        token.identifier_text = Some(String::new());
+                    }
+
+                    tokens.push(token);
                     state = ScanState::Quoted {
                         close,
                         backslash_escapes,
@@ -738,9 +1048,7 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
                     && !previous_is_identifier
                     && let Some(tag_len) = dollar_tag_len(&chars, index)
                 {
-                    tokens.push(Token {
-                        kind: TokenKind::Quoted,
-                    });
+                    tokens.push(Token::new(TokenKind::Quoted));
                     state = ScanState::DollarQuoted {
                         tag_start: index,
                         tag_len,
@@ -761,15 +1069,11 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
                         index += 1;
                     }
 
-                    tokens.push(Token {
-                        kind: TokenKind::Word(word),
-                    });
+                    tokens.push(Token::new(TokenKind::Word(word)));
                     continue;
                 }
 
-                tokens.push(Token {
-                    kind: TokenKind::Symbol(current),
-                });
+                tokens.push(Token::new(TokenKind::Symbol(current)));
                 index += 1;
             }
 
@@ -810,11 +1114,14 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
 
                 if current == close {
                     if next == Some(close) {
+                        push_identifier_char(&mut tokens, close);
                         index += 2;
                         continue;
                     }
 
                     state = ScanState::Normal;
+                } else {
+                    push_identifier_char(&mut tokens, current);
                 }
 
                 index += 1;
@@ -838,613 +1145,4 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
 }
 
 #[cfg(test)]
-mod tests {
-    use dbflux_policy::ExecutionClassification;
-
-    use crate::QueryLanguage;
-
-    use super::{
-        classify_query_for_governance, classify_sql_execution, contains_compound_block,
-        is_safe_read_query,
-    };
-
-    /// A dialect that ends a line comment at `\r` reads what follows as code, so
-    /// a statement cannot hide behind one.
-    #[test]
-    fn a_carriage_return_ends_a_line_comment() {
-        assert_eq!(
-            classify_sql_execution("SELECT 1 -- c\r; DELETE FROM t"),
-            ExecutionClassification::Write
-        );
-        assert_eq!(
-            classify_sql_execution("SELECT 1 -- c\rDELETE FROM t"),
-            ExecutionClassification::Write
-        );
-        assert_eq!(
-            classify_sql_execution("SELECT 1 -- DELETE FROM t"),
-            ExecutionClassification::Read
-        );
-    }
-
-    /// The first keyword is all the shared heuristic has for these, and other
-    /// dialects need it to stay that way.
-    #[test]
-    fn the_shared_rating_of_an_explain_is_untouched_by_the_tsql_one() {
-        assert_eq!(
-            classify_sql_execution("EXPLAIN DELETE FROM t"),
-            ExecutionClassification::Metadata
-        );
-        assert_eq!(
-            classify_query_for_governance(&QueryLanguage::Sql, "EXPLAIN DELETE FROM t", None),
-            ExecutionClassification::Metadata
-        );
-    }
-
-    #[test]
-    fn allows_basic_read_queries() {
-        assert!(is_safe_read_query("SELECT * FROM users"));
-        assert!(is_safe_read_query(
-            "with cte as (select 1) select * from cte"
-        ));
-        assert!(is_safe_read_query("SHOW TABLES"));
-        assert!(is_safe_read_query("DESC users"));
-    }
-
-    #[test]
-    fn rejects_write_queries() {
-        assert!(!is_safe_read_query("INSERT INTO users VALUES (1)"));
-        assert!(!is_safe_read_query("UPDATE users SET name = 'a'"));
-        assert!(!is_safe_read_query("DELETE FROM users"));
-        assert!(!is_safe_read_query("DROP TABLE users"));
-    }
-
-    #[test]
-    fn rejects_multiple_statements() {
-        assert!(!is_safe_read_query("SELECT 1; DROP TABLE users"));
-        assert!(!is_safe_read_query("SELECT 1; SELECT 2"));
-    }
-
-    #[test]
-    fn allows_single_statement_with_trailing_semicolon() {
-        assert!(is_safe_read_query("SELECT 1;"));
-        assert!(is_safe_read_query("-- comment\nSELECT 1;"));
-    }
-
-    #[test]
-    fn strips_comments_before_keyword_detection() {
-        assert!(is_safe_read_query("-- hello\nSELECT * FROM users"));
-        assert!(is_safe_read_query("/* hello */ SELECT * FROM users"));
-        assert!(!is_safe_read_query("/* hello */ DELETE FROM users"));
-    }
-
-    #[test]
-    fn sql_classification_maps_read_write_and_destructive_classes() {
-        assert_eq!(
-            classify_sql_execution("SELECT * FROM users"),
-            ExecutionClassification::Read
-        );
-        assert_eq!(
-            classify_sql_execution("EXPLAIN SELECT * FROM users"),
-            ExecutionClassification::Metadata
-        );
-        assert_eq!(
-            classify_sql_execution("UPDATE users SET active = true"),
-            ExecutionClassification::Write
-        );
-        assert_eq!(
-            classify_sql_execution("DROP TABLE users"),
-            ExecutionClassification::Destructive
-        );
-    }
-
-    #[test]
-    fn ambiguous_query_escalates_conservatively() {
-        assert_eq!(
-            classify_query_for_governance(&QueryLanguage::Sql, "VACUUM users", None),
-            ExecutionClassification::Write
-        );
-    }
-
-    #[test]
-    fn language_service_delegation_overrides_the_conservative_default() {
-        use super::super::language_service::{
-            DangerousQueryKind, LanguageService, ValidationResult,
-        };
-
-        struct FakeService;
-
-        impl LanguageService for FakeService {
-            fn validate(&self, _query: &str) -> ValidationResult {
-                ValidationResult::Valid
-            }
-
-            fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
-                None
-            }
-
-            fn classify_execution(&self, _query: &str) -> Option<ExecutionClassification> {
-                Some(ExecutionClassification::Destructive)
-            }
-        }
-
-        let service = FakeService;
-
-        assert_eq!(
-            classify_query_for_governance(
-                &QueryLanguage::InfluxQuery,
-                "DROP DATABASE x",
-                Some(&service)
-            ),
-            ExecutionClassification::Destructive
-        );
-
-        assert_eq!(
-            classify_query_for_governance(&QueryLanguage::InfluxQuery, "DROP DATABASE x", None),
-            ExecutionClassification::Write
-        );
-    }
-
-    fn assert_classified(queries: &[&str], expected: ExecutionClassification) {
-        for query in queries {
-            assert_eq!(
-                classify_sql_execution(query),
-                expected,
-                "unexpected classification for: {query}"
-            );
-            assert!(
-                !is_safe_read_query(query),
-                "must not be a safe read: {query}"
-            );
-        }
-    }
-
-    fn assert_safe_reads(queries: &[&str]) {
-        for query in queries {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Read,
-                "unexpected classification for: {query}"
-            );
-            assert!(is_safe_read_query(query), "must be a safe read: {query}");
-        }
-    }
-
-    #[test]
-    fn data_modifying_statements_inside_a_cte_are_writes() {
-        assert_classified(
-            &[
-                "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d",
-                "with i as (insert into t (id) values (1) returning id) select id from i",
-                "WITH u AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM u",
-                "WITH m AS (MERGE INTO t USING s ON t.id = s.id \
-                 WHEN MATCHED THEN DELETE RETURNING *) SELECT * FROM m",
-                "WITH x AS (SELECT 1) , d AS (DELETE FROM t RETURNING 1) SELECT * FROM x",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn explain_analyze_is_classified_by_the_explained_statement() {
-        assert_classified(
-            &[
-                "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
-                "explain analyse update t set a = 1",
-                "EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)",
-                "EXPLAIN (ANALYZE true, BUFFERS) DELETE FROM t",
-                "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t",
-                "EXPLAIN ANALYZE VERBOSE WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
-                "EXPLAIN ANALYZE FORMAT=TREE UPDATE t SET a = 1",
-                "DESCRIBE ANALYZE UPDATE t SET a = 1",
-                "EXPLAIN ANALYZE EXPLAIN ANALYZE SELECT 1",
-                // PostgreSQL accepts a quoted identifier as an option name.
-                "EXPLAIN (\"analyze\") DELETE FROM t",
-                "EXPLAIN (FORMAT JSON, \"analyze\" true) DELETE FROM t",
-                "EXPLAIN ANALYZE (EXPLAIN ANALYZE (SELECT 1))",
-                "EXPLAIN (ANALYZE) (EXPLAIN (ANALYZE) SELECT 1)",
-            ],
-            ExecutionClassification::Write,
-        );
-
-        assert_eq!(
-            classify_sql_execution("EXPLAIN ANALYZE SELECT * FROM t"),
-            ExecutionClassification::Read
-        );
-        assert!(is_safe_read_query("EXPLAIN ANALYZE SELECT * FROM t"));
-    }
-
-    #[test]
-    fn deeply_nested_explain_analyze_is_refused_without_deep_recursion() {
-        let query = "EXPLAIN ANALYZE (".repeat(50_000);
-
-        assert_eq!(
-            classify_sql_execution(&query),
-            ExecutionClassification::Write
-        );
-    }
-
-    #[test]
-    fn explain_without_analyze_stays_metadata() {
-        for query in [
-            "EXPLAIN DELETE FROM t WHERE id = 1",
-            "EXPLAIN (FORMAT JSON) SELECT * FROM t",
-            "EXPLAIN SELECT analyze FROM t",
-            "EXPLAIN QUERY PLAN SELECT * FROM t",
-            "DESC users",
-        ] {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Metadata,
-                "unexpected classification for: {query}"
-            );
-            assert!(is_safe_read_query(query), "must be a safe read: {query}");
-        }
-    }
-
-    #[test]
-    fn select_into_is_a_write() {
-        assert_classified(
-            &[
-                "SELECT * INTO new_table FROM t",
-                "SELECT * INTO #tmp FROM t",
-                "SELECT a, b INTO OUTFILE '/tmp/out.csv' FROM t",
-                "SELECT a FROM t INTO DUMPFILE '/tmp/out.bin'",
-                // `1.` is a numeric literal, not a qualifier.
-                "SELECT 1. INTO t2",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn locking_reads_are_writes() {
-        assert_classified(
-            &[
-                "SELECT * FROM t WHERE id = 1 FOR UPDATE",
-                "SELECT * FROM t FOR UPDATE SKIP LOCKED",
-                "SELECT * FROM t FOR SHARE",
-                "SELECT * FROM t FOR NO KEY UPDATE",
-                "SELECT * FROM t FOR KEY SHARE NOWAIT",
-                "SELECT * FROM t LOCK IN SHARE MODE",
-                "SELECT * FROM t WHERE id = 1. FOR SHARE",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn every_statement_of_a_batch_is_classified() {
-        assert_eq!(
-            classify_sql_execution("SELECT 1; DROP TABLE users"),
-            ExecutionClassification::Destructive
-        );
-        assert_eq!(
-            classify_sql_execution("SHOW TABLES; DELETE FROM users"),
-            ExecutionClassification::Write
-        );
-        assert_eq!(
-            classify_sql_execution("EXPLAIN SELECT 1; DELETE FROM users"),
-            ExecutionClassification::Write
-        );
-        assert_eq!(
-            classify_sql_execution("SELECT 1; SELECT 2"),
-            ExecutionClassification::Write
-        );
-    }
-
-    #[test]
-    fn writes_hidden_by_dialect_specific_lexing_are_detected() {
-        assert_classified(
-            &[
-                // MySQL executes the body of a `/*! ... */` comment.
-                "SELECT a FROM t /*!50000 INTO OUTFILE '/tmp/x' */",
-                // MariaDB also executes the body of `/*M! ... */`.
-                "SELECT a FROM t /*M!100000 INTO OUTFILE '/tmp/x' */",
-                "SELECT a FROM t /*M! INTO OUTFILE '/tmp/x' */",
-                // MySQL reads `\'` as an escaped quote, so the string closes early.
-                r"SELECT 'a\'' , b INTO OUTFILE '/tmp/x' FROM t",
-                // PostgreSQL block comments nest.
-                "SELECT 1 /* /* */ ' */ , 2 INTO t2 FROM t -- '",
-                // MySQL needs whitespace after `--` to start a comment.
-                "SELECT 1--1 INTO OUTFILE '/tmp/x'",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn compound_blocks_are_told_apart_from_transactions() {
-        let procedure = "CREATE PROCEDURE purge_logs()\nBEGIN\n  DELETE FROM logs WHERE id < 10;\n  INSERT INTO audit (action) VALUES ('purge');\nEND;";
-        assert!(contains_compound_block(procedure));
-        assert!(contains_compound_block(
-            "BEGIN TRY\n  SELECT 1;\nEND TRY\nBEGIN CATCH\n  SELECT 2;\nEND CATCH;"
-        ));
-        assert!(contains_compound_block("BEGIN NOT ATOMIC SELECT 1; END;"));
-
-        for transaction in [
-            "BEGIN; SELECT 1; COMMIT;",
-            "BEGIN",
-            "BEGIN TRANSACTION; SELECT 1; COMMIT;",
-            "BEGIN TRAN; SELECT 1; COMMIT TRAN;",
-            "BEGIN WORK; SELECT 1; COMMIT;",
-            "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1; COMMIT;",
-            "BEGIN IMMEDIATE; SELECT 1; COMMIT;",
-        ] {
-            assert!(!contains_compound_block(transaction), "{transaction}");
-        }
-
-        assert!(!contains_compound_block(
-            "DO $$ BEGIN PERFORM 1; END $$; SELECT 1;"
-        ));
-        assert!(!contains_compound_block("SELECT 'BEGIN x'; SELECT 1;"));
-        assert!(contains_compound_block(
-            "CREATE PROCEDURE p AS BEGIN SELECT 1; SELECT 2; END;"
-        ));
-        assert!(contains_compound_block(
-            "IF @x = 1 BEGIN SELECT 1; SELECT 2; END"
-        ));
-
-        for identifier in [
-            "SELECT begin FROM t; SELECT 2;",
-            "SELECT t.begin, x FROM t; SELECT 2;",
-            "UPDATE t SET begin = 1 WHERE begin > 0; SELECT 2;",
-            "SELECT * FROM t ORDER BY begin DESC; SELECT 2;",
-            "SELECT begin AS started FROM t; SELECT 2;",
-        ] {
-            assert!(!contains_compound_block(identifier), "{identifier}");
-        }
-        assert!(!contains_compound_block("-- BEGIN x\nSELECT 1; SELECT 2;"));
-    }
-
-    #[test]
-    fn keywords_in_names_literals_and_comments_do_not_reclassify_reads() {
-        assert_safe_reads(&[
-            "SELECT updated_at, deleted, insert_count, created_by FROM t",
-            "SELECT * FROM t WHERE status = 'DELETE'",
-            "SELECT * FROM t WHERE note = 'drop it; insert into x'",
-            "SELECT \"update\", \"delete\" FROM \"insert\"",
-            "SELECT `update`, `into` FROM `delete`",
-            "SELECT [update] FROM [dbo].[delete]",
-            "SELECT t.update, t.into FROM t",
-            "SELECT 1 -- DELETE FROM t",
-            "SELECT /* DROP TABLE t */ 1",
-            "SELECT $$DELETE FROM t$$ AS body",
-            "SELECT $body$DELETE$body$ AS a, $$DROP$$ AS b",
-            "SELECT REPLACE(name, 'a', 'b'), TRUNCATE(price, 2) FROM t",
-            "SELECT * FROM t FOR SYSTEM_TIME AS OF '2020-01-01'",
-            "SELECT * FROM t FOR JSON PATH",
-            r"SELECT 'it''s' AS a, E'don\'t' AS b FROM t",
-            "WITH recent AS (SELECT * FROM t WHERE updated_at > now()) SELECT * FROM recent",
-            "(SELECT 1) UNION (SELECT 2)",
-        ]);
-    }
-
-    #[test]
-    fn database_administration_queries_require_admin_governance() {
-        for query in [
-            "SYSTEM SHUTDOWN",
-            "KILL QUERY WHERE query_id = 'abc'",
-            "OPTIMIZE TABLE events FINAL",
-            "ATTACH TABLE events",
-            "UNDROP TABLE events",
-            "MOVE USER alice TO another_access_storage",
-            "BACKUP DATABASE analytics TO Disk('backups', 'analytics.zip')",
-            "RESTORE DATABASE analytics FROM Disk('backups', 'analytics.zip')",
-        ] {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Admin,
-                "query must require admin governance: {query}"
-            );
-        }
-    }
-
-    #[test]
-    fn disruptive_administration_queries_require_destructive_governance() {
-        for query in [
-            "DETACH TABLE events",
-            "RENAME TABLE old TO new",
-            "EXCHANGE TABLES old AND new",
-        ] {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Destructive,
-                "query must require destructive governance: {query}"
-            );
-        }
-    }
-
-    #[test]
-    fn side_effecting_functions_are_not_reads() {
-        let cases = [
-            // PostgreSQL
-            (
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT pg_cancel_backend(42)",
-                ExecutionClassification::Admin,
-            ),
-            ("SELECT pg_reload_conf()", ExecutionClassification::Admin),
-            (
-                "SELECT set_config('search_path', 'x', false)",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT pg_read_file('/etc/passwd')",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT pg_read_binary_file('pg_hba.conf')",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT * FROM pg_ls_dir('.')",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT pg_stat_file('postgresql.conf')",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT lo_import('/etc/passwd')",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT lo_export(16409, '/tmp/out')",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT pg_drop_replication_slot('s')",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT nextval('users_id_seq')",
-                ExecutionClassification::Write,
-            ),
-            (
-                "SELECT setval('users_id_seq', 1)",
-                ExecutionClassification::Write,
-            ),
-            (
-                "SELECT dblink_exec('dbname=x', 'DELETE FROM t')",
-                ExecutionClassification::Write,
-            ),
-            (
-                "SELECT * FROM dblink('dbname=x', 'DELETE FROM t RETURNING 1') AS t(x int)",
-                ExecutionClassification::Write,
-            ),
-            ("SELECT pg_advisory_lock(1)", ExecutionClassification::Write),
-            (
-                "SELECT pg_notify('channel', 'payload')",
-                ExecutionClassification::Write,
-            ),
-            ("SELECT lo_unlink(16409)", ExecutionClassification::Write),
-            (
-                "SELECT query_to_xml('DELETE FROM t RETURNING *', true, false, '')",
-                ExecutionClassification::Write,
-            ),
-            // Schema-qualified, mixed case and inside other expressions.
-            (
-                "SELECT pg_catalog.setval('s', 1)",
-                ExecutionClassification::Write,
-            ),
-            (
-                "select Pg_Catalog.PG_TERMINATE_BACKEND(1)",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT coalesce(nextval('s'), 0)",
-                ExecutionClassification::Write,
-            ),
-            (
-                "WITH x AS (SELECT setval('s', 1)) SELECT * FROM x",
-                ExecutionClassification::Write,
-            ),
-            (
-                "EXPLAIN ANALYZE SELECT nextval('s')",
-                ExecutionClassification::Write,
-            ),
-            // A quoted name can call anything.
-            (
-                "SELECT \"pg_terminate_backend\"(1)",
-                ExecutionClassification::Write,
-            ),
-            ("SELECT `get_lock`('a', 1)", ExecutionClassification::Write),
-            // MySQL / MariaDB
-            (
-                "SELECT GET_LOCK('deploy', 10)",
-                ExecutionClassification::Write,
-            ),
-            ("SELECT RELEASE_ALL_LOCKS()", ExecutionClassification::Write),
-            (
-                "SELECT LOAD_FILE('/etc/passwd')",
-                ExecutionClassification::Admin,
-            ),
-            ("SELECT sys_exec('id')", ExecutionClassification::Admin),
-            // SQLite / DuckDB
-            (
-                "SELECT load_extension('/tmp/evil.so')",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT writefile('/tmp/x', 'data')",
-                ExecutionClassification::Admin,
-            ),
-            ("INSTALL httpfs", ExecutionClassification::Admin),
-            ("LOAD httpfs", ExecutionClassification::Admin),
-            // SQL Server
-            ("EXEC xp_cmdshell 'whoami'", ExecutionClassification::Admin),
-            (
-                "EXECUTE master.dbo.xp_regwrite 'HKEY_LOCAL_MACHINE', 'k', 'v', 'REG_SZ', 'x'",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "EXEC sp_configure 'xp_cmdshell', 1",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT * FROM OPENROWSET(BULK 'C:\\secret.txt', SINGLE_CLOB) AS x",
-                ExecutionClassification::Admin,
-            ),
-            (
-                "SELECT * FROM OPENQUERY(linked, 'DELETE FROM t')",
-                ExecutionClassification::Write,
-            ),
-        ];
-
-        for (query, expected) in cases {
-            assert_eq!(
-                classify_sql_execution(query),
-                expected,
-                "unexpected class for: {query}"
-            );
-            assert!(
-                !is_safe_read_query(query),
-                "must not pass as a read: {query}"
-            );
-        }
-    }
-
-    #[test]
-    fn plain_functions_and_function_like_names_stay_reads() {
-        for query in [
-            "SELECT count(*), lower(name) FROM users",
-            "SELECT pg_sleep(0.1)",
-            "SELECT nextval FROM sequences_report",
-            "SELECT s.setval FROM s",
-            "WITH cte(a) AS (SELECT 1) SELECT * FROM cte",
-            "SELECT 'pg_terminate_backend(1)'",
-            "SELECT pg_size_pretty(pg_database_size(current_database()))",
-            "SELECT * FROM pg_stat_activity",
-        ] {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Read,
-                "must stay a read: {query}"
-            );
-        }
-    }
-
-    #[test]
-    fn explain_analyze_of_a_write_is_classified_by_the_explained_statement() {
-        for query in [
-            "EXPLAIN ANALYZE DELETE FROM t",
-            "EXPLAIN (ANALYZE) UPDATE t SET a = 1",
-            "EXPLAIN (FORMAT JSON) ANALYZE DELETE FROM t",
-            "EXPLAIN ANALYZE FORMAT=JSON DELETE FROM t",
-            "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/x'",
-            "EXPLAIN QUERY PLAN SELECT 1; DELETE FROM t",
-            "EXPLAIN EXPLAIN ANALYZE DELETE FROM t",
-        ] {
-            assert!(
-                !matches!(
-                    classify_sql_execution(query),
-                    ExecutionClassification::Read | ExecutionClassification::Metadata
-                ),
-                "must not pass as a read: {query}"
-            );
-        }
-    }
-}
+mod tests;

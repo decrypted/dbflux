@@ -1,8 +1,10 @@
 use dbflux_core::{
     DangerousQueryKind, EditorDiagnostic, ExecutionClassification, LanguageService,
-    ValidationResult, classify_tsql_execution, detect_dangerous_sql, tsql_drop_in_batch,
+    SqlFormatDialect, ValidationResult, detect_dangerous_sql, format_sql_text, tsql_drop_in_batch,
     tsql_write_behind_read,
 };
+
+use crate::classify::classify_tsql_execution;
 
 /// Language service for T-SQL (Microsoft SQL Server).
 ///
@@ -16,9 +18,12 @@ use dbflux_core::{
 /// false-positives in the editor only adds noise.
 ///
 /// It also raises the shared execution class: a T-SQL batch needs no `;` between
-/// statements and treats an unknown first word as a procedure call, so what looks
-/// like a read from its first keyword can hold a write
-/// ([`classify_tsql_execution`]). A writable profile asks before running one
+/// statements and treats an unknown first word as a procedure call, whose failure
+/// leaves the rest of the batch running, so what looks like a read from its first
+/// keyword can hold a write. Two lexers rate it and the stricter one decides:
+/// `classify` fails closed on text it cannot read, and
+/// [`dbflux_core::classify_tsql_execution`] rates every word as SQL Server
+/// tokenizes it. A writable profile asks before running a write behind a read
 /// ([`tsql_write_behind_read`]), and before a `DROP` or `TRUNCATE` behind anything
 /// else ([`tsql_drop_in_batch`]). A batch can call for several of these and the
 /// shared check's kinds at once, so all of them are reported: routine scripts get
@@ -53,12 +58,20 @@ impl LanguageService for TSqlLanguageService {
         kinds
     }
 
+    fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
+        Some(classify_tsql_execution(query).max(dbflux_core::classify_tsql_execution(query)))
+    }
+
     fn editor_diagnostics(&self, _query: &str) -> Vec<EditorDiagnostic> {
         Vec::new()
     }
 
-    fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
-        Some(classify_tsql_execution(query))
+    fn can_format(&self) -> bool {
+        true
+    }
+
+    fn format(&self, text: &str) -> Option<String> {
+        format_sql_text(text, SqlFormatDialect::SqlServer)
     }
 }
 
@@ -107,6 +120,16 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn formats_with_the_editor_rules() {
+        let svc = TSqlLanguageService;
+        assert!(svc.can_format());
+        assert_eq!(
+            svc.format("select [id] from t where x=@id").as_deref(),
+            Some("SELECT\n  [id]\nFROM\n  t\nWHERE\n  x = @id")
+        );
     }
 
     #[test]

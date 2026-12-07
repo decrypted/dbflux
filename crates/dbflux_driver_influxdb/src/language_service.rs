@@ -8,6 +8,7 @@
 //! everything else is treated as InfluxQL, matching the driver's own default for
 //! both InfluxDB versions.
 
+use crate::classify::{classify_flux, classify_influxql};
 use dbflux_core::{
     DangerousQueryKind, Diagnostic, ExecutionClassification, LanguageService, ValidationResult,
 };
@@ -33,8 +34,16 @@ impl LanguageService for InfluxLanguageService {
         influx_safety::detect_dangerous(query)
     }
 
+    /// The `classify` lexers fail closed on text they cannot place, and
+    /// `influx_safety` follows what the servers measurably run, so the stricter
+    /// rating of the two decides.
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
-        Some(influx_safety::classify_execution(query))
+        let lexed = match influx_safety::detect_dialect(query) {
+            influx_safety::Dialect::InfluxQl => classify_influxql(query),
+            influx_safety::Dialect::Flux => classify_flux(query),
+        };
+
+        Some(influx_safety::classify_execution(query).max(lexed))
     }
 }
 

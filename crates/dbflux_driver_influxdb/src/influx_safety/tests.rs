@@ -1,13 +1,13 @@
 use dbflux_core::ExecutionClassification::{self, Admin, Destructive, Metadata, Read, Write};
 use dbflux_core::{DangerousQueryKind, LanguageService};
 
-use super::{Dialect, detect_dialect};
+use super::{Dialect, classify_execution, detect_dialect};
 use crate::language_service::InfluxLanguageService;
 
+/// This module's own rating. The language service takes the stricter of it and
+/// the fail-closed lexers in `crate::classify`.
 fn rate(query: &str) -> ExecutionClassification {
-    InfluxLanguageService
-        .classify_execution(query)
-        .expect("this driver rates everything")
+    classify_execution(query)
 }
 
 fn is_refused(class: ExecutionClassification) -> bool {

@@ -70,6 +70,7 @@ impl DataGridPanel {
             row_actions: menu.row_actions.clone(),
             generate_sql: table_queries,
             can_chart: self.can_chart_from_context_menu(cx),
+            can_explain: self.can_explain_from_context_menu(cx),
             find_similar: self.find_similar_entry(menu, has_row_target, cx),
             toolbar: self.toolbar_menu_entries(cx),
         }

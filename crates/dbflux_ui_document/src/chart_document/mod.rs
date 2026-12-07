@@ -1836,8 +1836,12 @@ impl ChartDocument {
             self.refusal_reported = None;
         }
 
+        let runs_apart = runs_user_query && conn.unattended_runs_apart();
+
         // Named for the database it runs in: on a driver with one connection per
-        // database, a cancel goes to the connection the target names.
+        // database, a cancel goes to the connection the target names. A run apart
+        // has its own session, so its cancel is its token alone and never reaches
+        // the shared connection.
         let task_target = self
             .app_state
             .read(cx)
@@ -1850,14 +1854,18 @@ impl ChartDocument {
                     database_for_target.as_deref(),
                 )
             });
-        let (task_id, cancel_token) = self.runner.start_primary_for_target(
-            dbflux_core::TaskKind::Query,
-            dbflux_i18n::t!("document.chart.status.task_label"),
-            task_target,
-            cx,
-        );
-
-        let runs_apart = runs_user_query && conn.unattended_runs_apart();
+        let task_label = dbflux_i18n::t!("document.chart.status.task_label");
+        let (task_id, cancel_token) = match task_target {
+            Some(target) => self.runner.start_primary_query_for_target(
+                task_label,
+                target,
+                (!runs_apart).then(|| conn.clone()),
+                cx,
+            ),
+            None => self
+                .runner
+                .start_primary_query(task_label, conn.clone(), cx),
+        };
         if runs_apart {
             self.app_state.update(cx, |state, _| {
                 state.tasks_mut().mark_runs_apart(task_id);
@@ -1901,37 +1909,38 @@ impl ChartDocument {
             cx,
         );
 
+        let app_state = self.app_state.clone();
         cx.spawn(async move |this, cx| {
             let result = task.await;
 
             cx.update(|cx| {
-                // A run apart left the console's connection alone, and cleaning up
-                // there could end what the console is doing. A run that never reached
-                // the driver left nothing, and a client lock taken here for nothing
-                // would hold up the UI behind whatever runs now.
-                let clean_up = || {
-                    if cancel_token.is_cancelled()
+                if cancel_token.is_cancelled() {
+                    // A refused cancel left the statement running, a run apart left
+                    // the console's connection alone and cleaning up there could end
+                    // what the console is doing, and a run that never reached the
+                    // driver left nothing: a client lock taken for nothing would
+                    // hold up the UI behind whatever runs now.
+                    let cancel_accepted = crate::task_runner::settle_task_after_cancel(
+                        &app_state, task_id, &result, cx,
+                    );
+                    if cancel_accepted
                         && reached_driver.load(Ordering::SeqCst)
                         && !runs_apart
                         && let Err(e) = conn_cleanup.cleanup_after_cancel()
                     {
                         log::warn!("[chart-doc] cleanup after cancel failed: {}", e);
                     }
-                };
-
-                let Some(entity) = this.upgrade() else {
-                    clean_up();
-                    return;
-                };
-
-                if cancel_token.is_cancelled() {
-                    clean_up();
-                    entity.update(cx, |doc, cx| {
-                        doc.finish_cancelled_run(task_id, holds_slot, cx)
-                    });
+                    if let Some(entity) = this.upgrade() {
+                        entity.update(cx, |doc, cx| {
+                            doc.finish_cancelled_run(task_id, holds_slot, cx)
+                        });
+                    }
                     return;
                 }
 
+                let Some(entity) = this.upgrade() else {
+                    return;
+                };
                 entity.update(cx, |doc, cx| {
                     doc.apply_result(
                         PendingResult {
@@ -2479,6 +2488,11 @@ impl ChartDocument {
         {
             return;
         }
+        // Only says a cancelled worker stopped; the request's own outcome
+        // already came or is still to come.
+        if event.outcome == ObjectTreeOutcome::WorkerReturned {
+            return;
+        }
 
         self.awaited_database = None;
         let holds_slot = std::mem::take(&mut self.awaited_holds_slot);
@@ -2521,7 +2535,8 @@ impl ChartDocument {
             ObjectTreeOutcome::Applied
             | ObjectTreeOutcome::Cached
             | ObjectTreeOutcome::Cancelled
-            | ObjectTreeOutcome::Rejected(_) => {
+            | ObjectTreeOutcome::Rejected(_)
+            | ObjectTreeOutcome::WorkerReturned => {
                 self.report_failure(
                     UserFacingError::new(
                         ErrorKind::Network,
@@ -2618,7 +2633,7 @@ impl ChartDocument {
     ) {
         self.runner.clear_primary(task_id);
 
-        if !self.runner.is_primary_active()
+        if !self.runner.has_primary_occupant()
             && self.awaited_database.is_none()
             && self.exec_state == ExecState::Running
         {
@@ -5473,6 +5488,89 @@ mod tests {
         let (start, end, window) = seed_initial_window(None, 900_000, 5_000_000);
         assert_eq!((start, end), (5_000_000 - 900_000, 5_000_000));
         assert_eq!(window, MetricDisplayWindow::Relative { span_ms: 900_000 });
+    }
+
+    fn chart_with_running_query(cx: &mut gpui::TestAppContext) -> Entity<ChartDocument> {
+        init_test_runtime(cx);
+        let app_state = isolated_test_app_state(cx);
+        let doc_holder: std::rc::Rc<std::cell::RefCell<Option<Entity<ChartDocument>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let holder = doc_holder.clone();
+        cx.add_window_view(move |window, cx| {
+            let source = dbflux_components::chart::InstanceMetricSource {
+                metric_id: "pg.tps".to_string(),
+            };
+            let doc = cx.new(|cx| {
+                ChartDocument::new_with_source(
+                    None,
+                    "pg.tps".to_string(),
+                    Box::new(source),
+                    app_state,
+                    window,
+                    cx,
+                )
+            });
+            holder.replace(Some(doc.clone()));
+            gpui_component::Root::new(doc, window, cx)
+        });
+        doc_holder.borrow().clone().expect("chart entity")
+    }
+
+    fn start_running_query(
+        doc: &Entity<ChartDocument>,
+        label: &str,
+        cx: &mut gpui::App,
+    ) -> dbflux_core::TaskId {
+        doc.update(cx, |doc, cx| {
+            let (task_id, _token) =
+                doc.runner
+                    .start_primary_for_target(dbflux_core::TaskKind::Query, label, None, cx);
+            doc.exec_state = ExecState::Running;
+            doc.state = DocumentState::Executing;
+            task_id
+        })
+    }
+
+    #[gpui::test]
+    fn a_cancelled_chart_query_that_stopped_leaves_the_executing_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let doc = chart_with_running_query(cx);
+
+        let finished = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let seen = finished.clone();
+            cx.subscribe(&doc, move |_, event: &DocumentEvent, _| {
+                if matches!(event, DocumentEvent::ExecutionFinished) {
+                    seen.set(seen.get() + 1);
+                }
+            })
+            .detach();
+            let task_id = start_running_query(&doc, "chart", cx);
+            doc.update(cx, |doc, cx| doc.finish_cancelled_run(task_id, false, cx));
+
+            let doc = doc.read(cx);
+            assert!(doc.exec_state == ExecState::Idle, "no longer running");
+            assert_eq!(doc.state, DocumentState::Clean);
+            assert!(!doc.runner.has_primary_occupant(), "the slot is released");
+        });
+        assert_eq!(finished.get(), 1, "completion is announced once");
+    }
+
+    #[gpui::test]
+    fn a_cancelled_chart_query_does_not_reset_a_newer_run(cx: &mut gpui::TestAppContext) {
+        let doc = chart_with_running_query(cx);
+
+        cx.update(|cx| {
+            let older = start_running_query(&doc, "older", cx);
+            let newer = start_running_query(&doc, "newer", cx);
+            doc.update(cx, |doc, cx| doc.finish_cancelled_run(older, false, cx));
+
+            let doc = doc.read(cx);
+            assert!(doc.exec_state == ExecState::Running, "the newer run loads");
+            assert_eq!(doc.state, DocumentState::Executing);
+            assert!(doc.runner.owns_primary(newer));
+        });
     }
 
     // ---- BF6: InstanceMetric default time range and refresh policy ----

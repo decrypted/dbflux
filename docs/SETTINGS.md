@@ -8,10 +8,12 @@ window is organized into sections down the left side.
 
 | Section | Covers |
 |---------|--------|
-| [General](#general) | App-wide behavior: theme, startup, refresh, query safety. |
+| [General](#general) | App-wide behavior: startup, refresh, query safety. |
+| [Appearance](#appearance) | Theme, accent color, density, language, fonts and scrollbars. |
 | [Updates & privacy](#updates--privacy) | Update checks, the changelog, and the optional telemetry levels. |
 | [Audit](#audit) | What the audit log captures and how long it's kept. |
 | [Keybindings](#keybindings) | Browse and change the keymap. |
+| [Snippets](#snippets) | Templates inserted into the query editor by prefix or from the picker. |
 | [Updates](#updates) | Update checks at startup and the changelog after an update. |
 | [Reset](#reset) | Clear remembered sizes, layouts, histories, the restored tabs, the general settings or the audit log. |
 | [Auth Profiles](#auth-profiles-proxies-ssh-tunnels) | AWS SSO / shared-credentials profiles. |
@@ -32,7 +34,7 @@ Integration](MCP_AI_INTEGRATION.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/settings/general-dark.webp">
-  <img src="images/settings/general-light.webp" alt="The Settings window on the General section, showing the appearance, editor and startup settings">
+  <img src="images/settings/general-light.webp" alt="The Settings window on the General section, showing the editor and startup settings">
 </picture>
 
 Save applies the changes at once and writes them to the DBFlux database
@@ -40,63 +42,6 @@ Save applies the changes at once and writes them to the DBFlux database
 **Use the stable database**) in the background, so a slow or busy database never freezes the window. The success
 message appears once they are on disk. If the write fails, an error says so and
 the changes stay applied until DBFlux quits; save again to keep them.
-
-### Appearance
-
-| Setting | Options | Default |
-|---------|---------|---------|
-| **Theme** | Follow system, Dark, Light | Dark |
-| **Density** | Default, Compact | Default |
-| **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
-| **Language** | System, then every language with a shipped translation catalog | System |
-| **Interface font** | Default (Archivo), or any installed font | Default |
-| **Interface font size** | 8 to 32 px, decimals allowed | 13 |
-| **Editor font** | Default (JetBrains Mono), or any installed font | Default |
-| **Editor font size** | 8 to 32 px, decimals allowed | 13 |
-| **Data grid font** | Same as editor, or any installed font | Same as editor |
-| **Data grid font size** | 8 to 32 px, decimals allowed | 12.5 |
-
-**Show scrollbars** decides when the scrollbars of every window appear: only
-while the content scrolls, while the pointer is over a scrollable area, or all
-the time. It applies to every open window as soon as you save.
-
-The horizontal scrollbar of the data grid is the exception: it is always
-shown, because it is driven by a separate scroller that never receives wheel
-events and would otherwise stay hidden.
-
-Font changes apply to every open window as soon as you save; no restart is
-needed. The editor font also sets the monospace text in the interface
-(metadata, key hints, console), and a custom interface font also replaces the
-expanded display face of section labels. What each size controls:
-
-- **Interface font size** scales all interface text, rows, controls and icons.
-- **Editor font size** sets the code editor text and line height, and the
-  console text.
-- **Data grid font size** sets cell text, row and header height, and the
-  automatic column widths. Columns you resized by hand keep their width.
-
-`Ctrl+=` / `Cmd+=` and `Ctrl+-` / `Cmd+-` change all three sizes at once by
-1 px each, keeping their relative sizes, and `Ctrl+0` / `Cmd+0` restores the
-defaults. They work in the workspace window, are also in the command palette,
-and can be rebound in [Keybindings](#keybindings). A size
-already at 8 or 32 px stays there while the others keep moving. The new sizes
-are saved like any other setting, so these fields show them and they survive a
-restart.
-
-The font lists have a search field, since a system can have hundreds of fonts.
-A saved font that is no longer installed stays selected, marked
-"(not installed)", and DBFlux draws with the default until it is installed
-again; the data grid falls back to the editor font.
-
-The language list is derived from DBFlux's shipped translation catalogs: English
-appears first, followed by the remaining languages in deterministic order and
-shown by their native names. System follows your OS locale and falls back to
-English when no shipped locale matches unambiguously. A language change takes
-effect after you restart DBFlux, so the control shows a permanent note to that
-effect. Partial catalogs fall back to English for untranslated general UI text.
-This release translates, among others, the General and Updates & privacy
-sections; the rest of the UI is being converted crate by crate and stays in
-English for now.
 
 ### Editor
 
@@ -135,7 +80,7 @@ English for now.
 |---------|---------|--------------|
 | **Default refresh policy** | Manual | Manual or Interval auto-refresh for data views. |
 | **Default refresh interval (seconds)** | 5 | Interval used when the policy is Interval (minimum 1). |
-| **Max concurrent background tasks** | 8 | Cap on connection and schema tasks across all connections (minimum 1). Running connects, disconnects, database switches, schema and table-detail loads, refreshes and drops, and key-value scans count toward it. Past the cap, a new one waits in a queue, first in first out, and starts when a running one finishes. A connect's hooks run inside its slot and do not count on their own. |
+| **Max concurrent background tasks** | 8 | Cap on connection and schema tasks across all connections (minimum 1). Running connects, disconnects, database switches, schema and table-detail loads, refreshes and drops, and key-value scans count toward it. Past the cap, a new one waits in a queue, first in first out, and starts when a running one finishes. A connect's hooks run inside its slot and do not count on their own. Connection tests (**Test connection**) neither count nor are limited. A task being cancelled still counts until it stops. |
 | **Max concurrent queries per connection** | 8 | How many queries and commands run at once on one connection (minimum 1): data-grid pages, row counts, table details and primary-key lookups, foreign-key labels, SQL editor runs, saves and other writes, exports, charts and dashboard panels, and similar-row searches. The rest wait in that connection's queue. Each connection has its own limit, so a busy connection never holds up another one. |
 | **Max queued queries per connection** | 50 | How many queries may wait on one connection (minimum 1). When the queue is full, a new background read is cancelled with a notice ("Prod: 50 queries already waiting; this one was cancelled") and its tab shows the cancelled state, so a reload tries again; an explicit Run or Save takes the place of the oldest queued background read instead, which is cancelled with the same notice. |
 | **Pause auto-refresh on error** | On | Stop auto-refreshing a view after it errors. |
@@ -177,6 +122,10 @@ leaves.
 Toasts stack in the top-right corner of the document area. At most four are
 shown at once; older ones fold into an *N more* entry that expands them or
 dismisses them together.
+
+**Notify when an MCP agent requests approval** (default on, builds with MCP
+support only) shows a desktop notification when an MCP agent creates a pending
+approval, or a toast when DBFlux is focused.
 
 ### Execution safety (dangerous-query confirmation)
 
@@ -240,6 +189,89 @@ others.
 
 See [Data & Privacy](../PRIVACY.md#data-locations) for how the Nightly and
 stable databases are separated.
+
+## Appearance
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/settings/appearance-dark.webp">
+  <img src="images/settings/appearance-light.webp" alt="The Settings window on the Appearance section, showing the theme, density, language, font and scrollbar settings">
+</picture>
+
+Theme, accent color, density, language, fonts and scrollbars. Save works as described under [General](#general): it applies the changes at once and writes them in the background.
+
+| Setting | Options | Default |
+|---------|---------|---------|
+| **Theme** | Follow system, Dark, Light | Dark |
+| **Accent color** | One `#RRGGBB` color for Dark and one for Light | The palette's own (`#702963`) |
+| **Density** | Default, Compact | Default |
+| **Language** | System, then every language with a shipped translation catalog | System |
+| **Interface font** | Default (Archivo), or any installed font | Default |
+| **Interface font size** | 8 to 32 px, decimals allowed | 13 |
+| **Editor font** | Default (JetBrains Mono), or any installed font | Default |
+| **Editor font size** | 8 to 32 px, decimals allowed | 13 |
+| **Data grid font** | Same as editor, or any installed font | Same as editor |
+| **Data grid font size** | 8 to 32 px, decimals allowed | 12.5 |
+| **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+
+**Accent color** drives the primary buttons, checked boxes, the progress bar,
+the text cursor, the selection, the focus ring and selected rows (in the sidebar
+and the data grid), with their hover, pressed and text shades. Each palette has
+its own field, with a swatch of the color it applies and a **Reset** button
+(`R` on the field) that puts the palette's accent back; Reset is disabled while
+the field already holds it. Typing the palette's own accent counts as no
+override. Anything that is not `#RRGGBB` shows "Use a color as #RRGGBB." under the
+field, is never saved, and leaves the accent that is applied as it is (the saved
+custom accent, or the palette's when none is saved) until the value is valid. The accent applies to every open window when you save.
+
+Your color is a starting point: DBFlux moves it until it reads on the pane. The
+fills (buttons, checked boxes, the progress bar, the focus ring, the text cursor
+and the selection) are lightened on Dark, and darkened on Light, until they
+reach 3:1 against the pane; the text tint until it reaches 4.5:1; and the text
+on a primary button turns near-black when white would fall under 4.5:1 on the
+fill. The palette's own accent is used exactly as it is. Syntax colors,
+including editor keywords and the schema tree, never follow the accent.
+
+**Show scrollbars** decides when the scrollbars of every window appear: only
+while the content scrolls, while the pointer is over a scrollable area, or all
+the time. It applies to every open window as soon as you save.
+
+The horizontal scrollbar of the data grid is the exception: it is always
+shown, because it is driven by a separate scroller that never receives wheel
+events and would otherwise stay hidden.
+
+Font changes apply to every open window as soon as you save; no restart is
+needed. The editor font also sets the monospace text in the interface
+(metadata, key hints, console), and a custom interface font also replaces the
+expanded display face of section labels. What each size controls:
+
+- **Interface font size** scales all interface text, rows, controls and icons.
+- **Editor font size** sets the code editor text and line height, and the
+  console text.
+- **Data grid font size** sets cell text, row and header height, and the
+  automatic column widths. Columns you resized by hand keep their width.
+
+`Ctrl+=` / `Cmd+=` and `Ctrl+-` / `Cmd+-` change all three sizes at once by
+1 px each, keeping their relative sizes, and `Ctrl+0` / `Cmd+0` restores the
+defaults. They work in the workspace window, are also in the command palette,
+and can be rebound in [Keybindings](#keybindings). A size
+already at 8 or 32 px stays there while the others keep moving. The new sizes
+are saved like any other setting, so these fields show them and they survive a
+restart.
+
+The font lists have a search field, since a system can have hundreds of fonts.
+A saved font that is no longer installed stays selected, marked
+"(not installed)", and DBFlux draws with the default until it is installed
+again; the data grid falls back to the editor font.
+
+The language list is derived from DBFlux's shipped translation catalogs: English
+appears first, followed by the remaining languages in deterministic order and
+shown by their native names. System follows your OS locale and falls back to
+English when no shipped locale matches unambiguously. A language change takes
+effect after you restart DBFlux, so the control shows a permanent note to that
+effect. Partial catalogs fall back to English for untranslated general UI text.
+This release translates, among others, the General and Updates & privacy
+sections; the rest of the UI is being converted crate by crate and stays in
+English for now.
 
 ---
 
@@ -406,6 +438,20 @@ to see whether the longer one follows), and "takes typed text" when a plain
 letter is bound where text is typed, such as a text field or the code editor
 outside Vim's Normal and Visual modes.
 
+**Commands without a default shortcut.** Settings lists the commands that
+declare a home context and ship with no key there, such as **Copy as Markdown**
+under Results, in that context with **No shortcut**. A command with no home
+context, such as **Go to query error**, is not listed. Press the pencil to give it keys, like any other row:
+the shortcut works at once, is checked for conflicts, and counts as overridden.
+Its reset arrow, or **Remove shortcut**, returns it to no binding. DBFlux builds
+that predate this feature ignore the stored row.
+
+A bare printable key (a letter, digit, symbol or Space) that you assign, to such a
+command or by moving a default binding, applies in Results, Audit and Inspector
+only while no text field has focus, so the letter is still typed into a filter
+or search field. Other keys, such as chords with Ctrl, Alt or Cmd, function keys and arrows, keep the binding's own condition,
+and a context condition you set yourself is used as written.
+
 **Resetting.** An overridden binding shows a reset arrow that restores its
 default keys and context (`r` on a selected binding does the same, and `Delete`
 removes its shortcut). **Reset to defaults** in the footer drops every override,
@@ -416,6 +462,36 @@ Changes apply at once in every window, without a restart. Only your overrides
 are stored, in the `cfg_keybinding_overrides` table of `dbflux.db`, so bindings
 you did not change follow the defaults of future releases. An override whose
 default binding a later release removes is ignored.
+
+---
+
+## Snippets
+
+This section manages the templates you insert into the query editor, by prefix
+or from the snippet picker (see [Editor → Snippets](EDITOR.md#snippets)). It sits
+in the General group, right after Keybindings.
+
+The list on the left shows every snippet with its name, its prefix, its
+language, and a **Built-in** tag on the ones DBFlux ships. **New snippet** opens
+a blank form; selecting a row opens that snippet. With the keyboard, `j` / `k`
+move through the list, `n` starts a new snippet and `d` deletes the open one.
+
+| Field | Description |
+|---|---|
+| **Name** | What the snippet is called in the list and the picker. Names need not be unique. |
+| **Prefix** | What you type in the editor to see the snippet in the completion menu. Unique per language: two SQL snippets cannot share a prefix. |
+| **Language** | The query language of the editors where the snippet appears. SQL is the only choice for now. |
+| **Body** | The text that is inserted, with `$1`, `${1:default}` and `$0` placeholders. Repeating a number mirrors the field. |
+
+**Save** (`Ctrl+S`; the button reads **Update** for an existing snippet) checks
+the form and shows what is wrong under the field: *Name is required*, *Prefix is
+required*, *Body is required*, *Another SQL snippet already uses the prefix
+sel*, or the placeholder error with its line, column and the offending text
+(*Unclosed placeholder at line 2, column 6: ${1:table*). Nothing is stored until
+every field is valid. **Delete** asks for confirmation first.
+
+The six built-in SQL snippets are ordinary rows: edit or delete them like your
+own. A built-in you delete stays deleted.
 
 ---
 

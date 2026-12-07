@@ -1,4 +1,4 @@
-use super::utils::{extract_pk_columns, value_to_json};
+use super::utils::{document_row_filter, extract_pk_columns, value_to_json};
 use super::{
     DataGridEvent, DataGridPanel, DataSource, EditState, PendingDeleteConfirm,
     PendingDocumentPreview, PendingModalOpen, PendingToast, SqlGenerateKind, TableContextMenu,
@@ -16,8 +16,8 @@ use dbflux_components::modals::Modal;
 use dbflux_components::primitives::{Icon, SurfaceRole, Text, overlay_bg, surface};
 use dbflux_components::tokens::{FontSizes, Heights, MenuMetrics, Radii, Spacing};
 use dbflux_core::{
-    DocumentDelete, DocumentFilter, DocumentInsert, DocumentUpdate, MutationRequest, RowDelete,
-    RowIdentity, RowInsert, RowPatch, Value,
+    ColumnMeta, DocumentDelete, DocumentFilter, DocumentInsert, DocumentUpdate, MutationRequest,
+    RowDelete, RowIdentity, RowInsert, RowPatch, Value,
 };
 use dbflux_export::ExportFormat;
 use dbflux_ui_base::toast::{Toast, copy_action, now_hms};
@@ -33,11 +33,14 @@ mod add_to_filter;
 mod build;
 mod columns;
 mod copy_extractors;
+mod explain;
 mod items;
 mod sections;
+mod selection_copy;
 mod set_value;
 pub(super) mod toolbar;
 pub(super) mod tree;
+pub(crate) use explain::ExplainHost;
 pub(in crate::data_grid_panel) use sections::action_shortcut;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1370,7 +1373,7 @@ impl DataGridPanel {
             }
             ContextMenuAction::CopyAsSqlInList => self.copy_selection_as_in_list(cx),
             ContextMenuAction::CopyAsInsertStatements => self.copy_selection_as_inserts(cx),
-            ContextMenuAction::CopyAsMarkdown => self.copy_selection_as_markdown(cx),
+            ContextMenuAction::CopyAsMarkdown => self.copy_cells_as_markdown(cx),
             ContextMenuAction::Paste => self.handle_paste(window, cx),
             ContextMenuAction::Edit => self.handle_edit(menu.row, menu.col, window, cx),
             ContextMenuAction::GenerateId(kind) => {
@@ -3658,60 +3661,6 @@ impl DataGridPanel {
         }
     }
 
-    /// Extracts primary key columns from result using `is_primary_key` flag.
-    /// Falls back to `_id` if no PK columns are found.
-    fn extract_pk_filter_for_document(&self, row_values: &[Value]) -> Option<DocumentFilter> {
-        // Try to find PK columns from ColumnMeta
-        let pk_columns: Vec<(usize, &str)> = self
-            .result
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, col)| col.is_primary_key)
-            .map(|(idx, col)| (idx, col.name.as_str()))
-            .collect();
-
-        if !pk_columns.is_empty() {
-            // Build filter from PK columns
-            let mut filter_obj = serde_json::Map::new();
-            for (idx, col_name) in pk_columns {
-                if let Some(value) = row_values.get(idx) {
-                    let json_val = match value {
-                        Value::ObjectId(oid) => serde_json::json!({"$oid": oid}),
-                        Value::Text(s) => serde_json::json!(s),
-                        Value::Int(i) => serde_json::json!(i),
-                        Value::Float(f) => serde_json::json!(f),
-                        Value::Bool(b) => serde_json::json!(b),
-                        _ => continue,
-                    };
-                    filter_obj.insert(col_name.to_string(), json_val);
-                }
-            }
-
-            if !filter_obj.is_empty() {
-                return Some(DocumentFilter::new(serde_json::Value::Object(filter_obj)));
-            }
-        }
-
-        // Fallback to _id column if no PK columns found
-        let id_col_idx = self
-            .result
-            .columns
-            .iter()
-            .position(|c| c.name == "_id")
-            .unwrap_or(0);
-
-        let id_value = row_values.get(id_col_idx).cloned().unwrap_or(Value::Null);
-
-        match &id_value {
-            Value::ObjectId(oid) => Some(DocumentFilter::new(
-                serde_json::json!({"_id": {"$oid": oid}}),
-            )),
-            Value::Text(s) => Some(DocumentFilter::new(serde_json::json!({"_id": s}))),
-            _ => None,
-        }
-    }
-
     fn build_document_mutation(
         &self,
         visual_row: usize,
@@ -3737,90 +3686,7 @@ impl DataGridPanel {
             None => return None,
         };
 
-        if row_values.is_empty() {
-            return None;
-        }
-
-        let has_unsupported = row_values
-            .iter()
-            .any(|value| matches!(value, Value::Unsupported(_)));
-
-        // Extract filter dynamically from PK columns or fallback to _id
-        let filter = self.extract_pk_filter_for_document(&row_values)?;
-
-        match action {
-            ContextMenuAction::CopyAsInsert => {
-                if has_unsupported {
-                    return None;
-                }
-
-                let mut doc = serde_json::Map::new();
-                for (col_idx, val) in row_values.iter().enumerate() {
-                    if let Some(col) = self.result.columns.get(col_idx)
-                        && !matches!(val, Value::Null)
-                    {
-                        doc.insert(col.name.clone(), value_to_json(val));
-                    }
-                }
-
-                let insert = DocumentInsert::one(collection.name.clone(), doc.into())
-                    .with_database(collection.database.clone());
-                Some(MutationRequest::DocumentInsert(insert))
-            }
-
-            ContextMenuAction::CopyAsUpdate => {
-                if has_unsupported {
-                    return None;
-                }
-
-                // Get PK column indices to exclude from update
-                let pk_indices: std::collections::HashSet<usize> = self
-                    .result
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, col)| col.is_primary_key)
-                    .map(|(idx, _)| idx)
-                    .collect();
-
-                // Fallback to _id if no PK columns
-                let id_col_idx = if pk_indices.is_empty() {
-                    Some(
-                        self.result
-                            .columns
-                            .iter()
-                            .position(|c| c.name == "_id")
-                            .unwrap_or(0),
-                    )
-                } else {
-                    None
-                };
-
-                let mut set_fields = serde_json::Map::new();
-                for (col_idx, val) in row_values.iter().enumerate() {
-                    // Skip PK columns or _id column
-                    if pk_indices.contains(&col_idx) || Some(col_idx) == id_col_idx {
-                        continue;
-                    }
-                    if let Some(col) = self.result.columns.get(col_idx) {
-                        set_fields.insert(col.name.clone(), value_to_json(val));
-                    }
-                }
-
-                let update_doc = serde_json::json!({"$set": set_fields});
-                let update = DocumentUpdate::new(collection.name.clone(), filter, update_doc)
-                    .with_database(collection.database.clone());
-                Some(MutationRequest::DocumentUpdate(update))
-            }
-
-            ContextMenuAction::CopyAsDelete => {
-                let delete = DocumentDelete::new(collection.name.clone(), filter)
-                    .with_database(collection.database.clone());
-                Some(MutationRequest::DocumentDelete(delete))
-            }
-
-            _ => None,
-        }
+        document_mutation_for_row(&self.result.columns, &row_values, collection, action)
     }
 
     pub(super) fn cell_value_to_value(
@@ -3845,6 +3711,96 @@ impl DataGridPanel {
             CellKind::Missing => Value::Null,
             CellKind::Nested { .. } => Value::Text(cell.display_text().to_string()),
         }
+    }
+}
+
+/// Keys a document row by its primary-key columns, or by `_id` without any.
+fn document_pk_filter(columns: &[ColumnMeta], row_values: &[Value]) -> Option<DocumentFilter> {
+    document_row_filter(columns, |index| row_values.get(index).cloned())
+}
+
+/// Builds the Copy as Insert / Update / Delete request for one document row.
+fn document_mutation_for_row(
+    columns: &[ColumnMeta],
+    row_values: &[Value],
+    collection: &dbflux_core::CollectionRef,
+    action: ContextMenuAction,
+) -> Option<MutationRequest> {
+    if row_values.is_empty() {
+        return None;
+    }
+
+    let has_unsupported = row_values
+        .iter()
+        .any(|value| matches!(value, Value::Unsupported(_)));
+
+    match action {
+        ContextMenuAction::CopyAsInsert => {
+            if has_unsupported {
+                return None;
+            }
+
+            let mut doc = serde_json::Map::new();
+            for (col_idx, val) in row_values.iter().enumerate() {
+                if let Some(col) = columns.get(col_idx)
+                    && !matches!(val, Value::Null)
+                {
+                    doc.insert(col.name.clone(), value_to_json(val));
+                }
+            }
+
+            let insert = DocumentInsert::one(collection.name.clone(), doc.into())
+                .with_database(collection.database.clone());
+            Some(MutationRequest::DocumentInsert(insert))
+        }
+
+        ContextMenuAction::CopyAsUpdate => {
+            if has_unsupported {
+                return None;
+            }
+
+            let filter = document_pk_filter(columns, row_values)?;
+
+            // Get PK column indices to exclude from update
+            let pk_indices: std::collections::HashSet<usize> = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, col)| col.is_primary_key)
+                .map(|(idx, _)| idx)
+                .collect();
+
+            // Fallback to _id if no PK columns
+            let id_col_idx = if pk_indices.is_empty() {
+                columns.iter().position(|c| c.name == "_id")
+            } else {
+                None
+            };
+
+            let mut set_fields = serde_json::Map::new();
+            for (col_idx, val) in row_values.iter().enumerate() {
+                // Skip PK columns or _id column
+                if pk_indices.contains(&col_idx) || Some(col_idx) == id_col_idx {
+                    continue;
+                }
+                if let Some(col) = columns.get(col_idx) {
+                    set_fields.insert(col.name.clone(), value_to_json(val));
+                }
+            }
+
+            let update_doc = serde_json::json!({"$set": set_fields});
+            let update = DocumentUpdate::new(collection.name.clone(), filter, update_doc)
+                .with_database(collection.database.clone());
+            Some(MutationRequest::DocumentUpdate(update))
+        }
+
+        ContextMenuAction::CopyAsDelete => {
+            let filter = document_pk_filter(columns, row_values)?;
+            let delete = DocumentDelete::new(collection.name.clone(), filter)
+                .with_database(collection.database.clone());
+            Some(MutationRequest::DocumentDelete(delete))
+        }
+
+        _ => None,
     }
 }
 

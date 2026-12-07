@@ -27,6 +27,7 @@ pub mod saved_document_query_manager;
 pub mod saved_query_manager;
 pub mod schema_snapshot_manager;
 pub mod settings_writer;
+pub mod snippet_manager;
 pub mod sql_preview_modal;
 pub mod sso_wizard;
 pub mod toast;
@@ -63,4 +64,5 @@ pub use saved_query_manager::{
     ConnectionTableProbe, SavedQueryImportError, SavedQueryManager, TableProbe,
 };
 pub use schema_snapshot_manager::{CaptureOutcome, SchemaSnapshotManager};
+pub use snippet_manager::SnippetManager;
 pub use user_error::{ErrorKind, UserFacingError, report_error, report_error_async};

@@ -55,6 +55,11 @@ pub enum FakeQueryOutcome {
     // Box to keep all variants at a similar size; QueryResult grew with metadata_extra.
     Success(Box<QueryResult>),
     Error(String),
+    /// A failure the server pinned to a byte offset of the SQL it received.
+    ErrorAt {
+        message: String,
+        position: usize,
+    },
     Timeout,
     Cancelled,
 }
@@ -68,8 +73,28 @@ impl FakeQueryOutcome {
         match self {
             Self::Success(result) => Ok(*result.clone()),
             Self::Error(message) => Err(Box::new(DbError::query_failed(message.clone()))),
+            Self::ErrorAt { message, position } => Err(Box::new(DbError::QueryFailed(
+                dbflux_core::FormattedError::new(message.clone()).with_position(*position),
+            ))),
             Self::Timeout => Err(Box::new(DbError::Timeout)),
             Self::Cancelled => Err(Box::new(DbError::Cancelled)),
+        }
+    }
+}
+
+/// What `FakeConnection::query_plan` answers. A fake without one behaves like
+/// a driver with no plans: the trait's default `NotSupported`.
+#[derive(Debug, Clone)]
+pub enum FakePlanOutcome {
+    Plan(Box<dbflux_core::QueryPlan>),
+    Error(String),
+}
+
+impl FakePlanOutcome {
+    fn to_result(&self) -> Result<dbflux_core::QueryPlan, DbError> {
+        match self {
+            Self::Plan(plan) => Ok((**plan).clone()),
+            Self::Error(message) => Err(DbError::query_failed(message.clone())),
         }
     }
 }
@@ -105,6 +130,8 @@ pub struct FakeDriverStats {
     pub cancelled_handle_count: usize,
     pub cancel_active_calls: usize,
     pub close_calls: usize,
+    /// Every structured plan the connection was asked for.
+    pub query_plan_requests: Vec<dbflux_core::QueryPlanRequest>,
 }
 
 #[derive(Default)]
@@ -139,6 +166,10 @@ struct FakeDriverState {
     available_regions: RwLock<Vec<String>>,
     region_list_error: RwLock<Option<String>>,
     available_regions_calls: AtomicUsize,
+    plan_outcome: RwLock<Option<FakePlanOutcome>>,
+    /// What an analyzed request answers, when it differs from `plan_outcome`.
+    analyzed_plan_outcome: RwLock<Option<FakePlanOutcome>>,
+    query_plan_requests: Mutex<Vec<dbflux_core::QueryPlanRequest>>,
 }
 
 #[derive(Clone)]
@@ -295,8 +326,74 @@ impl FakeDriver {
         self
     }
 
+    pub fn with_query_error_at(
+        self,
+        sql: impl Into<String>,
+        message: impl Into<String>,
+        position: usize,
+    ) -> Self {
+        rwlock_write(&self.state.query_outcomes).insert(
+            sql.into(),
+            FakeQueryOutcome::ErrorAt {
+                message: message.into(),
+                position,
+            },
+        );
+        self
+    }
+
+    /// Declares whether the fake's query capabilities include EXPLAIN
+    /// (`supports_explain`), which the editor reads to enable its Explain
+    /// button.
+    pub fn with_explain_support(mut self, supported: bool) -> Self {
+        let metadata = Arc::make_mut(&mut self.metadata);
+        if let Some(query) = metadata.query.as_mut() {
+            query.supports_explain = supported;
+        }
+        self
+    }
+
+    /// Declares whether the fake's query capabilities include analyzed plans
+    /// (`supports_explain_analyze`).
+    pub fn with_explain_analyze_support(mut self, supported: bool) -> Self {
+        let metadata = Arc::make_mut(&mut self.metadata);
+        if let Some(query) = metadata.query.as_mut() {
+            query.supports_explain_analyze = supported;
+        }
+        self
+    }
+
+    /// Gives the fake query plans: every statement it is asked to plan gets
+    /// `plan`, after the single-statement guard real drivers apply.
+    pub fn with_query_plan(self, plan: dbflux_core::QueryPlan) -> Self {
+        *rwlock_write(&self.state.plan_outcome) = Some(FakePlanOutcome::Plan(Box::new(plan)));
+        self
+    }
+
+    /// Gives the plan an analyzed request answers, where an estimate keeps
+    /// the plan of [`Self::with_query_plan`].
+    pub fn with_analyzed_query_plan(self, plan: dbflux_core::QueryPlan) -> Self {
+        *rwlock_write(&self.state.analyzed_plan_outcome) =
+            Some(FakePlanOutcome::Plan(Box::new(plan)));
+        self
+    }
+
+    /// Gives the fake query plans that fail with a server error.
+    pub fn with_query_plan_error(self, message: impl Into<String>) -> Self {
+        *rwlock_write(&self.state.plan_outcome) = Some(FakePlanOutcome::Error(message.into()));
+        self
+    }
+
     pub fn with_default_result(self, result: QueryResult) -> Self {
         *rwlock_write(&self.state.default_outcome) = Some(FakeQueryOutcome::success(result));
+        self
+    }
+
+    pub fn with_default_error_at(self, message: impl Into<String>, position: usize) -> Self {
+        *rwlock_write(&self.state.default_outcome) = Some(FakeQueryOutcome::ErrorAt {
+            message: message.into(),
+            position,
+        });
         self
     }
 
@@ -386,6 +483,7 @@ impl FakeDriver {
             cancelled_handle_count: mutex_lock(&self.state.cancelled_handles).len(),
             cancel_active_calls: self.state.cancel_active_calls.load(Ordering::Relaxed),
             close_calls: self.state.close_calls.load(Ordering::Relaxed),
+            query_plan_requests: mutex_lock(&self.state.query_plan_requests).clone(),
         }
     }
 

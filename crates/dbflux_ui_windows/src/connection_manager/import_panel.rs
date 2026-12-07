@@ -1572,6 +1572,19 @@ impl ImportConnectionsPanel {
         }
 
         if let Some(review) = self.import_review.as_ref().filter(|r| !r.is_empty()) {
+            // Hooks the user keeps still arrive disabled; say so before the
+            // consent boxes.
+            if review.has_hooks() {
+                col = col.child(
+                    BannerBlock::new(
+                        BannerVariant::Warning,
+                        dbflux_i18n::t!("connection_manager.import.preview.hooks_disabled_banner"),
+                    )
+                    .with_body(dbflux_i18n::t!(
+                        "connection_manager.import.preview.hooks_disabled_body"
+                    )),
+                );
+            }
             col = col.child(self.render_review(review, cx));
         }
 

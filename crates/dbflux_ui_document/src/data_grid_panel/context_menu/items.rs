@@ -62,6 +62,8 @@ pub(in crate::data_grid_panel) struct CellMenuParts {
     pub(in crate::data_grid_panel) row_actions: Vec<dbflux_core::InspectorRowAction>,
     pub(in crate::data_grid_panel) generate_sql: bool,
     pub(in crate::data_grid_panel) can_chart: bool,
+    /// The hosting document can show the plan of the result's query.
+    pub(in crate::data_grid_panel) can_explain: bool,
     pub(in crate::data_grid_panel) find_similar: Option<MenuEntry>,
     /// Toolbar ▸: the buttons the grid shows right now.
     pub(in crate::data_grid_panel) toolbar: Vec<MenuEntry>,
@@ -466,6 +468,14 @@ fn more_nodes(parts: &CellMenuParts) -> Vec<MenuNode> {
             AppIcon::ChartSpline,
             ContextMenuAction::ChartThisQuery,
         ));
+    }
+    if parts.can_explain {
+        more.push(MenuNode::Entry(MenuEntry::new(
+            super::explain::EXPLAIN_THIS_QUERY_ID,
+            t("document.data.context_menu.item.explain_this_query"),
+            AppIcon::Info,
+            MenuTarget::ExplainQuery,
+        )));
     }
     if let Some(find_similar) = &parts.find_similar {
         more.push(MenuNode::Entry(find_similar.clone()));

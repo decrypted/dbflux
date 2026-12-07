@@ -165,6 +165,37 @@ impl Connection for FakeConnection {
         self.state.unattended_apart.load(Ordering::Relaxed)
     }
 
+    fn query_plan(
+        &self,
+        request: &dbflux_core::QueryPlanRequest,
+    ) -> Result<dbflux_core::QueryPlan, DbError> {
+        mutex_lock(&self.state.query_plan_requests).push(request.clone());
+
+        let analyzed = match request.mode {
+            dbflux_core::QueryPlanMode::Analyze => {
+                rwlock_read(&self.state.analyzed_plan_outcome).clone()
+            }
+            dbflux_core::QueryPlanMode::Estimate => None,
+        };
+        let Some(outcome) = analyzed.or_else(|| rwlock_read(&self.state.plan_outcome).clone())
+        else {
+            return Err(DbError::NotSupported(
+                "Query plans are not supported by this driver".to_string(),
+            ));
+        };
+
+        match request.mode {
+            dbflux_core::QueryPlanMode::Estimate => {
+                dbflux_core::single_plan_statement(&request.query)?;
+            }
+            dbflux_core::QueryPlanMode::Analyze => {
+                dbflux_core::analyze_statement(&dbflux_core::QueryLanguage::Sql, &request.query)?;
+            }
+        }
+
+        outcome.to_result()
+    }
+
     fn execute_with_handle(
         &self,
         req: &QueryRequest,

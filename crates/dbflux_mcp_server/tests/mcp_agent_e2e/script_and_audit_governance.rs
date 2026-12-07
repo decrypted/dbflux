@@ -320,10 +320,10 @@ async fn execute_script_approval_does_not_cover_changed_content() {
     let payload = &pending["plan"]["payload"];
     assert_eq!(payload["script_text"], json!(reviewed), "{pending}");
     assert_eq!(
-        payload["script_sha256"],
+        payload["content_sha256"],
         json!(dbflux_core::script_content_sha256(reviewed))
     );
-    assert_eq!(payload["script_classification"], json!("write"));
+    assert_eq!(payload["classification"], json!("Write"));
     agent.approve_as_person(&approved_id).await;
 
     // The file is swapped behind the approval, as an agent with a shell can.
@@ -473,8 +473,13 @@ async fn script_tools_refuse_to_change_hook_scripts() {
 
     for (tool, arguments) in refused_calls {
         let error = mcp_error(agent.try_call(tool, arguments.clone()).await);
+        // Shell files and links are refused for what they are before the hook
+        // check sees them; the files below stay unchanged either way.
         assert!(
-            error.message.contains("hook") || error.message.contains("outside scripts root"),
+            error.message.contains("hook")
+                || error.message.contains("outside scripts root")
+                || error.message.contains("query-language")
+                || error.message.contains("symbolic link"),
             "{tool} {arguments}: {error:?}"
         );
     }
@@ -552,22 +557,24 @@ async fn audit_tools_return_only_events_the_client_may_see() {
     let bound = fixture.connection_id();
     let agent = serve_agent(fixture.state(ADMIN_ROLE)).await;
 
+    // A client sees only the events it caused, even on the connection it is
+    // bound to: what the GUI or another client did there stays hidden.
     let other_connection = "6f1d8c52-0000-4000-8000-000000000001";
     let hidden_other_connection = seed_audit_event(&agent, "local", Some(other_connection)).await;
     let hidden_global_gui = seed_audit_event(&agent, "local", None).await;
-    let visible_bound = seed_audit_event(&agent, "local", Some(&bound)).await;
+    let hidden_bound_gui = seed_audit_event(&agent, "local", Some(&bound)).await;
     let visible_own = seed_audit_event(&agent, AGENT, None).await;
     let visible_own_elsewhere = seed_audit_event(&agent, AGENT, Some(other_connection)).await;
 
     let listed = event_ids(&agent.call_json("query_audit_logs", json!({})).await);
     assert!(
-        listed.contains(&visible_bound)
-            && listed.contains(&visible_own)
-            && listed.contains(&visible_own_elsewhere),
+        listed.contains(&visible_own) && listed.contains(&visible_own_elsewhere),
         "{listed:?}"
     );
     assert!(
-        !listed.contains(&hidden_other_connection) && !listed.contains(&hidden_global_gui),
+        !listed.contains(&hidden_other_connection)
+            && !listed.contains(&hidden_global_gui)
+            && !listed.contains(&hidden_bound_gui),
         "{listed:?}"
     );
 
@@ -576,8 +583,12 @@ async fn audit_tools_return_only_events_the_client_may_see() {
         .await;
     let exported: Value = serde_json::from_str(&text_content(&exported)).expect("json export");
     let exported = event_ids(&exported);
-    assert!(exported.contains(&visible_bound));
-    assert!(!exported.contains(&hidden_other_connection) && !exported.contains(&hidden_global_gui));
+    assert!(exported.contains(&visible_own));
+    assert!(
+        !exported.contains(&hidden_other_connection)
+            && !exported.contains(&hidden_global_gui)
+            && !exported.contains(&hidden_bound_gui)
+    );
 
     // The limit counts visible events: the newest visible one is returned.
     let newest = event_ids(
@@ -587,7 +598,7 @@ async fn audit_tools_return_only_events_the_client_may_see() {
     );
     assert_eq!(newest.len(), 1);
 
-    for hidden in [hidden_other_connection, hidden_global_gui] {
+    for hidden in [hidden_other_connection, hidden_global_gui, hidden_bound_gui] {
         let error = mcp_error(
             agent
                 .try_call("get_audit_entry", json!({ "id": hidden }))
@@ -596,9 +607,9 @@ async fn audit_tools_return_only_events_the_client_may_see() {
         assert!(error.message.contains("not found"), "{error:?}");
     }
     let entry = agent
-        .call_json("get_audit_entry", json!({ "id": visible_bound }))
+        .call_json("get_audit_entry", json!({ "id": visible_own }))
         .await;
-    assert_eq!(entry["id"], json!(visible_bound));
+    assert_eq!(entry["id"], json!(visible_own));
 }
 
 // ---------------------------------------------------------------------------

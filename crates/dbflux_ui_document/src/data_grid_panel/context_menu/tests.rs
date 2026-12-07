@@ -232,6 +232,7 @@ fn full_parts() -> CellMenuParts {
         }],
         generate_sql: true,
         can_chart: true,
+        can_explain: true,
         find_similar: Some(action_entry(
             "find-similar-rows",
             ContextMenuAction::FindSimilarRows,
@@ -531,7 +532,12 @@ fn the_submenus_hold_their_groups() {
     let more = &submenu(&menu, "more").children;
     assert_eq!(
         ids(more),
-        vec!["generate-sql", "chart-this-query", "find-similar-rows"]
+        vec![
+            "generate-sql",
+            "chart-this-query",
+            "explain-this-query",
+            "find-similar-rows"
+        ]
     );
     assert_eq!(
         ids(&submenu(more, "generate-sql").children),
@@ -617,6 +623,7 @@ fn an_empty_submenu_is_left_out() {
         row_actions: Vec::new(),
         generate_sql: false,
         can_chart: false,
+        can_explain: false,
         find_similar: None,
         toolbar: Vec::new(),
         ..full_parts()
@@ -779,4 +786,90 @@ fn like_filter_escapes_wildcards_without_a_backslash_escape_literal() {
         like_contains_filter(&dialect, "\"name\"", "bob"),
         "\"name\" LIKE '%bob%'"
     );
+}
+
+mod document_mutations {
+    use super::super::document_mutation_for_row;
+    use dbflux_components::components::data_table::ContextMenuAction;
+    use dbflux_core::{CollectionRef, ColumnKind, ColumnMeta, MutationRequest, Value};
+
+    fn doc_column(name: &str, is_primary_key: bool) -> ColumnMeta {
+        ColumnMeta {
+            name: name.to_string(),
+            type_name: String::new(),
+            kind: ColumnKind::Unknown,
+            nullable: true,
+            is_primary_key,
+        }
+    }
+
+    fn collection() -> CollectionRef {
+        CollectionRef::new("app", "users")
+    }
+
+    /// A projection that excludes `_id` and has no PK metadata still copies as
+    /// an insert, while update and delete have no identity and yield nothing.
+    #[test]
+    fn copy_as_insert_works_without_an_id_column_or_pk_metadata() {
+        let columns = [doc_column("name", false), doc_column("age", false)];
+        let row = [Value::Text("Ada".into()), Value::Int(36)];
+
+        let insert = document_mutation_for_row(
+            &columns,
+            &row,
+            &collection(),
+            ContextMenuAction::CopyAsInsert,
+        );
+
+        match insert {
+            Some(MutationRequest::DocumentInsert(insert)) => {
+                assert_eq!(insert.collection, "users");
+                assert_eq!(
+                    insert.documents,
+                    vec![serde_json::json!({ "name": "Ada", "age": 36 })]
+                );
+            }
+            other => panic!("expected a document insert, got {other:?}"),
+        }
+
+        for action in [
+            ContextMenuAction::CopyAsUpdate,
+            ContextMenuAction::CopyAsDelete,
+        ] {
+            assert!(document_mutation_for_row(&columns, &row, &collection(), action).is_none());
+        }
+    }
+
+    #[test]
+    fn non_finite_float_primary_key_never_becomes_a_null_filter() {
+        let columns = [doc_column("score", true), doc_column("name", false)];
+
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let row = [Value::Float(number), Value::Text("Ada".into())];
+            for action in [
+                ContextMenuAction::CopyAsUpdate,
+                ContextMenuAction::CopyAsDelete,
+            ] {
+                assert!(document_mutation_for_row(&columns, &row, &collection(), action).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn finite_float_primary_key_still_keys_a_delete() {
+        let columns = [doc_column("score", true)];
+        let row = [Value::Float(1.5)];
+
+        match document_mutation_for_row(
+            &columns,
+            &row,
+            &collection(),
+            ContextMenuAction::CopyAsDelete,
+        ) {
+            Some(MutationRequest::DocumentDelete(delete)) => {
+                assert_eq!(delete.filter.filter, serde_json::json!({ "score": 1.5 }));
+            }
+            other => panic!("expected a document delete, got {other:?}"),
+        }
+    }
 }

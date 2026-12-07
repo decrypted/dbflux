@@ -23,6 +23,8 @@ AI Client (Claude Desktop / Cursor / any MCP client)
 
 The MCP server and the DBFlux GUI app are independent processes. They share the same unified SQLite database at `~/.local/share/dbflux/dbflux.db` (profiles, governance, audit, history, sessions). Governance configured in the GUI (trusted clients, roles, policies, per-connection settings) is read by the server from that database on startup. The `--config-dir` flag is accepted for CLI compatibility but does not relocate the unified database; governance and audit always read from `~/.local/share/dbflux/dbflux.db`.
 
+**Trust boundary.** Approvals, policies and trusted clients are stored in the local `dbflux.db` without integrity protection. Any process running as your user with shell or file access, including an agent that has a shell, can edit them directly, for example approve its own pending execution with `sqlite3`. MCP governance is therefore a boundary only against agents restricted to the MCP surface; do not give an agent both MCP access and a shell or file access to your data directory.
+
 ## 2. Running the MCP Server
 
 ### Build
@@ -85,7 +87,7 @@ Every AI request is enforced through all of these layers in order:
 5. **Approval path**: an Ask decision queues the call as a pending execution. A person approves or rejects it in DBFlux, and an approved call runs once when the agent repeats it with the same arguments.
 6. **Audit trail**: every decision is appended to `aud_audit_events` in the unified SQLite database and is queryable/exportable. See `docs/AUDIT.md` for the full event schema.
 
-Tools that take no connection (`list_connections`, the script tools except `execute_script`, the audit tools, `list_pending_executions` and `get_pending_execution`) skip the connection gate and are evaluated against a scope with no connection. On that scope every active trusted client holds `builtin/read-only` plus every role and policy it is assigned on any connection with MCP enabled. A client that may write on one connection can therefore create and update scripts, subject to the same Allow, Ask or Deny decisions; a client with no connection assignments keeps read-only access. The scope is computed when the MCP server starts, so restart the agent's MCP session after changing assignments.
+Tools that take no connection (`list_connections`, the script tools except `execute_script`, the audit tools, `list_pending_executions`, `get_pending_execution` and `wait_for_approval`) skip the connection gate and are evaluated against a scope with no connection. On that scope every active trusted client holds `builtin/read-only` plus every role and policy it is assigned on any connection with MCP enabled. A client that may write on one connection can therefore create and update scripts, subject to the same Allow, Ask or Deny decisions; a client with no connection assignments keeps read-only access. The scope is computed when the MCP server starts, so restart the agent's MCP session after changing assignments.
 
 All six layers run inside the server process on every `tools/call` request. None can be bypassed from the client side.
 
@@ -127,12 +129,15 @@ All six layers run inside the server process on every `tools/call` request. None
 | Scripts | `execute_script` | computed | Execute a saved database-query script against a connection. Classification is derived from the script body. An approval covers the script's content, not only its path. Lua, Python and Bash scripts are rejected (see below) |
 | Approval | `request_execution` | admin | Queue a call for approval by a person. Once approved, call the tool itself with the same arguments to run it once. Not available for `execute_script`, which queues its own approval |
 | Approval | `list_pending_executions` | read | View the calling client's executions awaiting approval; other clients' executions are never listed |
-| Approval | `get_pending_execution` | read | Retrieve details of one of the calling client's pending executions; another client's is reported as not found. A rejected one returns `status: "rejected"` and the reason the person gave |
+| Approval | `get_pending_execution` | read | Retrieve details of one of the calling client's pending executions; another client's is reported as not found. An approved, rejected or expired one returns that status, and a rejected one also the reason the person gave |
+| Approval | `wait_for_approval` | read | Wait, without polling, until one of the calling client's pending executions is decided or `timeout_secs` (default 60, from 1 to 120) elapse. Returns `approved`, `rejected` (with the reason), `expired`, `still_pending` or `not_found`; another client's request is reported as not found |
 | Approval | `approve_execution` | — | Always denied over MCP. A person approves in DBFlux |
 | Approval | `reject_execution` | — | Always denied over MCP. A person rejects in DBFlux |
-| Audit | `query_audit_logs` | read | Search and filter the audit trail, limited to what the client may see (see below) |
-| Audit | `get_audit_entry` | read | Retrieve a single audit log entry by ID, if the client may see it |
-| Audit | `export_audit_logs` | read | Download audit log entries as CSV or JSON, limited like `query_audit_logs` |
+| Audit | `query_audit_logs` | read | Search and filter the calling client's own audit trail (default limit 100, maximum 1000) |
+| Audit | `get_audit_entry` | read | Retrieve one of the calling client's audit log entries by ID; another actor's entry is reported as not found |
+| Audit | `export_audit_logs` | read | Download the calling client's audit log entries as CSV or JSON (default limit 100, maximum 1000) |
+
+The audit tools only see the calling client's own events. `query_audit_logs` and `export_audit_logs` force the actor filter to the calling client's id (an `actor_id` argument is ignored), and `get_audit_entry` reports an entry recorded for another actor as not found. `limit` defaults to 100 and is capped at 1000 for both query and export.
 
 When the driver fails a `select_data`, `count_records`, `aggregate_data` or `describe_object` call and the table or collection is not listed in the schema metadata of the database or schema that was queried, the error says where the name was looked up and lists the closest listed names. It reads "is not listed", because the table may not exist or the connection may not have access to it. If the call did not pass `database` and the server lists more than one database, the error adds that the table may be in another one. For tables, not collections, `count_records`, `aggregate_data`, and `select_data` where it is not checked before running (see below), do the same for a column named in `where` or `order_by`. A hint only includes names the client is allowed to list: table names need `list_tables`, column names need `describe_object`, and the database details need `list_databases`. The driver's own error text is kept at the end. The lookup runs only after the driver has failed the call, and drivers that do not expose this metadata return the original error.
 
@@ -173,9 +178,10 @@ An actor can hold several policies on a connection, directly and through roles. 
 
 ### The approval flow
 
-1. The agent calls a tool whose class the policy decides as Ask. The server queues the call as a pending execution, records an `mcp_authorize` audit event with outcome `pending`, and answers with a JSON-RPC error whose data is `{"code": "approval_required", "status": "pending", "pending_id": "..."}`.
+1. The agent calls a tool whose class the policy decides as Ask. The server queues the call as a pending execution, records an `mcp_authorize` audit event with outcome `pending`, and answers with a normal result, not an error, whose structured content is `{"code": "approval_required", "status": "pending", "pending_id": "...", "wait_tool": "wait_for_approval", ...}` and whose text tells the agent what to do next.
 2. A person approves or rejects the call in DBFlux (**Workspace → Pending Approvals**). The server and the app share the queue through `dbflux.db`, so a call queued by `dbflux mcp` appears in the app.
-3. The agent calls the same tool again with the same arguments. The server finds the approval that matches the actor, connection, tool and arguments, consumes it, and runs the call. The `mcp_authorize` event of that call has outcome `success` and names the approval in `details_json.pending_execution_id`.
+3. The agent calls `wait_for_approval` with the `pending_id`. It re-reads the shared queue about once a second, for at most `timeout_secs` (default 60, maximum 120), and returns `approved`, `rejected`, `expired` or `still_pending`; on `still_pending` the agent calls it again. A waiting call does not block other calls on the same session.
+4. After `approved`, the agent calls the same tool again with the same arguments. The server finds the approval that matches the actor, connection, tool and arguments, consumes it, and runs the call. The `mcp_authorize` event of that call has outcome `success` and names the approval in `details_json.pending_execution_id`.
 
 One approval runs one call. Repeating the call again queues a new request, and so does changing any argument. A rejected call never runs. An approval expires 24 hours after the call was queued.
 
@@ -183,9 +189,15 @@ An `execute_script` call names a file, which can change after you approve it. It
 
 Approvals bind an agent that can reach DBFlux only through MCP. An agent that can also run commands as you can edit `dbflux.db`, mark its own requests approved, register itself as a trusted client or start the server with another `--client-id`, so for such an agent the database credentials of the connection, not the approval queue, decide what it can do.
 
-After a rejection, `get_pending_execution` returns `status: "rejected"` and a `reason` field with the text the person typed when rejecting, trimmed and capped at 500 characters, or `null` when they gave none. The same reason is recorded in the `mcp_reject_execution` audit event.
+The approval queue is bounded per actor. Requesting a call that is identical (same actor, connection, tool and arguments) to one already pending and unexpired returns that pending entry instead of creating another. An actor may have at most 20 pending, unexpired approvals; the 21st distinct request is denied with an error whose message says the per-actor limit of 20 pending approvals was reached and to resolve or wait for expiry of the existing ones. On the policy-ask path, the denial is audited as an `mcp_authorize` event with outcome `failure`. An explicit `request_execution` call that reaches the limit is audited as an `mcp_tool_execute_failed` event with outcome `failure`. Expired entries do not count toward the limit. The cap and the deduplication are enforced by each runtime against the shared `dbflux.db` and are not atomic across runtimes: two runtimes that read the queue at the same time can both add an entry, so an actor may briefly exceed 20 pending approvals or hold duplicate entries.
 
-`request_execution` queues a call explicitly, with the same result as calling the tool under Ask. `request_execution`, `list_pending_executions` and `get_pending_execution` only create or read queue entries, so under Ask they run without being queued themselves.
+`wait_for_approval` returns `next_action`: `repeat_identical_call` for `approved`, `do_not_retry` for `rejected` and `expired`, and `call_wait_for_approval_again` for `still_pending`. `get_pending_execution` reports the same real status (`approved`, `rejected`, `expired`) instead of not found, so agents can tell them apart, but agents should prefer `wait_for_approval` over polling it.
+
+An agent that can run a background command can watch the queue instead of calling `wait_for_approval`. The `approval_required` result carries `watch_command`, a ready-to-run `<dbflux> mcp approvals watch --pending-id <id>`. It reads the same `dbflux.db` about once a second, prints exactly one JSON line `{"event": "approved" | "rejected" | "expired" | "not_found", "pending_id": ..., "tool_id": ..., "actor_id": ..., "connection_id": ..., "reason": ...}` (`reason` only for a rejection that has one) and exits `0`; `not_found` exits `1`. With `--timeout <secs>` it prints `{"event": "still_pending", "pending_id": ...}` and exits `124` when nobody decided in time. Without `--pending-id` it streams one line per event (`pending`, `approved`, `rejected`, `expired`) until `--timeout` (exit `0`) or forever, including the requests already pending at start; `--client-id <id>` keeps only that actor's requests. Stream mode reports a decision only for a request it already announced as `pending`: a request created and decided within one poll (about a second) produces no line, so follow a specific request with `--pending-id`. Every line is flushed at once. If `dbflux.db` cannot be opened, the command writes an error to stderr and exits non-zero. `dbflux mcp approvals watch --help` lists the events and exit codes.
+
+After a rejection, `wait_for_approval` and `get_pending_execution` return `status: "rejected"` and a `reason` field with the text the person typed when rejecting, trimmed and capped at 500 characters, or `null` when they gave none. The same reason is recorded in the `mcp_reject_execution` audit event.
+
+`request_execution` queues a call explicitly, with the same result as calling the tool under Ask. `request_execution`, `list_pending_executions`, `get_pending_execution` and `wait_for_approval` only create or read queue entries, so under Ask they run without being queued themselves.
 
 MCP clients can never approve or reject: `approve_execution` and `reject_execution` are denied over MCP whatever the policies say, with the error code `self_approval_forbidden`, and each attempt is audited. Only a person resolves pending executions, in the DBFlux UI.
 
@@ -204,7 +216,9 @@ MCP clients can never approve or reject: `approve_execution` and `reject_executi
 
 SQL Server, Turso, external IPC drivers, DynamoDB, CloudWatch and InfluxDB cannot enforce read-only, and neither can Redis Cluster connections or Redis servers that cannot answer `COMMAND INFO`. On those connections, and on any connection whose session already has an open transaction, the script is governed as `write`: the policy's decision for `write` applies (Allow, Ask or Deny), and the audit records `write`.
 
-The database stops data modification in the session, except on temporary tables, which a read-only transaction in PostgreSQL and MySQL may still change, and it does not stop functions with external effects, such as PostgreSQL `dblink_exec`, `lo_export`, `pg_terminate_backend` and advisory locks, or MySQL `GET_LOCK`. The classifier therefore treats calls to those and similar built-in functions as writes or admin calls, even in a `SELECT` and when the name is schema-qualified or quoted: session and server control (`pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `set_config`, replication slot functions), server files (`pg_read_file`, `pg_ls_dir`, `lo_import`, `lo_export`, MySQL `LOAD_FILE`, SQLite `load_extension`, SQL Server `OPENROWSET`), sequences (`nextval`, `setval`), `dblink` and `dblink_exec`, advisory and named locks, `pg_notify`, `query_to_xml`, SQL Server `OPENQUERY`, and `EXEC` of `xp_*` and server configuration procedures. Functions you define yourself are not looked into. For a read-only MCP client, least-privilege database credentials remain the real boundary.
+On SQL Server and InfluxDB the class comes from a lexical reading of the text, which fails closed. On SQL Server a batch is a `read` only when it is a single `SELECT` or `WITH` statement with no other statement keyword, `INTO` clause or side-effect function outside comments, strings and quoted names, because T-SQL needs no `;` between statements and runs the rest of a batch after an unknown first word fails: `EXPLAIN`, `DESC`, `DESCRIBE` and `SHOW` are not T-SQL and rate above `read`. On InfluxDB, `SELECT ... INTO`, any write or destructive statement after a `;` (later reads stay reads; the most dangerous statement decides), Flux `to()` under any spelling, a `host:` argument and any Flux import outside a short list of pure packages rate above `read`. The check is not a parser: it cannot see what a called procedure does, and it also refuses harmless text such as a column named like a statement keyword. The database role remains the boundary.
+
+The database stops data modification in the session, except on temporary tables, which a read-only transaction in PostgreSQL and MySQL may still change, and it does not stop functions with external effects, such as PostgreSQL `dblink_exec`, `COPY ... TO PROGRAM`, `lo_export`, `pg_terminate_backend` and advisory locks, or MySQL `GET_LOCK` and user-defined functions. The classifier therefore treats calls to those and similar built-in functions as writes or admin calls, even in a `SELECT` and when the name is schema-qualified or quoted: session and server control (`pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `set_config`, replication slot functions), server files (`pg_read_file`, `pg_ls_dir`, `lo_import`, `lo_export`, MySQL `LOAD_FILE`, SQLite `load_extension`, SQL Server `OPENROWSET`), sequences (`nextval`, `setval`), `dblink` and `dblink_exec`, advisory and named locks, `pg_notify`, `query_to_xml`, SQL Server `OPENQUERY`, and `EXEC` of `xp_*` and server configuration procedures. Functions you define yourself are not looked into. For a read-only MCP client, least-privilege database credentials remain the real boundary.
 
 Redis and MongoDB scripts are classified command by command: every line of a Redis script and every MongoDB statement (each `db.` that starts a line or follows a `;`) counts, and the strictest class wins. Redis `EVAL`, `EVALSHA`, `FCALL` and server commands such as `CONFIG`, `SHUTDOWN`, `CLIENT`, `DEBUG` and `REPLICAOF` are `admin`.
 
@@ -241,6 +255,20 @@ When a connection's profile has **Read-only** switched on in the Connection Mana
 `execute_script` governs a read script as `write` on a driver that cannot enforce read-only, as described above, so on a read-only connection with such a driver it is denied too. `select_data`, `count_records` and the other read tools still run.
 
 The MCP server reads the setting from `dbflux.db` on every call, so a change made in the GUI applies to the next call without restarting the server. If the server cannot read the file, it treats the connection as read-only.
+
+### Cancelling a tool call
+
+When the MCP client cancels a request (`notifications/cancelled`), the server stops the tool call as far as the database allows, and never answers that it stopped work that keeps running:
+
+- **Nothing sent yet.** A call cancelled before its statement reaches the database sends nothing and answers `Cancelled before anything was sent to the database.`
+- **Reads and metadata.** Most reads (`select_data`, `count_records`, the schema tools, `explain_query`) run on the connection every request shares, on every driver, so cancelling could stop another request's statement: they run until the database finishes them and the call returns their result. Only a read that runs on its own isolated session (DuckDB today) is stopped through the driver's query cancellation.
+- **Writes, DDL, destructive calls and write scripts.** Once the statement is sent there is no going back: the statement, and any remaining statements of the same operation, run until the database finishes them, and the call returns their result.
+
+While the DBFlux window is open, a running tool call also appears in its background tasks panel, and the Cancel button of that row follows the same rules: a call that has not sent anything yet is stopped, while a call on a shared connection or past its point of no return answers that cancelling is not supported and shows the reason on the row. The row reads **Cancelling** from the request until the process reports what the cancel did, even for a call it will refuse to stop: a cancel it refuses (a shared connection, a call past its point of no return, or a request it could not deliver) returns the row to **Running** with that reason while the call continues, and the row never reads **Cancelled** while the work keeps running.
+
+The row is best effort. It appears only when the open window accepts the registration, which is sent in the background, so a very short call may finish before its row appears. Either way the call runs exactly the same; only the row is missing.
+
+The server logs the outcome of every cancel.
 
 ## 6. Built-in Policies and Roles
 
@@ -438,7 +466,7 @@ To avoid polluting developer machines during tests:
 
 ### Call answered with `approval_required`
 
-- The policy decides the call's class as Ask. Approve the pending execution named by `pending_id` in **Workspace → Pending Approvals**, then repeat the call with the same arguments.
+- The policy decides the call's class as Ask. This is a normal result, not an error: the call has not run. Approve the pending execution named by `pending_id` in **Workspace → Pending Approvals**; the agent learns of it through `wait_for_approval` and then repeats the call with the same arguments.
 - Repeating the call with different arguments queues a new request instead of using the approval.
 - An agent cannot approve its own calls: `approve_execution` and `reject_execution` are always denied over MCP (`self_approval_forbidden`).
 
@@ -446,7 +474,6 @@ To avoid polluting developer machines during tests:
 
 - Verify filters (`actor_id`, `tool_id`, time range, decision) are not over-restrictive.
 - `export_audit_logs` is classified as the `read` execution class.
-- The audit tools return the client's own events, and other events only on connections that are enabled for MCP and on which a policy assigned to the client, on that connection, allows the tool. The global assignment every trusted client gets does not count. Activity in the app, or of other clients, on any other connection is left out, and `get_audit_entry` answers "not found" for it. A `limit` counts the events returned, not the events filtered out.
 
 ### Where the server logs
 

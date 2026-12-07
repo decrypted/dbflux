@@ -26,6 +26,7 @@ pub use repositories::qry_saved_document_queries::{
 };
 pub use repositories::qry_saved_queries::{SavedQueryRepo, SavedQuerySummary};
 pub use repositories::sch_schema_snapshots::{SchemaSnapshotRepo, SchemaSnapshotSummary};
+pub use repositories::snp_snippets::{SnippetDraft, SnippetError, SnippetRecord, SnippetRepo};
 pub use repositories::state::{
     query_history::QueryHistoryRepository,
     recent_items::RecentItemsRepository,
@@ -40,5 +41,5 @@ pub use repositories::{
     proxy_profiles::ProxyProfileRepository, services::ServiceRepository,
     settings::SettingsRepository, ssh_tunnel_profiles::SshTunnelProfileRepository,
 };
-pub use service_configs::load_service_configs;
-pub use ssh_tunnel_profiles::load_ssh_tunnel_profiles;
+pub use service_configs::{load_service_configs, try_load_service_configs};
+pub use ssh_tunnel_profiles::{load_ssh_tunnel_profiles, try_load_ssh_tunnel_profiles};

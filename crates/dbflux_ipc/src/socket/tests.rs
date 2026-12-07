@@ -653,7 +653,7 @@ fn socket_names_cannot_leave_the_directory() {
     assert!(error.to_string().contains("limit"), "{error}");
 }
 
-#[cfg(feature = "telemetry")]
+#[cfg(feature = "app-control-client")]
 #[test]
 fn native_pipe_mapping_preserves_the_app_control_name() {
     let expected = if cfg!(debug_assertions) {

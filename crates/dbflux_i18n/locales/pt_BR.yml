@@ -624,6 +624,8 @@ connection_manager:
       hide_passphrase: Ocultar frase secreta
     hint:
       no_native_picker: Este sistema não tem um seletor de arquivos nativo — digite ou cole o caminho do pacote acima.
+      external_refs: As referências de valor listadas são lidas nesta máquina
+      external_refs_body: "Ao conectar, cada referência listada acima (variável de ambiente, arquivo, dotenv, SSM ou Secrets Manager) é lida nesta máquina, e a que preenche a senha é enviada ao host que a conexão usa. Importe apenas pacotes de confiança."
       leave_empty_skip: Deixe vazio para ignorar.
       select_profile_or_skip: "Selecione um perfil ou ignore:"
     modal_title: Importar
@@ -649,6 +651,11 @@ connection_manager:
         one: "%{count} valor pode ser necessário após a importação — os segredos omitidos do pacote podem ser informados ou ignorados."
         many: "%{count} valores podem ser necessários após a importação — os segredos omitidos do pacote podem ser informados ou ignorados."
       driver_not_installed_banner: Uma ou mais conexões referenciam um driver que não está instalado nesta máquina e serão ignoradas.
+      hooks_disabled_banner: "Os hooks importados ficam desativados"
+      hooks_disabled_body: "Os hooks de um pacote não são executados até você ativá-los na aba Hooks da conexão. Leia cada um antes."
+      hooks_title: "Hooks de “%{name}”"
+      value_refs_title_host: "“%{name}” lê isto nesta máquina e se conecta a %{host}"
+      value_refs_title: "“%{name}” lê isto nesta máquina"
     review:
       intro: "Confira o que cada conexão executaria e leria neste computador:"
       connection: "%{name} (%{host})"
@@ -670,7 +677,7 @@ connection_manager:
       param_flagged: "%{key} = %{value} (requer confirmação)"
     consent:
       hooks_title: "Hooks executam programas neste computador"
-      hooks_body: "Os hooks listados acima são executados com as suas permissões sempre que a conexão deles conecta ou desconecta. Eles só são importados se você marcar a caixa abaixo. Marque-a apenas se confiar em quem criou este pacote."
+      hooks_body: "Os hooks listados acima executam programas com as suas permissões quando a conexão deles conecta ou desconecta. Eles só são importados se você marcar a caixa abaixo, e chegam desativados: nenhum é executado até você ativá-lo na aba Hooks da conexão. Marque-a apenas se confiar em quem criou este pacote."
       hooks_checkbox: "Importar os hooks listados acima"
       values_title: "Algumas fontes de valores e parâmetros do driver precisam da sua confirmação"
       values_body: "As fontes de valores destacadas leem variáveis de ambiente, arquivos ou segredos na nuvem neste computador e enviam o valor ao host da conexão. Os parâmetros do driver destacados podem enfraquecer o envio da senha. Sem a caixa marcada, as conexões são importadas sem eles e você informa esses valores."
@@ -1355,6 +1362,9 @@ document:
       source: "Erro na origem do gráfico: %{error}"
       no_connection_selected: Nenhuma conexão selecionada
       connection_not_found: Conexão não encontrada
+      connection_error: "Erro de conexão: %{error}"
+      several_statements: "Um gráfico executa uma única instrução; esta consulta tem %{count}."
+      not_a_read: "Um gráfico só executa instruções que leem dados."
       collection_source_unsupported: "Origem de coleção não compatível com ChartDocument; abra por meio de DataDocument"
       database_missing: "Este gráfico foi salvo para o banco de dados '%{database}', que não está nesta conexão, por isso não foi executado. Se o banco de dados for novo, atualize a conexão."
       database_not_opened: "Não foi possível abrir o banco de dados '%{database}' para este gráfico."
@@ -1384,6 +1394,169 @@ document:
         empty: Nenhuma combinação de dimensões
         connection_not_found: Conexão não encontrada ou inativa
         catalog_unsupported: A conexão não oferece suporte a catálogo de métricas
+  query_plan:
+    tab:
+      title: Plano
+      analyzed: "analisado"
+    view:
+      switch: Visualização do plano
+      diagram: Diagrama
+      tree: Árvore
+      raw: Bruto
+    rows:
+      one: "%{count} linha"
+      many: "%{count} linhas"
+    run_mode:
+      switch: "Modo do plano"
+      estimate: "Estimar"
+      analyze: "Analisar"
+    analyze:
+      refusal:
+        title: "Analisar não está disponível para esta instrução."
+        changes_data: "Ela altera dados, então apenas a estimativa é executada."
+        several: "Analisar executa uma instrução por vez."
+      gate:
+        title: "Analisar executa esta consulta em %{connection}"
+        body: "A instrução é executada de verdade para medir o tempo e as linhas reais. O que ela fizer fora da transação, como bloqueios ou chamadas remotas, continua acontecendo."
+        production: "%{connection} é uma conexão de produção."
+        cancel: "Cancelar"
+        run: "Executar análise"
+    scope:
+      selection: "Seleção L%{start}–%{end}"
+      script: "Script inteiro · %{count} instruções"
+    totals:
+      cost: custo total
+      rows: linhas
+      planning: "planejamento"
+      execution: "execução"
+    controls:
+      zoom_out: Diminuir zoom
+      zoom_in: Aumentar zoom
+      zoom_reset: Redefinir zoom
+      fit: Ajustar
+    warnings:
+      one: 1 aviso.
+      many: "%{count} avisos."
+      estimate_gap: "%{node} retornou %{actual} contra uma estimativa de %{estimated} (%{ratio})."
+    node:
+      costliest: MAIS CARO
+      table: tabela
+      index: índice
+      cost: custo
+      rows: linhas
+      self: próprio
+      slowest: "MAIS LENTO"
+      est: "est."
+      actual: "real"
+    tree:
+      node: Nó
+      index: Índice
+      cost: Custo
+      self_cost: Custo próprio
+      rows: Linhas
+      on_relation: em
+      est_rows: "Linhas est."
+      actual_rows: "Linhas reais"
+      time: "Tempo"
+      loops: "Laços"
+      self_time: "Tempo próprio"
+    raw:
+      copy: Copiar
+    footer:
+      nodes:
+        one: "%{count} nó"
+        many: "%{count} nós"
+      not_run: consulta não executada
+      analyze_cancelled: "Análise cancelada"
+      analyze_failed: "Análise falhou"
+      format:
+        json: Plano em JSON
+        xml: Plano em XML
+        text: Plano em texto
+      analyzed: "Analisado · a consulta foi executada"
+    inspector:
+      node: "nó %{id}"
+      estimate: Estimativa
+      reads: Lê
+      details: Detalhes
+      startup_cost: Custo de início
+      total_cost: Custo total
+      self_cost: Custo próprio
+      rows: Linhas
+      relation: Relação
+      index: Índice
+      actual: "Real"
+      rows_per_loop: "Linhas por laço"
+      startup_time: "Tempo de início"
+      total_time: "Tempo total"
+      self_time: "Tempo próprio"
+      loops: "Laços"
+      versus: "Em relação à estimativa"
+      versus_more: "%{ratio} mais linhas"
+      versus_fewer: "%{ratio} menos linhas"
+      versus_same: "Como estimado"
+    loading:
+      running: Calculando o plano da consulta…
+      cancel: Cancelar
+      analyzing: "Executando a consulta para medi-la…"
+    state:
+      retry: Tentar novamente
+      unsupported:
+        title: Este driver não oferece suporte a planos de consulta
+        body: "%{connection} não tem plano para mostrar para os seus comandos."
+      multi_statement:
+        title: Mais de uma instrução
+      failed:
+        title: Falha no plano
+      origin_gone: "A conexão da qual este resultado veio não está mais conectada. Reconecte-a e execute a consulta novamente para explicá-la."
+      origin_database_changed: "O banco de dados em que este resultado foi executado (%{origin}) não é mais o que esta conexão está usando (%{current}). Volte para %{origin} e explique a consulta novamente; um plano obtido agora descreveria outro banco de dados."
+      editor_database_changed: "O banco de dados deste editor (%{origin}) não é mais o que esta conexão está usando (%{current}). Volte para %{origin} e explique a consulta novamente; um plano obtido agora descreveria outro banco de dados."
+      analyze_connection_changed: "O editor agora aponta para uma conexão diferente daquela em que este plano foi feito. Execute Explain novamente na nova conexão antes de analisar."
+      analyze_database_changed: "O editor está em um banco de dados diferente daquele em que este plano foi feito. Execute Explain novamente antes de analisar."
+      analyze_query_running: "Ainda há uma consulta em execução neste editor. Aguarde o término ou cancele-a e execute a análise."
+      cancelled:
+        title: Plano cancelado
+    explain:
+      unavailable: "%{connection} não oferece planos de consulta"
+    tooltip:
+      diagram_body: "O plano como grafo: uma caixa por etapa, lida da esquerda e terminando no resultado final."
+      tree_body: "O plano como lista recuada, com os números em colunas."
+      raw_body: O plano exatamente como o motor o devolveu.
+      totals_title: Totais do plano
+      totals_body: "Custo total do plano inteiro, em unidades do planejador, e as linhas que ele espera devolver."
+      cost_title: Custo estimado
+      cost_body: "Nas unidades do próprio planejador, incluindo os filhos. Compare apenas dentro deste plano."
+      startup_cost_title: Custo de início
+      startup_cost_body: Custo estimado antes de a primeira linha poder ser devolvida.
+      self_cost_title: Custo próprio
+      self_cost_node_body: "Parcela do total do plano gasta apenas neste nó, sem os filhos."
+      self_cost_column_body: "Custo do nó menos o dos filhos, como parcela do total do plano. A barra mostra a mesma parcela."
+      rows_title: Linhas estimadas
+      rows_body: Linhas que esta etapa passa para a seguinte. Uma linha mais grossa significa mais linhas.
+      costliest_title: Mais caro
+      costliest_body: O nó com o maior custo próprio neste plano.
+      index_title: Índice
+      index_body: O índice que esta etapa usa para encontrar linhas.
+      relation_title: Relação
+      relation_body: A tabela ou visão que esta etapa lê.
+      condition_body: "A condição que melhor explica esta etapa, como o motor a informa."
+      estimate_body: "Calcula o plano da consulta sem executá-la."
+      analyze_body: "Executa a consulta e mede o tempo e as linhas reais. Estimar apenas calcula o plano."
+      totals_analyzed_body: "Planejamento é o tempo gasto construindo o plano. Execução é o tempo gasto executando-o. Ambos são medidos no servidor."
+      edge_actual_title: "Linhas reais"
+      edge_actual_body: "Linhas que esta etapa passou para a seguinte, somando todas as suas execuções. Uma linha mais grossa significa mais linhas."
+      gap_title: "Linhas fora da estimativa"
+      gap_body: "Voltaram %{actual} contra uma estimativa de %{estimated}, a maior diferença deste plano."
+      slowest_title: "Mais lento"
+      slowest_body: "O nó com o maior tempo próprio deste plano."
+      actual_rows_title: "Linhas reais"
+      actual_rows_body: "Linhas que esta etapa retornou em cada execução, para comparar com a estimativa ao lado."
+      time_title: "Tempo"
+      time_body: "Tempo gasto nesta etapa e em seus filhos, somado em todas as suas execuções."
+      self_time_title: "Tempo próprio"
+      self_time_body: "Tempo gasto apenas neste nó, sem seus filhos, como parte do tempo de execução. A barra mostra a mesma proporção."
+      loops_title: "Laços"
+      loops_body: "Quantas vezes o motor executou esta etapa. O tempo é o total de todos os laços; as linhas são por laço, como a estimativa."
   code:
     gutter:
       run_statement: Executar esta instrução
@@ -1403,11 +1576,12 @@ document:
       refresh: Atualizar
       cancel: Cancelar
       run: Executar
-      last_run: "última execução %{seconds} s"
       read_only: Somente leitura
       saved: Salvo
       save: Salvar
+      format: Formatar
       formatter_unavailable: Formatador indisponível
+      go_to_query_error: Ir para o erro da consulta
       query_history: Histórico de consultas
       explain_query: Explicar consulta
       explain_tooltip: Mostra o plano da seleção ou da instrução sob o cursor, sem executá-la
@@ -1423,6 +1597,31 @@ document:
       show_results: "Mostrar resultados"
       results_right: "Mostrar os resultados à direita"
       results_bottom: "Mostrar os resultados abaixo"
+    completion_kind:
+      table: "tabela"
+      view: "visão"
+      schema: "esquema"
+      column: "coluna"
+      alias: "alias"
+      keyword: "palavra-chave"
+      cte: "cte"
+      snippet: "snippet"
+    snippets:
+      picker:
+        title: "Inserir snippet"
+        search_placeholder: "Buscar snippets de %{language}"
+        builtin: "Integrado"
+        no_match: "Nenhum snippet corresponde a “%{query}”"
+        empty: "Ainda não há snippets de %{language}"
+        empty_hint: "Os snippets pertencem a uma linguagem de consulta e só aparecem nos editores dessa linguagem. Adicione os seus em Configurações › Snippets."
+        count_one: "1 snippet"
+        count_many: "%{count} snippets"
+        hint_insert: "Enter Inserir"
+        hint_close: "Esc Fechar"
+        load_error: "Não foi possível carregar os snippets"
+        invalid_body: "O snippet “%{prefix}” tem um corpo inválido e não foi inserido"
+    layout:
+      split_save_failed: "Não foi possível salvar a divisão entre o editor e os resultados: %{error}"
     vim:
       normal: "NORMAL"
       insert: "INSERT"
@@ -1576,6 +1775,7 @@ document:
       task:
         run_script: "Executar script %{name}"
       copy_error: Copiar erro
+      go_to_error: Ir para o erro
       result_tab_title: "Resultado %{index}"
       count_rows_failed: Não foi possível contar as linhas da consulta
       next_rows_failed: "Não foi possível carregar mais linhas da consulta"
@@ -1761,7 +1961,7 @@ document:
         copy_as_json: "Copiar como JSON"
         copy_as_sql_in_list: "Copiar como lista IN de SQL"
         copy_as_insert_statements: "Copiar como instruções INSERT"
-        copy_as_markdown: "Copiar como tabela Markdown"
+        copy_as_markdown: Copiar como Markdown
         copy_column_name: Copiar nome da coluna
         view_document: Ver documento
         add_document: Adicionar documento
@@ -1788,6 +1988,7 @@ document:
         duplicate_row: Duplicar linha
         delete_row: Excluir linha
         chart_this_query: Criar gráfico desta consulta
+        explain_this_query: Explicar esta consulta
       submenu:
         copy_query:
           sql: Copiar como SQL
@@ -4410,6 +4611,9 @@ form:
     detached_hook_cleanup_failed: "Falha ao liberar as tarefas de hook de teste desacopladas do perfil '%{profile_name}' (%{profile_id}); IDs de tarefa no escopo [%{task_ids}]: %{error}"
     aws_credentials_missing: "Não foi possível resolver as credenciais da AWS do perfil '%{name}'. Adicione as credenciais a ~/.aws/credentials (ou use variáveis de ambiente / função IAM) e tente novamente. O DBFlux não armazena chaves de acesso da AWS — as credenciais são lidas diretamente pelo SDK da AWS."
     pipeline_stage_failed: "Etapa do pipeline '%{stage}': %{source}"
+  task:
+    test_connection: "Testar conexão — %{name}"
+    test_connection_point_of_no_return: "A tentativa de conexão já está em andamento e não pode mais ser interrompida."
 hooks:
   kind:
     lua: "Lua"
@@ -4728,6 +4932,12 @@ palette:
       name: "Adicionar pasta externa de scripts…"
     toggle_comment:
       name: Alternar comentário de linha
+    format_query:
+      name: Formatar consulta
+    insert_snippet:
+      name: "Inserir snippet"
+    go_to_query_error:
+      name: Ir para o erro da consulta
     open_history:
       name: Abrir histórico de consultas
     cancel_query:
@@ -4744,6 +4954,8 @@ palette:
       name: Mover aba para a direita
     export_results:
       name: Exportar resultados
+    results_copy_as_markdown:
+      name: Copiar como Markdown
     open_connection_manager:
       name: Abrir gerenciador de conexões
     disconnect:
@@ -4865,9 +5077,16 @@ settings:
       milliseconds: "ms"
     header:
       title: Geral
-      subtitle: "Aparência, inicialização, atualização e a rede de segurança para instruções perigosas."
+      subtitle: "Inicialização, atualização e a rede de segurança para instruções perigosas."
     appearance:
-      group: Aparência
+      subtitle: "Tema, cor de destaque, densidade, idioma, fontes e barras de rolagem."
+      accent:
+        label: "Cor de destaque"
+        dark: "Escuro"
+        light: "Claro"
+        reset: "Redefinir"
+        error: "Use uma cor como #RRGGBB."
+        help: "Botões primários, caixas marcadas, a barra de progresso, o cursor de texto, a seleção, o anel de foco e as linhas selecionadas. As cores de sintaxe mantêm as suas."
     startup:
       group: "Inicialização e sessão"
     refresh:
@@ -5050,6 +5269,9 @@ settings:
         "8s": "8 segundos"
         "15s": "15 segundos"
         never: "Manter até dispensar"
+    mcp_approval_notifications:
+      label: "Notificar quando um agente MCP solicitar aprovação"
+      hint: "Mostra uma notificação da área de trabalho, ou um aviso no app quando o DBFlux está em foco."
     share_stable_db:
       label: Usar o banco de dados estável
       error: Falha ao atualizar a configuração de banco de dados compartilhado
@@ -5176,6 +5398,9 @@ settings:
       open_script_file: Abrir arquivo de script…
       add_external_scripts_folder: "Adicionar pasta externa de scripts…"
       toggle_comment: Alternar comentário de linha
+      format_query: Formatar consulta
+      insert_snippet: "Inserir snippet"
+      go_to_query_error: Ir para o erro da consulta
       export_results: Exportar resultados
       clear_filter: Limpar filtro
       search_filter_history: Pesquisar no histórico de filtros
@@ -5193,6 +5418,7 @@ settings:
       results_duplicate_row: Duplicar linha
       results_copy_row: Copiar linha
       results_copy_cell: Copiar célula
+      results_copy_as_markdown: Copiar como Markdown
       toggle_record_view: Alternar visão de registro
       cycle_document_view: Alternar árvore / tabela / JSON
       cycle_result_view: "Alternar visão do resultado"
@@ -5578,6 +5804,9 @@ settings:
       get_pending_execution:
         name: Obter pendente
         description: Recupera os detalhes de uma execução pendente específica
+      wait_for_approval:
+        name: Aguardar aprovação
+        description: Aguarda até que uma execução pendente seja aprovada, rejeitada ou expire
       query_audit_logs:
         name: Consultar logs de auditoria
         description: Pesquisa e filtra a trilha de auditoria
@@ -5774,6 +6003,8 @@ settings:
       timeout_invalid: O timeout deve ser um número válido (milissegundos)
       duplicate_socket_id: "Já existe um serviço com o ID de socket '%{id}'"
       save_failed: "Falha ao salvar a configuração do serviço RPC: %{error}"
+      load_failed: "Não foi possível ler os serviços RPC salvos: %{error}"
+      save_blocked: "Os serviços RPC não foram salvos porque a lista salva não pôde ser lida. Reinicie o DBFlux e tente novamente."
     toast:
       saved: Serviço RPC salvo. É necessário reiniciar para aplicar as alterações.
       deleted: Serviço RPC excluído. É necessário reiniciar para aplicar as alterações.
@@ -5933,6 +6164,58 @@ settings:
       save_failed_copy: "Falha ao salvar: %{error}"
     toast:
       saved: Configurações de auditoria salvas.
+  snippets:
+    header:
+      title: "Snippets"
+      subtitle: "Modelos que você insere no editor de consultas por prefixo ou pelo seletor de snippets. Cada snippet pertence a uma linguagem de consulta."
+    list:
+      new: "Novo snippet"
+      empty: "Ainda não há snippets"
+      builtin: "Integrado"
+    empty:
+      title: "Ainda não há snippets"
+      hint: "Crie um para inseri-lo pelo menu de autocompletar ou pelo seletor de snippets."
+    form:
+      group:
+        snippet: "Snippet"
+        body: "Corpo"
+      name: "Nome"
+      name_placeholder: "Nome do snippet"
+      prefix: "Prefixo"
+      prefix_placeholder: "prefixo"
+      prefix_hint: "Digite-o no editor para ver o snippet no menu de autocompletar"
+      language: "Linguagem"
+      language_hint: "Os snippets só aparecem nos editores desta linguagem"
+      body: "Corpo"
+      body_hint: "Use $1, $2… para os campos, ${1:padrão} para um campo com valor padrão e $0 para onde o cursor termina. Repetir um número espelha esse campo."
+    language:
+      sql: "SQL"
+    action:
+      save: "Salvar"
+      update: "Atualizar"
+      delete: "Excluir"
+      cancel: "Cancelar"
+    delete:
+      title: "Excluir snippet"
+      message: "Tem certeza de que deseja excluir o snippet \"%{name}\"?"
+    validation:
+      name_required: "O nome é obrigatório"
+      prefix_required: "O prefixo é obrigatório"
+      body_required: "O corpo é obrigatório"
+      duplicate_prefix: "Outro snippet de %{language} já usa o prefixo %{prefix}"
+      parse:
+        unclosed_placeholder: "Marcador não fechado na linha %{line}, coluna %{column}: %{excerpt}"
+        nested_placeholder: "Marcador aninhado na linha %{line}, coluna %{column}: %{excerpt}"
+        unsupported_choice: "Opções não são suportadas na linha %{line}, coluna %{column}: %{excerpt}"
+        unsupported_variable: "Variáveis não são suportadas na linha %{line}, coluna %{column}: %{excerpt}"
+        invalid_placeholder: "Marcador inválido na linha %{line}, coluna %{column}: %{excerpt}"
+    toast:
+      saved: "Snippet salvo"
+      deleted: "Snippet excluído"
+    error:
+      save: "Não foi possível salvar o snippet"
+      delete: "Não foi possível excluir o snippet"
+      load: "Não foi possível carregar os snippets"
   reset:
     title: "Redefinir"
     subtitle: "Apague o que o DBFlux lembra, um tipo de cada vez."
@@ -6006,7 +6289,9 @@ settings:
     search_placeholder: "Buscar configurações"
     general_group: Geral
     general: Geral
+    appearance: Aparência
     keybindings: Atalhos de teclado
+    snippets: "Snippets"
     updates: Atualizações
     audit: Auditoria
     reset: "Redefinir"
@@ -6112,6 +6397,9 @@ sidebar:
     copy_path: Copiar caminho
     copy_column_name: Copiar nome da coluna
     copy_field_name: Copiar nome do campo
+    copy_table_name: Copiar nome da tabela
+    copy_view_name: Copiar nome da view
+    copy_collection_name: Copiar nome da coleção
     schema_diff_unsupported: A comparação de schema só está disponível para conexões relacionais.
     new_dashboard: Novo dashboard…
     import_dashboard: Importar dashboard de JSON…
@@ -6188,6 +6476,14 @@ sidebar:
         opening_access: "Pipeline: abrindo o acesso (%{method})"
         connecting: "Pipeline: conectando o driver (%{driver})"
         fetching_schema: "Pipeline: buscando o schema"
+      step:
+        pre_connect_hooks: "Hooks pré-conexão"
+        authenticating: "Autenticando via %{provider}"
+        resolving_values: "Resolvendo valores"
+        opening_access: "Abrindo o túnel"
+        connecting: "Conectando o driver"
+        fetching_schema: "Buscando o schema"
+        post_connect_hooks: "Hooks pós-conexão"
     listing_secret_paths: "Listando caminhos de segredos: %{name}"
   toast:
     edit_reconnect_updated: "'%{name}' atualizada"
@@ -6199,6 +6495,8 @@ sidebar:
     startup_needs_passwords: "%{names} não foram conectadas ao iniciar porque as senhas não estão salvas. Conecte-se a cada uma para digitá-la."
     startup_needs_passphrase: "'%{name}' não foi conectada ao iniciar porque o túnel SSH precisa de uma frase secreta que não está salva. Conecte-se para digitá-la."
     operation_started_elsewhere: Operação iniciada por outra thread
+    drop_target_busy: "Outra operação nesta base de dados ainda está em andamento. Aguarde até que termine antes de excluir."
+    background_task_limit: Há tarefas em segundo plano demais em execução, aguarde
     connection_cancelled_by_hook: Conexão cancelada pelo hook
     connection_cancelled_by_post_connect_hook: Conexão cancelada pelo hook de pós-conexão
     disconnect_cancelled_by_hook: Desconexão cancelada pelo hook
@@ -6206,6 +6504,7 @@ sidebar:
     disconnected_hook_error: "Desconectado de %{name}, mas %{error}"
     profile_not_found: Perfil não encontrado
     schema_drop_cancelled: Remoção do schema cancelada
+    schema_drop_cancelled_after_release: "A remoção de \"%{database}\" foi cancelada e nada foi removido, mas o DBFlux já havia liberado a conexão com ele. Selecione o banco de dados na barra lateral para conectar novamente."
     drop_failed: "Falha ao remover: %{error}"
     reveal_failed: "Falha ao mostrar no gerenciador de arquivos: %{error}"
     schema_snapshot_failed: "Falha ao capturar o snapshot do schema: %{error}"
@@ -6405,6 +6704,7 @@ status_bar:
   ready: "Pronto"
   connected_to: "Conectado a %{name}"
   tasks_failed: "%{count} com falha"
+  tasks_cancelling: "%{count} cancelando"
   background_tasks:
     one: "1 tarefa em segundo plano"
     many: "%{count} tarefas em segundo plano"
@@ -6438,6 +6738,51 @@ tasks_panel:
   waiting_count: "%{count} aguardando"
   clear_queue: "Limpar fila (%{count})"
   clear_queue_on: "Limpar fila de %{connection} (%{count})"
+  query_cancel_unsupported: "%{driver} não permite cancelar um comando em execução."
+  query_cancel_not_sent: "Não foi possível enviar o pedido de cancelamento para %{driver}: %{error}. Tente cancelar novamente."
+  query_cancel_rejected: "%{driver} não aceitou o pedido de cancelamento: %{error}. A consulta continua em execução até terminar."
+  drop_point_of_no_return: "O DROP chegou à etapa de envio e não pode mais ser cancelado."
+  mutation_point_of_no_return: "As alterações são aplicadas sem transação e não podem mais ser canceladas."
+  cancelling_count: "%{count} cancelando"
+  cancelling_badge: "Cancelando…"
+  cancelling_reason_query: "Cancelamento solicitado. Aguardando o servidor confirmar que a consulta parou."
+  cancelling_reason: "Cancelamento solicitado. Aguardando o trabalho confirmar que parou."
+  stage_waiting: "Aguardando"
+  stage_not_started: "Não iniciada"
+  stage_cancelled: "Cancelada"
+  stage_failed: "Com falha"
+  cancelled_with_stages: "Cancelada com suas etapas."
+  cancelled_with_stages_stopped: "Cancelada com suas etapas. %{stage} foi interrompida; as etapas seguintes não foram iniciadas."
+  kind_with_database: "%{kind}: %{database}"
+  kind_mcp_tool: "MCP · %{tool}"
+  mcp_client_details: "Cliente MCP: %{client}"
+  mcp_point_of_no_return: "A chamada já enviou sua instrução e não pode mais ser cancelada."
+  mcp_cancel_not_tracked: "O DBFlux parou de acompanhar esta chamada, então não pode cancelá-la."
+  mcp_execution_failed: "A chamada à ferramenta MCP falhou."
+  mcp_execution_failed_after_cancel: "A chamada à ferramenta MCP terminou com erro depois que o cancelamento foi solicitado."
+  mcp_cancel_already_finished: "A chamada à ferramenta MCP já terminou."
+  mcp_execution_lost: "O processo MCP parou de informar esta chamada, então seu resultado é desconhecido."
+  kind:
+    query: "Consulta"
+    connect: "Conectar"
+    disconnect: "Desconectar"
+    switch_database: "Trocar de banco de dados"
+    load_schema: "Carregar esquema"
+    schema_refresh: "Atualizar esquema"
+    schema_drop: "Remover"
+    export: "Exportar"
+    import: "Importar"
+    migrate: "Migrar"
+    key_scan: "Varredura de chaves"
+    key_get: "Leitura de chave"
+    key_mutation: "Alteração de chave"
+    dump_analysis: "Análise de dump"
+    test_connection: "Testar conexão"
+    mcp: "MCP"
+    hook_pre_connect: "Hook pré-conexão"
+    hook_post_connect: "Hook pós-conexão"
+    hook_pre_disconnect: "Hook pré-desconexão"
+    hook_post_disconnect: "Hook pós-desconexão"
 work_queue:
   waiting_for_slot: "Aguardando um espaço livre para consultas em %{connection}"
   waiting_for_connection_tasks: "Aguardando um espaço livre para tarefas de conexão"
@@ -6586,6 +6931,9 @@ notifications:
     title: Tudo em dia
     message: Aprovações, atualizações e tarefas com falha aparecem aqui. Os itens lidos são mantidos até você limpá-los.
   approval:
+    alert_title: "Aprovação solicitada"
+    alert_body: "%{client} quer executar %{tool} (%{classification}) em %{connection}"
+    alert_body_many: "%{count} solicitações MCP aguardam sua aprovação"
     meta: "%{connection} · %{client} · %{waiting}"
     review: Revisar
   update:

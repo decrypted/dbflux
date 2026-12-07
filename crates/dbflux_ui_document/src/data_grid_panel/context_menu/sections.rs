@@ -99,7 +99,7 @@ fn target_shortcut(target: &MenuTarget, cx: &App) -> Option<SharedString> {
     match target {
         MenuTarget::Action(action) => action_shortcut(*action, cx),
         MenuTarget::Toolbar(action) => action.shortcut(),
-        MenuTarget::RowAction(_) => None,
+        MenuTarget::RowAction(_) | MenuTarget::ExplainQuery => None,
     }
 }
 
@@ -390,6 +390,7 @@ impl DataGridPanel {
         match target {
             MenuTarget::Action(action) => self.handle_context_menu_action(action, window, cx),
             MenuTarget::Toolbar(action) => self.run_toolbar_action_from_menu(action, window, cx),
+            MenuTarget::ExplainQuery => self.explain_this_query(window, cx),
             MenuTarget::RowAction(action) => {
                 let Some(menu) = self.context_menu.take() else {
                     return;

@@ -1570,7 +1570,7 @@ impl<M: InputModeKind> TextElement<M> {
 
     /// Lay out the statement gutter: which rows the statement under the
     /// cursor spans, where its bar goes, and a prepainted run marker on the
-    /// visible row of every statement's first code.
+    /// first visible row of every statement.
     fn layout_statement_gutter(
         &self,
         origin_x: Pixels,
@@ -1597,12 +1597,13 @@ impl<M: InputModeKind> TextElement<M> {
                 });
 
             let start_rows: Vec<(usize, Range<usize>)> = statements
-                .statements
+                .ranges
                 .iter()
-                .filter(|statement| statement.marker <= text_len)
-                .map(|statement| {
-                    let row = state.text.offset_to_point(statement.marker).row;
-                    (row, statement.range.clone())
+                .enumerate()
+                .filter(|(_, range)| range.start <= text_len)
+                .filter_map(|(index, range)| {
+                    let marker = statements.marker_offset(index)?.min(text_len);
+                    Some((state.text.offset_to_point(marker).row, range.clone()))
                 })
                 .collect();
 

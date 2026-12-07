@@ -425,10 +425,10 @@ impl DataGridPanel {
             browse_request.columns.join(", ")
         };
 
-        let (task_id, cancel_token) = self.runner.start_primary_for_target(
-            TaskKind::Query,
+        let (task_id, cancel_token) = self.runner.start_primary_query_for_target(
             format!("SELECT {select_list} FROM {}", table.qualified_name()),
-            Some(task_target),
+            task_target,
+            Some(conn.clone()),
             cx,
         );
 
@@ -460,10 +460,21 @@ impl DataGridPanel {
             cx.update(|cx| {
                 if cancel_token.is_cancelled() {
                     log::info!("Query was cancelled, discarding result");
-                    if let Err(e) = conn_for_cleanup.cleanup_after_cancel() {
+                    let cancel_accepted = entity.update(cx, |panel, cx| {
+                        panel.runner.settle_after_cancel(task_id, &result, cx)
+                    });
+                    if cancel_accepted && let Err(e) = conn_for_cleanup.cleanup_after_cancel() {
                         log::warn!("Cleanup after cancel failed: {}", e);
                     }
                     entity.update(cx, |panel, cx| panel.settle_cancelled_read(task_id, cx));
+                    return;
+                }
+
+                if !entity.read(cx).runner.owns_primary(task_id) {
+                    log::info!("Superseded query finished, discarding result");
+                    entity.update(cx, |panel, cx| {
+                        panel.runner.settle_after_cancel(task_id, &result, cx);
+                    });
                     return;
                 }
 
@@ -575,10 +586,10 @@ impl DataGridPanel {
             database: database.clone(),
         };
 
-        let (task_id, cancel_token) = self.runner.start_primary_for_target(
-            TaskKind::Query,
+        let (task_id, cancel_token) = self.runner.start_primary_query_for_target(
             select.sql.clone(),
-            Some(task_target),
+            task_target,
+            Some(conn.clone()),
             cx,
         );
 
@@ -599,13 +610,17 @@ impl DataGridPanel {
         // builder query leaves it empty.
         let history_filter = self.filter_bar.pending_history.take();
 
+        #[cfg(all(test, feature = "telemetry"))]
+        let fixture_sequence = super::tests::next_builder_fixture_sequence();
+
         let task = self.spawn_grid_call(
             self.grid_work(profile_id).for_task(task_id, &cancel_token),
             async move {
                 #[cfg(all(test, feature = "telemetry"))]
-                return *super::tests::run_builder_fixture_worker(move || {
-                    Box::new(conn.execute(&request))
-                })
+                return *super::tests::run_sequenced_builder_fixture_worker(
+                    fixture_sequence,
+                    move || Box::new(conn.execute(&request)),
+                )
                 .await;
                 #[cfg(not(all(test, feature = "telemetry")))]
                 conn.execute(&request)
@@ -625,11 +640,13 @@ impl DataGridPanel {
             cx.update(|cx| {
                 if cancel_token.is_cancelled() {
                     log::info!("Visual query was cancelled, discarding result");
-                    task_tracker.update(cx, |state, cx| {
-                        state.tasks_mut().cancel(task_id);
-                        cx.emit(dbflux_ui_base::AppStateChanged);
-                    });
-                    if let Err(e) = conn_for_cleanup.cleanup_after_cancel() {
+                    let cancel_accepted = crate::task_runner::settle_task_after_cancel(
+                        &task_tracker,
+                        task_id,
+                        &result,
+                        cx,
+                    );
+                    if cancel_accepted && let Err(e) = conn_for_cleanup.cleanup_after_cancel() {
                         log::warn!("Cleanup after cancel failed: {}", e);
                     }
                     if let Err(error) =
@@ -652,6 +669,17 @@ impl DataGridPanel {
                     });
                     return;
                 };
+
+                if !entity.read(cx).runner.owns_primary(task_id) {
+                    log::info!("Superseded visual query finished, discarding result");
+                    crate::task_runner::settle_task_after_cancel(
+                        &task_tracker,
+                        task_id,
+                        &result,
+                        cx,
+                    );
+                    return;
+                }
 
                 match result {
                     Ok(mut query_result) => {
@@ -885,10 +913,10 @@ impl DataGridPanel {
             None => format!("find {}.{}", collection.database, collection.name),
         };
 
-        let (task_id, cancel_token) = self.runner.start_primary_for_target(
-            TaskKind::Query,
+        let (task_id, cancel_token) = self.runner.start_primary_query_for_target(
             task_description,
-            Some(task_target),
+            task_target,
+            Some(conn.clone()),
             cx,
         );
 
@@ -925,10 +953,21 @@ impl DataGridPanel {
             cx.update(|cx| {
                 if cancel_token.is_cancelled() {
                     log::info!("Query was cancelled, discarding result");
-                    if let Err(e) = conn_for_cleanup.cleanup_after_cancel() {
+                    let cancel_accepted = entity.update(cx, |panel, cx| {
+                        panel.runner.settle_after_cancel(task_id, &result, cx)
+                    });
+                    if cancel_accepted && let Err(e) = conn_for_cleanup.cleanup_after_cancel() {
                         log::warn!("Cleanup after cancel failed: {}", e);
                     }
                     entity.update(cx, |panel, cx| panel.settle_cancelled_read(task_id, cx));
+                    return;
+                }
+
+                if !entity.read(cx).runner.owns_primary(task_id) {
+                    log::info!("Superseded collection query finished, discarding result");
+                    entity.update(cx, |panel, cx| {
+                        panel.runner.settle_after_cancel(task_id, &result, cx);
+                    });
                     return;
                 }
 

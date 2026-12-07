@@ -32,7 +32,8 @@ use crate::bundle::ConnectionEntry;
 /// so a caller that never asks imports none of the entries this module gates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImportConsent {
-    /// Keep the connections' hooks.
+    /// Keep the connections' hooks. Kept hooks are still imported disabled
+    /// (see `crate::import`), so none runs until the user enables it.
     pub hooks: bool,
     /// Keep non-literal value sources and the driver parameters that
     /// [`driver_param_needs_consent`] flags.

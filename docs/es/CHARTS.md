@@ -224,19 +224,7 @@ mismo límite de filas, así que un `SELECT *` lee las mismas filas que Run. Cua
 el límite las recorta, un aviso lo indica y el recuento de puntos de la toolbar
 muestra "límite de filas alcanzado".
 
-Un gráfico ejecuta su query por sí solo, al abrirse y en cada refresco, así que
-acepta una sola sentencia que lea. Cada ejecución lo comprueba, incluidos los
-gráficos guardados y los paneles de dashboard, en el lenguaje en que está escrita
-la query: el del modo de query cuando el driver tiene modos (el predeterminado de
-una conexión CloudWatch es Logs Insights) o, si no, el de la conexión. Decide el
-clasificador de queries cuando el lenguaje tiene uno (SQL, MongoDB, Redis y los
-drivers que clasifican su propio lenguaje) y, en caso contrario, la comprobación de
-peligro del driver. Desde el editor, una sentencia rechazada o un límite de
-transacción recibe un aviso y no abre ningún gráfico. Un gráfico abierto que se
-rechaza muestra el motivo en su área, también cuando el perfil de la conexión pasó
-a solo lectura después de guardar el gráfico. Una pestaña de gráfico deja entonces
-de refrescarse. Un panel de dashboard muestra el motivo con un solo aviso, y el
-dashboard sigue refrescando sus demás paneles.
+Un gráfico vuelve a ejecutar su query al abrirse, en cada actualización (manual o por intervalo) y cuando cambia el rango de tiempo, sin que nadie lea el texto. Por eso cada ejecución, incluidos los gráficos guardados y los paneles de dashboard, clasifica primero el texto de la query: debe ser una sola sentencia, contada por `;`, que el clasificador califique como lectura (o lectura de metadatos), en cualquier perfil, de solo lectura o no. El texto se clasifica en el lenguaje en que está escrita la query: el del modo de query cuando el driver tiene modos (el predeterminado de una conexión CloudWatch es Logs Insights) o, si no, el de la conexión. Decide el clasificador de queries cuando el lenguaje tiene uno (SQL, MongoDB, Redis y los drivers que clasifican su propio lenguaje) y, en caso contrario, la comprobación de peligro del driver. Un gráfico sobre una escritura, o sobre un búfer con más de una sentencia separada por `;`, no se ejecuta y el texto no se envía. Desde el editor, una sentencia rechazada o un límite de transacción recibe un aviso y no abre ningún gráfico. Un gráfico abierto que se rechaza muestra el motivo en su área, también cuando el perfil de la conexión pasó a solo lectura después de guardar el gráfico. Una pestaña de gráfico deja entonces de refrescarse. Un panel de dashboard muestra el motivo con un solo aviso, y el dashboard sigue refrescando sus demás paneles. La comprobación solo lee texto. No ve lo que hace una función llamada desde un `SELECT`, y un dialecto que separa sentencias sin `;` (SQL Server) o ejecuta un script como una sola entrada (MongoDB) puede dejar pasar varias sentencias como una. El límite real es el rol de la base de datos: apunta un gráfico a una conexión cuyo rol no pueda escribir.
 
 ### Chart this query
 

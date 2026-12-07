@@ -430,6 +430,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "Falha ao salvar a atribuição de política MCP da conexão: %{error}"
     clear_policy: "Falha ao limpar a atribuição de política MCP da conexão: %{error}"
+  profile_error:
+    save_failed: "Falha ao salvar o perfil de conexão: %{error}"
+    delete_failed: "Falha ao excluir o perfil de conexão: %{error}"
   tab:
     main: Principal
     settings: Configurações
@@ -567,8 +570,8 @@ connection_manager:
       hide_passphrase: Ocultar frase secreta
     hint:
       no_native_picker: Este sistema não tem um seletor de arquivos nativo — digite ou cole o caminho do pacote acima.
-      external_refs: Referências externas de valor são mantidas como estão
-      external_refs_body: As referências de SSM, Secrets Manager e variáveis de ambiente são importadas sem alteração e resolvidas nesta máquina no momento da conexão.
+      external_refs: As referências de valor listadas são lidas nesta máquina
+      external_refs_body: "Ao conectar, cada referência listada acima (variável de ambiente, arquivo, dotenv, SSM ou Secrets Manager) é lida nesta máquina, e a que preenche a senha é enviada ao host que a conexão usa. Importe apenas pacotes de confiança."
       leave_empty_skip: Deixe vazio para ignorar.
       select_profile_or_skip: "Selecione um perfil ou ignore:"
     modal_title: Importar
@@ -594,6 +597,11 @@ connection_manager:
         one: "%{count} valor pode ser necessário após a importação — os segredos omitidos do pacote podem ser informados ou ignorados."
         many: "%{count} valores podem ser necessários após a importação — os segredos omitidos do pacote podem ser informados ou ignorados."
       driver_not_installed_banner: Uma ou mais conexões referenciam um driver que não está instalado nesta máquina e serão ignoradas.
+      hooks_disabled_banner: "Os hooks importados ficam desativados"
+      hooks_disabled_body: "Os hooks de um pacote não são executados até você ativá-los na aba Hooks da conexão. Leia cada um antes."
+      hooks_title: "Hooks de “%{name}”"
+      value_refs_title_host: "“%{name}” lê isto nesta máquina e se conecta a %{host}"
+      value_refs_title: "“%{name}” lê isto nesta máquina"
     conflict_kind:
       auth_profile: Perfil de autenticação
       ssh_tunnel: Túnel SSH
@@ -1230,6 +1238,8 @@ document:
       no_connection_selected: Nenhuma conexão selecionada
       connection_not_found: Conexão não encontrada
       connection_error: "Erro de conexão: %{error}"
+      several_statements: "Um gráfico executa uma única instrução; esta consulta tem %{count}."
+      not_a_read: "Um gráfico só executa instruções que leem dados."
       collection_source_unsupported: "Origem de coleção não compatível com ChartDocument; abra por meio de DataDocument"
     metric_picker:
       apply: Aplicar
@@ -4396,6 +4406,11 @@ hooks:
   tab:
     intro: Selecione hooks reutilizáveis configurados em Configurações -> Hooks
     lua_process_run_note: O hook selecionado habilita o process.run do Lua e pode executar programas externos com as permissões do seu usuário
+key_hints:
+  leader: "Líder"
+  cancel: qualquer outra tecla cancela
+  more: "+%{count} mais"
+  group: "%{count} atalhos"
 language:
   native_name: Português (Brasil)
 login:
@@ -4970,6 +4985,9 @@ settings:
     mcp_approval_notifications:
       label: "Notificar quando um agente MCP solicitar aprovação"
       hint: "Mostra uma notificação da área de trabalho, ou um aviso no app quando o DBFlux está em foco."
+    reduce_motion:
+      label: "Reduzir movimento"
+      hint: "Mostra as mudanças da interface instantaneamente em vez de animá-las."
     share_stable_db:
       label: Usar o banco de dados estável
       error: Falha ao atualizar a configuração de banco de dados compartilhado
@@ -4999,6 +5017,32 @@ settings:
     title: "Atalhos de teclado"
     subtitle: "Todos os comandos e suas teclas, por contexto. Pressione o lápis para gravar um novo atalho."
     filter_placeholder: "Filtrar por comando ou tecla"
+    key_hints:
+      group: "Dicas de teclas"
+      enabled:
+        label: "Mostrar dicas de teclas"
+        hint: "Lista as teclas que podem vir a seguir enquanto uma sequência está pendente."
+      style:
+        label: "Estilo"
+        island: Ilha
+        bar: Barra
+        corner: Canto
+      delay:
+        label: "Atraso"
+        hint: "Quanto esperar antes de mostrar, para cada gatilho."
+        unit: "ms"
+      order:
+        label: "Ordem"
+        keymap: "Ordem do mapa de teclas"
+        alphabetical: Alfabética
+        hint: "Alfabética ordena por tecla."
+      scope:
+        label: "Mostrar com"
+        leader_only: "Somente tecla líder"
+        any_pending: "Quaisquer teclas pendentes"
+        hint: "Quaisquer teclas pendentes também cobre d d e y y na grade de resultados."
+    bindings:
+      group: Atalhos
     binding_count:
       one: "1 atalho"
       many: "%{count} atalhos"
@@ -5421,6 +5465,8 @@ settings:
     inherited_from_named: "Herdado de %{trigger} '%{name}'."
     error:
       secret_store_failed: "O segredo do perfil não pôde ser armazenado (o chaveiro do sistema pode estar bloqueado ou indisponível) e não será mantido após a reinicialização."
+      save_failed: "Falha ao salvar o perfil de autenticação: %{error}"
+      delete_failed: "Falha ao excluir o perfil de autenticação: %{error}"
       write_config_failed: "Falha ao gravar o perfil na configuração: %{error}"
   mcp:
     badge:
@@ -5686,6 +5732,8 @@ settings:
       timeout_invalid: O timeout deve ser um número válido (milissegundos)
       duplicate_socket_id: "Já existe um serviço com o ID de socket '%{id}'"
       save_failed: "Falha ao salvar a configuração do serviço RPC: %{error}"
+      load_failed: "Não foi possível ler os serviços RPC salvos: %{error}"
+      save_blocked: "Os serviços RPC não foram salvos porque a lista salva não pôde ser lida. Reinicie o DBFlux e tente novamente."
     toast:
       saved: Serviço RPC salvo. É necessário reiniciar para aplicar as alterações.
       deleted: Serviço RPC excluído. É necessário reiniciar para aplicar as alterações.
@@ -5746,6 +5794,7 @@ settings:
     error:
       host_and_user_required: O host e o usuário são obrigatórios
       save_failed: "Falha ao salvar os perfis de túnel SSH: %{error}"
+      delete_failed: "Falha ao excluir o perfil de túnel SSH: %{error}"
   proxies:
     group:
       authentication: "Autenticação"
@@ -5782,6 +5831,7 @@ settings:
       disabled_caption: "desl."
     error:
       save_failed: "Falha ao salvar os perfis de proxy: %{error}"
+      delete_failed: "Falha ao excluir o perfil de proxy: %{error}"
     action:
       save: Salvar
       import: "Importar"
@@ -5940,6 +5990,7 @@ sidebar:
     retry: "Tentar novamente"
     edit: "Editar conexão"
     audit: "Ver na Auditoria"
+    dismiss: "Descartar"
   confirm:
     delete_hint: Pressione x para confirmar a exclusão, ESC para cancelar
     items:
@@ -5983,6 +6034,7 @@ sidebar:
     drop_collection: Remover coleção
     connect: Conectar
     retry_connect: Tentar novamente
+    dismiss_error: Descartar erro
     disconnect: Desconectar
     edit: Editar
     duplicate: Duplicar
@@ -6155,6 +6207,7 @@ sidebar:
     script_operation_failed: "A operação no script falhou: %{error}"
     list_secret_paths_failed: "Falha ao listar os caminhos de segredos: %{error}"
   tree:
+    save_failed: "Não foi possível salvar a árvore de conexões: %{error}"
     container:
       relational: Tabelas (%{count})
       document: Coleções (%{count})

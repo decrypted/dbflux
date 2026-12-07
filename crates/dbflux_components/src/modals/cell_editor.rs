@@ -52,6 +52,21 @@ const RESET_SIZE_SHORTCUT_FALLBACK: &str = if cfg!(target_os = "macos") {
     "Ctrl Shift Backspace"
 };
 
+/// Longest line, in bytes, the dialog highlights and wraps. Highlighting and
+/// wrap measurement scan a whole line on the UI thread, so a value with a
+/// longer line (HTML with an embedded base64 image, a minified document)
+/// opens as plain text without wrapping instead of stalling the window.
+const LONG_LINE_BYTES: usize = 4_096;
+
+/// Editor language and soft wrap for a value about to be shown in `format`.
+fn editor_mode(value: &str, format: ValueFormat) -> (&'static str, bool) {
+    if value.lines().any(|line| line.len() > LONG_LINE_BYTES) {
+        return (ValueFormat::Text.editor_language(), false);
+    }
+
+    (format.editor_language(), true)
+}
+
 /// Event emitted when the modal editor saves.
 #[derive(Clone)]
 pub struct CellEditorSaveEvent {
@@ -362,9 +377,12 @@ impl CellEditorModal {
         };
         self.original_value = value;
 
-        let language = self.format.editor_language();
+        let (language, soft_wrap) = editor_mode(&shown, self.format);
         self.input.update(cx, |state, cx| {
+            // Before the text, so a long value is never highlighted or wrapped
+            // under the previous value's mode.
             state.set_highlighter(language, cx);
+            state.set_soft_wrap(soft_wrap, window, cx);
             state.set_value(&shown, window, cx);
             state.focus(window, cx);
         });
@@ -1339,6 +1357,81 @@ mod keyboard_tests {
         assert!(has_error, "the dialog shows why");
     }
 
+    fn language_and_wrap(
+        modal: &Entity<CellEditorModal>,
+        window: &mut gpui::VisualTestContext,
+    ) -> (String, bool) {
+        window.update(|_, cx| {
+            let state = modal.read(cx).input.read(cx);
+            (state.language_name().to_string(), state.is_soft_wrap())
+        })
+    }
+
+    fn reopen(
+        modal: &Entity<CellEditorModal>,
+        window: &mut gpui::VisualTestContext,
+        value: &str,
+        is_json: bool,
+    ) {
+        let value = value.to_string();
+        window.update(|window, cx| {
+            modal.update(cx, |modal, cx| {
+                modal.open(0, 0, value, is_json, None, window, cx);
+            });
+        });
+        window.run_until_parked();
+    }
+
+    /// HTML with an embedded base64 image is one very long line: it opens as
+    /// plain text without wrapping, so the dialog does not stall on
+    /// highlighting and measuring that line.
+    #[gpui::test]
+    fn a_value_with_a_very_long_line_opens_as_plain_text_without_wrapping(cx: &mut TestAppContext) {
+        let html = format!(
+            "<p>photo</p><img src=\"data:image/png;base64,{}\">",
+            "iVBORw0KGgo".repeat(2_000)
+        );
+        let (_host, modal, window) = open_and_edit(cx, &html, false, None);
+
+        assert_eq!(language_and_wrap(&modal, window), ("text".into(), false));
+        assert_eq!(
+            text_and_cursor(&modal, window).0,
+            html,
+            "the value is intact"
+        );
+    }
+
+    /// A long line counts per line, not per value: many short lines keep the
+    /// usual editor.
+    #[gpui::test]
+    fn a_long_value_made_of_short_lines_keeps_wrapping(cx: &mut TestAppContext) {
+        let text = "a short line of text\n".repeat(2_000);
+        let (_host, modal, window) = open_and_edit(cx, &text, false, None);
+
+        assert_eq!(language_and_wrap(&modal, window), ("text".into(), true));
+    }
+
+    /// A text value is not highlighted as JSON.
+    #[gpui::test]
+    fn a_text_value_is_not_highlighted_as_json(cx: &mut TestAppContext) {
+        let (_host, modal, window) = open_and_edit(cx, "plain words", false, None);
+
+        assert_eq!(language_and_wrap(&modal, window), ("text".into(), true));
+    }
+
+    /// A JSON value keeps JSON highlighting and wrapping, also after the
+    /// shared dialog showed a value in plain mode.
+    #[gpui::test]
+    fn a_json_value_keeps_highlighting_after_a_plain_value(cx: &mut TestAppContext) {
+        let long_line = "x".repeat(20_000);
+        let (_host, modal, window) = open_and_edit(cx, &long_line, false, None);
+        assert_eq!(language_and_wrap(&modal, window), ("text".into(), false));
+
+        reopen(&modal, window, "{\"a\":1}", true);
+
+        assert_eq!(language_and_wrap(&modal, window), ("json".into(), true));
+    }
+
     /// A closed dialog holds nothing.
     #[gpui::test]
     fn a_closed_dialog_hands_over_nothing(cx: &mut TestAppContext) {
@@ -1415,6 +1508,9 @@ mod structured_text_tests {
     fn bind_keys(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
+            // No entrance animation, so the card sits in its final place on
+            // the first frame and clicks and drags land where they aim.
+            cx.set_reduce_motion(true);
             let context = Some(ContextId::CellEditorModal.as_gpui_context());
             cx.bind_keys([
                 gpui::KeyBinding::new("escape", actions::Cancel, context),
@@ -1887,6 +1983,9 @@ mod layout_tests {
     fn bind_keys(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
+            // No entrance animation, so the card sits in its final place on
+            // the first frame and clicks and drags land where they aim.
+            cx.set_reduce_motion(true);
             let context = Some(ContextId::CellEditorModal.as_gpui_context());
             cx.bind_keys([
                 gpui::KeyBinding::new("escape", actions::Cancel, context),

@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "保存 MCP 连接策略分配失败：%{error}"
     clear_policy: "清除 MCP 连接策略分配失败：%{error}"
+  profile_error:
+    save_failed: "保存连接配置失败：%{error}"
+    delete_failed: "删除连接配置失败：%{error}"
   tab:
     main: 基础
     settings: 设置
@@ -570,8 +573,8 @@ connection_manager:
       hide_passphrase: 隐藏口令
     hint:
       no_native_picker: 此系统没有原生文件选择器 — 请在上方输入或粘贴捆绑包路径。
-      external_refs: 外部值引用将原样保留
-      external_refs_body: SSM、AWS 云密钥管理和环境变量引用将原样导入，并在连接时由本机解析。
+      external_refs: 所列的值引用将在本机读取
+      external_refs_body: "连接时，上面列出的每个引用（环境变量、文件、dotenv、SSM 或 AWS 云密钥管理）都会在本机读取，填充密码的引用所读取的内容会发送到该连接使用的主机。请只导入你信任的捆绑包。"
       leave_empty_skip: 留空以跳过。
       select_profile_or_skip: 选择一个配置文件或跳过：
     modal_title: 导入
@@ -597,6 +600,11 @@ connection_manager:
         one: "导入后可能有 %{count} 个值需要提供 — 捆绑包中省略的密钥可输入或跳过。"
         many: "导入后可能有 %{count} 个值需要提供 — 捆绑包中省略的密钥可输入或跳过。"
       driver_not_installed_banner: 一个或多个连接引用了本机未安装的驱动，将被跳过。
+      hooks_disabled_banner: "导入的钩子已被禁用"
+      hooks_disabled_body: "捆绑包中的钩子在你于该连接的“钩子”标签页中启用之前不会运行。请先逐个阅读。"
+      hooks_title: "“%{name}”的钩子"
+      value_refs_title_host: "“%{name}”会在本机读取以下内容，并连接到 %{host}"
+      value_refs_title: "“%{name}”会在本机读取以下内容"
     conflict_kind:
       auth_profile: 认证配置文件
       ssh_tunnel: SSH 隧道
@@ -1233,6 +1241,8 @@ document:
       no_connection_selected: 未选择连接
       connection_not_found: 未找到连接
       connection_error: "连接错误：%{error}"
+      several_statements: "图表只执行一条语句；此查询包含 %{count} 条。"
+      not_a_read: "图表只执行读取数据的语句。"
       collection_source_unsupported: ChartDocument 不支持集合数据源；请通过 DataDocument 打开
     metric_picker:
       apply: 应用
@@ -4414,6 +4424,11 @@ hooks:
   tab:
     intro: 选择在 设置 -> Hook 中配置的可复用 Hook
     lua_process_run_note: 所选 Hook 会启用 Lua process.run，并可以您的用户权限执行外部程序
+key_hints:
+  leader: "Leader 键"
+  cancel: 按其他任意键取消
+  more: "还有 %{count} 条"
+  group: "%{count} 个绑定"
 language:
   native_name: 简体中文
 login:
@@ -4992,6 +5007,9 @@ settings:
     mcp_approval_notifications:
       label: "MCP 代理请求批准时通知"
       hint: "显示桌面通知；当 DBFlux 处于焦点时显示应用内通知。"
+    reduce_motion:
+      label: "减少动态效果"
+      hint: "立即显示界面变化，而不是以动画呈现。"
     share_stable_db:
       label: 使用稳定数据库
       error: 更新共享数据库设置失败
@@ -5021,6 +5039,32 @@ settings:
     title: "键盘快捷键"
     subtitle: "按上下文列出的所有命令及其按键。点击铅笔可录制新的组合键。"
     filter_placeholder: "按命令或按键筛选"
+    key_hints:
+      group: "按键提示"
+      enabled:
+        label: "显示按键提示"
+        hint: "当按键序列等待继续时，列出接下来可用的按键。"
+      style:
+        label: "样式"
+        island: 浮岛
+        bar: 底栏
+        corner: 角落
+      delay:
+        label: "延迟"
+        hint: "每次触发前等待显示的时间。"
+        unit: "ms"
+      order:
+        label: "顺序"
+        keymap: "按键映射顺序"
+        alphabetical: 字母顺序
+        hint: "字母顺序按按键排序。"
+      scope:
+        label: "显示时机"
+        leader_only: "仅 Leader 键"
+        any_pending: "任何待处理的按键"
+        hint: "任何待处理的按键也包含结果网格中的 d d 和 y y。"
+    bindings:
+      group: 绑定
     binding_count:
       one: "1 个绑定"
       many: "%{count} 个绑定"
@@ -5444,6 +5488,8 @@ settings:
     inherited_from_named: "继承自 %{trigger} %{name} 。"
     error:
       secret_store_failed: 配置文件的密钥无法存储（操作系统密钥环可能已锁定或不可用），重启后不会保留。
+      save_failed: "保存身份验证配置失败：%{error}"
+      delete_failed: "删除身份验证配置失败：%{error}"
       write_config_failed: "将配置文件写入配置失败：%{error}"
   mcp:
     badge:
@@ -5709,6 +5755,8 @@ settings:
       timeout_invalid: 超时必须是有效的数字（毫秒）
       duplicate_socket_id: "已存在 Socket ID 为 %{id} 的服务"
       save_failed: "保存 RPC 服务配置失败：%{error}"
+      load_failed: "无法读取已保存的 RPC 服务：%{error}"
+      save_blocked: "由于无法读取已保存的列表，RPC 服务未保存。请重启 DBFlux 后重试。"
     toast:
       saved: RPC 服务已保存。需要重启以应用更改。
       deleted: RPC 服务已删除。需要重启以应用更改。
@@ -5769,6 +5817,7 @@ settings:
     error:
       host_and_user_required: 主机和用户为必填项
       save_failed: "保存 SSH 隧道配置失败：%{error}"
+      delete_failed: "删除 SSH 隧道配置失败：%{error}"
   proxies:
     group:
       authentication: "认证"
@@ -5805,6 +5854,7 @@ settings:
       disabled_caption: 关
     error:
       save_failed: "保存代理配置失败：%{error}"
+      delete_failed: "删除代理配置失败：%{error}"
     action:
       save: 保存
       import: "导入"
@@ -5961,6 +6011,7 @@ sidebar:
     retry: "重试"
     edit: "编辑连接"
     audit: "在审计中查看"
+    dismiss: "忽略"
   confirm:
     delete_hint: 按 x 确认删除，按 ESC 取消
     items:
@@ -6004,6 +6055,7 @@ sidebar:
     drop_collection: 删除集合
     connect: 连接
     retry_connect: 重试
+    dismiss_error: 忽略错误
     disconnect: 断开连接
     edit: 编辑
     duplicate: 复制
@@ -6176,6 +6228,7 @@ sidebar:
     script_operation_failed: "脚本操作失败：%{error}"
     list_secret_paths_failed: "无法列出密钥路径：%{error}"
   tree:
+    save_failed: "无法保存连接树：%{error}"
     container:
       relational: "表（%{count}）"
       document: "集合（%{count}）"

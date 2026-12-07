@@ -195,6 +195,8 @@ En el data grid:
 - `y` — copiar la fila seleccionada.
 - `Ctrl+c` (`Cmd+c`) — copiar la(s) celda(s) seleccionada(s) al portapapeles.
 
+Un valor de más de 100 caracteres, o con un salto de línea, se edita en el diálogo del editor de celda. El diálogo resalta los valores JSON y XML; un valor con una línea de más de 4096 bytes, como un HTML con una imagen base64 incrustada, se abre como texto plano sin ajuste de línea, así abre rápido y se desplaza en horizontal.
+
 Con varias celdas seleccionadas, `Enter`, `F2` o un doble clic en una de ellas abre el editor para todas, y la barra de estado indica cuántas celdas cambiará la edición. El valor que confirmas se escribe en cada celda seleccionada del mismo tipo de columna que lo admita, como cambios sin guardar que Guardar y Revertir tratan igual que cualquier otra edición, y un solo deshacer (`u` o `Ctrl+z`) revierte la edición entera. Se omiten las celdas de columnas de solo lectura, las filas marcadas para eliminar y los valores que el editor en línea no edita (JSON, texto largo o de varias líneas), y también las columnas de clave cuando la selección abarca varias filas, porque un mismo valor en la clave de cada fila nunca podría guardarse; un valor elegido de la lista de valores permitidos de una columna solo va a columnas con la misma lista.
 
 <picture>

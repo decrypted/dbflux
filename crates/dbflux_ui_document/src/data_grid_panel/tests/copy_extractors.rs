@@ -107,18 +107,20 @@ fn copy_as_in_list_quotes_and_dedupes_the_column(cx: &mut TestAppContext) {
     );
 }
 
-/// Copy as Markdown table writes a header row, its separator, and one line
-/// per selected row.
+/// Copy as Markdown writes the exporter's table: a header row, its
+/// separator, and one line per selected row.
 #[gpui::test]
 fn copy_as_markdown_writes_a_header_and_the_rows(cx: &mut TestAppContext) {
     let (panel, _app_state, window) = people_panel(cx);
 
     select_columns(&panel, window, 0, 1);
-    window.update(|_, app| panel.update(app, |panel, cx| panel.copy_selection_as_markdown(cx)));
+    window.update(|window, app| {
+        panel.update(app, |panel, cx| panel.copy_cells_as_markdown(window, cx))
+    });
 
     assert_eq!(
         clipboard_text(window),
-        "| id | name |\n| --- | --- |\n| 1 | O'Brien |\n| 2 | Ann |\n| 3 | O'Brien |"
+        "| id | name |\n| --- | --- |\n| 1 | O'Brien |\n| 2 | Ann |\n| 3 | O'Brien |\n"
     );
 }
 
@@ -441,10 +443,12 @@ fn the_extractors_copy_the_rows_shown_around_a_pending_insert(cx: &mut TestAppCo
     assert_eq!(clipboard_text(window), "('Ann', 'O''Brien')");
 
     select_cells(&panel, window, (0, 0), (2, 1));
-    window.update(|_, app| panel.update(app, |panel, cx| panel.copy_selection_as_markdown(cx)));
+    window.update(|window, app| {
+        panel.update(app, |panel, cx| panel.copy_cells_as_markdown(window, cx))
+    });
     assert_eq!(
         clipboard_text(window),
-        "| id | name |\n| --- | --- |\n| 1 | O'Brien |\n| 9 | pending |\n| 2 | Ann |",
+        "| id | name |\n| --- | --- |\n| 1 | O'Brien |\n| 9 | pending |\n| 2 | Ann |\n",
         "the unsaved row at its place"
     );
 

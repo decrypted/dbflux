@@ -960,6 +960,8 @@ mod tests {
                 "copy",
                 "copy-as-csv",
                 "copy-as-json",
+                "copy-as-sql-in-list",
+                "copy-as-insert-statements",
                 "copy-as-markdown",
                 "copy-column-name",
                 "view-value",

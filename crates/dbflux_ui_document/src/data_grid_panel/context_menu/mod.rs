@@ -1759,7 +1759,7 @@ impl DataGridPanel {
             }
             ContextMenuAction::CopyAsSqlInList => self.copy_selection_as_in_list(cx),
             ContextMenuAction::CopyAsInsertStatements => self.copy_selection_as_inserts(cx),
-            ContextMenuAction::CopyAsMarkdown => self.copy_selection_as_markdown(cx),
+            ContextMenuAction::CopyAsMarkdown => self.copy_cells_as_markdown(window, cx),
             ContextMenuAction::Paste => self.handle_paste(window, cx),
             ContextMenuAction::Edit => self.handle_edit(menu.row, menu.col, window, cx),
             ContextMenuAction::ViewValue => {

@@ -117,7 +117,7 @@ fn table_menu_copies_the_active_column_name_from_the_keyboard(cx: &mut TestAppCo
         "`m` opens the table menu"
     );
 
-    for key in ["j", "j", "j", "j", "enter"] {
+    for key in ["j", "j", "j", "j", "j", "enter"] {
         window.simulate_keystrokes(key);
         window.run_until_parked();
     }

@@ -1,16 +1,17 @@
-//! The grid menu's Copy as SQL IN list, Copy as INSERT statements and Copy as
-//! Markdown table: text built from the selection for pasting elsewhere, next
-//! to Copy as CSV and Copy as JSON, which go through the exporter instead.
+//! The grid menu's Copy as SQL IN list and Copy as INSERT statements: text
+//! built from the selection for pasting elsewhere, next to Copy as CSV, Copy
+//! as JSON and Copy as Markdown, which go through the exporter instead.
 
 use super::super::{ContextMenuItem, DataGridPanel, DataSource};
 use dbflux_components::components::data_table::ContextMenuAction;
 use dbflux_components::icons::AppIcon;
 use dbflux_core::{
     ColumnAssignment, ColumnMeta, DefaultSqlDialect, MutationRequest, QueryGenerator,
-    QueryLanguage, QueryResult, RowInsert, SqlDialect, TableRef, Value,
+    QueryLanguage, RowInsert, SqlDialect, TableRef, Value,
 };
+use dbflux_export::ExportFormat;
 use dbflux_ui_base::toast::{Toast, now_hms};
-use gpui::{App, Context};
+use gpui::{App, Context, Window};
 use std::collections::HashSet;
 
 /// Formats `values` as a parenthesized SQL list, `('a', 'b')` or `(1, 2)`,
@@ -74,61 +75,6 @@ fn terminated(statement: String) -> String {
     } else {
         format!("{statement};")
     }
-}
-
-/// A GitHub-flavored Markdown table with a header row of column names. NULL
-/// cells are empty and the other values are written as the exporters write
-/// them (see [`markdown_value`]); pipes, line breaks, `&` and `<` inside
-/// values are escaped so each row stays on its own line and no value reads
-/// as HTML.
-pub(super) fn markdown_table(result: &QueryResult) -> String {
-    let header: Vec<String> = result
-        .columns
-        .iter()
-        .map(|column| markdown_cell(&column.name))
-        .collect();
-    let mut lines = vec![
-        markdown_row(&header),
-        markdown_row(&vec!["---".to_string(); header.len()]),
-    ];
-
-    lines.extend(result.rows.iter().map(|row| {
-        let cells: Vec<String> = row
-            .iter()
-            .map(|value| match value {
-                Value::Null => String::new(),
-                value => markdown_cell(&markdown_value(value)),
-            })
-            .collect();
-        markdown_row(&cells)
-    }));
-
-    lines.join("\n")
-}
-
-/// A value as Copy as CSV writes it (bytes as `\x` hex, dates in ISO
-/// form), except arrays and documents, which take the plain JSON of Copy as
-/// JSON rather than the CSV writer's tagged form.
-fn markdown_value(value: &Value) -> String {
-    match value {
-        Value::Array(_) | Value::Document(_) => Value::to_serde_json(value).to_string(),
-        value => dbflux_export::value_to_csv_field(value),
-    }
-}
-
-fn markdown_row(cells: &[String]) -> String {
-    format!("| {} |", cells.join(" | "))
-}
-
-fn markdown_cell(text: &str) -> String {
-    // `&` first, so the entities written for `<` stay as they are, and both
-    // before the line breaks, so a literal `<br>` in a value reads as text.
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('\\', "\\\\")
-        .replace('|', "\\|")
-        .replace("\r\n", "<br>")
-        .replace(['\n', '\r'], "<br>")
 }
 
 fn copy_item(label: String, action: ContextMenuAction, icon: AppIcon) -> ContextMenuItem {
@@ -265,19 +211,26 @@ impl DataGridPanel {
         self.finish_clipboard_text(statements.join("\n"), "SQL INSERT", Some(count), cx);
     }
 
-    /// Copy as Markdown table: every row and column the grid shows holding a
-    /// selected cell, with the cells outside the selection empty, as Copy as
-    /// CSV takes them.
-    pub(in crate::data_grid_panel) fn copy_selection_as_markdown(
+    /// Copy as Markdown, from the cell menu and the `ResultsCopyAsMarkdown`
+    /// command, as the exporter's Markdown table. A selection of more than one
+    /// cell copies the rows and columns it covers, as Copy as CSV takes them.
+    /// A single selected cell is only the cursor, so the copy takes every
+    /// loaded row, as upstream's Copy as Markdown does.
+    pub(in crate::data_grid_panel) fn copy_cells_as_markdown(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(selected) = self.selection_result(cx) else {
-            return;
-        };
+        let several_cells = self.grid_table.table_state.as_ref().is_some_and(|state| {
+            let ranges = state.read(cx).selection().ranges();
+            ranges.len() > 1 || ranges.first().is_some_and(|range| range.start != range.end)
+        });
 
-        let count = selected.rows.len();
-        self.finish_clipboard_text(markdown_table(&selected), "Markdown", Some(count), cx);
+        if several_cells {
+            self.copy_selection_with_format(ExportFormat::Markdown, window, cx);
+        } else {
+            self.copy_to_clipboard_with_format(ExportFormat::Markdown, window, cx);
+        }
     }
 
     /// Whether the menu offers Copy as SQL IN list: a table, or a query
@@ -327,7 +280,6 @@ impl DataGridPanel {
 mod tests {
     use super::*;
     use dbflux_core::{ColumnKind, SqlMutationGenerator};
-    use std::time::Duration;
 
     static DIALECT: DefaultSqlDialect = DefaultSqlDialect;
 
@@ -379,52 +331,6 @@ mod tests {
                 "INSERT INTO \"public\".\"users\" (\"id\", \"name\") VALUES (1, 'Ann');",
                 "INSERT INTO \"public\".\"users\" (\"id\", \"name\") VALUES (2, NULL);",
             ]
-        );
-    }
-
-    #[test]
-    fn markdown_table_writes_bytes_and_arrays_as_the_exporter_does() {
-        let result = QueryResult::table(
-            vec![column("blob", "bytea"), column("tags", "text[]")],
-            vec![vec![
-                Value::Bytes(vec![0xde, 0xad]),
-                Value::Array(vec![Value::Text("a".to_string()), Value::Int(2)]),
-            ]],
-            None,
-            Duration::ZERO,
-        );
-
-        assert_eq!(
-            markdown_table(&result),
-            "| blob | tags |\n| --- | --- |\n| \\\\xdead | [\"a\",2] |"
-        );
-    }
-
-    #[test]
-    fn markdown_cell_escapes_html_and_keeps_a_literal_br_apart() {
-        assert_eq!(markdown_cell("a<b & c"), "a&lt;b &amp; c");
-        assert_eq!(
-            markdown_cell("x<br>y\nz"),
-            "x&lt;br>y<br>z",
-            "a literal <br> no longer reads like an escaped line break"
-        );
-    }
-
-    #[test]
-    fn markdown_table_escapes_pipes_and_line_breaks() {
-        let result = QueryResult::table(
-            vec![column("id", "int4"), column("note", "text")],
-            vec![
-                vec![Value::Int(1), Value::Text("a|b\nc".to_string())],
-                vec![Value::Int(2), Value::Null],
-            ],
-            None,
-            Duration::ZERO,
-        );
-
-        assert_eq!(
-            markdown_table(&result),
-            "| id | note |\n| --- | --- |\n| 1 | a\\|b<br>c |\n| 2 |  |"
         );
     }
 }

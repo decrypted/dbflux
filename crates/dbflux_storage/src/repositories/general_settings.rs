@@ -59,7 +59,7 @@ impl GeneralSettingsRepository {
                        grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
                        accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
                        key_hints_enabled, key_hints_style, key_hints_delay_ms,
-                       key_hints_order, key_hints_scope, grid_header_click_sorts, updated_at
+                       key_hints_order, key_hints_scope, grid_header_click_sorts, grid_copy_column_names, updated_at
                 FROM cfg_general_settings WHERE id = 1
                 "#,
             )
@@ -115,7 +115,8 @@ impl GeneralSettingsRepository {
                 key_hints_order: row.get(42)?,
                 key_hints_scope: row.get(43)?,
                 grid_header_click_sorts: row.get(44)?,
-                updated_at: row.get(45)?,
+                grid_copy_column_names: row.get(45)?,
+                updated_at: row.get(46)?,
             })
         });
 
@@ -150,8 +151,8 @@ impl GeneralSettingsRepository {
                     grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
                     accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
                     key_hints_enabled, key_hints_style, key_hints_delay_ms,
-                    key_hints_order, key_hints_scope, grid_header_click_sorts, updated_at
-                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, datetime('now'))
+                    key_hints_order, key_hints_scope, grid_header_click_sorts, grid_copy_column_names, updated_at
+                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     theme = excluded.theme,
                     restore_session_on_startup = excluded.restore_session_on_startup,
@@ -197,6 +198,7 @@ impl GeneralSettingsRepository {
                     key_hints_order = excluded.key_hints_order,
                     key_hints_scope = excluded.key_hints_scope,
                     grid_header_click_sorts = excluded.grid_header_click_sorts,
+                    grid_copy_column_names = excluded.grid_copy_column_names,
                     updated_at = datetime('now')
                 "#,
                 params![
@@ -244,6 +246,7 @@ impl GeneralSettingsRepository {
                     settings.key_hints_order,
                     settings.key_hints_scope,
                     settings.grid_header_click_sorts,
+                    settings.grid_copy_column_names,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -369,6 +372,7 @@ pub struct GeneralSettingsDto {
     /// `"any_pending"`. Unknown values fall back to `"leader_only"` at the
     /// loader layer.
     pub key_hints_scope: String,
+    pub grid_copy_column_names: i32,
     /// 1 when a column header click sorts instead of selecting the column.
     pub grid_header_click_sorts: i32,
     pub updated_at: String,
@@ -475,6 +479,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };
@@ -549,6 +554,7 @@ mod tests {
                 key_hints_delay_ms: 200,
                 key_hints_order: "keymap".to_string(),
                 key_hints_scope: "leader_only".to_string(),
+                grid_copy_column_names: 0,
                 grid_header_click_sorts: 0,
                 updated_at: String::new(),
             };
@@ -643,6 +649,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };
@@ -690,6 +697,10 @@ mod tests {
         assert_eq!(
             fetched.grid_fk_labels, 0,
             "grid_fk_labels column default should be 0"
+        );
+        assert_eq!(
+            fetched.grid_copy_column_names, 0,
+            "grid_copy_column_names column default should be 0"
         );
         assert_eq!(
             fetched.vim_leader, "space",
@@ -755,6 +766,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };
@@ -823,6 +835,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };
@@ -923,6 +936,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };
@@ -1013,6 +1027,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 1,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };
@@ -1021,6 +1036,8 @@ mod tests {
 
         let fetched = repo.get().expect("should get").expect("should exist");
         assert_eq!(fetched.grid_fk_labels, 1);
+        assert_eq!(fetched.grid_copy_column_names, 1);
+        assert_eq!(fetched.grid_header_click_sorts, 0, "a column of its own");
         assert_eq!(fetched.scrollbar_visibility, "while_scrolling");
 
         repo.upsert(&GeneralSettingsDto {
@@ -1201,6 +1218,7 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 1,
             reduce_motion: 0,
             key_hints_enabled: 1,
@@ -1215,6 +1233,7 @@ mod tests {
 
         let fetched = repo.get().expect("should get").expect("should exist");
         assert_eq!(fetched.grid_header_click_sorts, 1);
+        assert_eq!(fetched.grid_copy_column_names, 0, "a column of its own");
 
         drop(repo);
         std::fs::remove_file(&path).expect("remove the test database");

@@ -149,6 +149,7 @@ fn save_general_settings_to(
         key_hints_delay_ms: i64::from(settings.key_hints_delay_ms),
         key_hints_order: key_hints_order_to_storage(settings.key_hints_order).to_string(),
         key_hints_scope: key_hints_scope_to_storage(settings.key_hints_scope).to_string(),
+        grid_copy_column_names: i32::from(settings.grid_copy_column_names),
         grid_header_click_sorts: i32::from(settings.grid_header_click_sorts),
         updated_at: String::new(),
     };
@@ -1508,6 +1509,7 @@ fn load_general_settings(
         ),
         key_hints_order: key_hints_order_from_storage(&dto.key_hints_order),
         key_hints_scope: key_hints_scope_from_storage(&dto.key_hints_scope),
+        grid_copy_column_names: dto.grid_copy_column_names != 0,
         grid_header_click_sorts: dto.grid_header_click_sorts != 0,
     }
 }
@@ -3251,6 +3253,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };
@@ -3361,6 +3364,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };
@@ -4006,6 +4010,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             updated_at: String::new(),
         };

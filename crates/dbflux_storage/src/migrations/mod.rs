@@ -198,6 +198,7 @@ impl MigrationRegistry {
         registry.register(mod_053_snp_snippets::MigrationImpl);
         registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
         registry.register(mod_055_general_settings_key_hints::MigrationImpl);
+        registry.register(mod_052_general_settings_grid_copy_column_names::MigrationImpl);
         registry.register(mod_058_general_settings_grid_header_click_sorts::MigrationImpl);
         registry
     }
@@ -444,6 +445,7 @@ mod mod_048_general_settings_scrollbar_visibility;
 mod mod_049_general_settings_inspector_width;
 mod mod_050_cfg_telemetry;
 mod mod_051_general_settings_accent_color;
+mod mod_052_general_settings_grid_copy_column_names;
 mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
 mod mod_054_general_settings_reduce_motion;
@@ -519,6 +521,7 @@ mod tests {
     mod general_settings_key_hints_migration;
     mod general_settings_scrollbar_visibility_migration;
     mod get_applied_migrations_tests;
+    mod grid_copy_column_names_migration;
     mod grid_fk_labels_migration;
     mod grid_header_click_sorts_migration;
     mod qry_saved_queries_migration;
@@ -1199,6 +1202,7 @@ mod tests {
             "053_snp_snippets",
             "054_general_settings_reduce_motion",
             "055_general_settings_key_hints",
+            "052_general_settings_grid_copy_column_names",
             "058_general_settings_grid_header_click_sorts",
         ];
 

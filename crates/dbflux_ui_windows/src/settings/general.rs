@@ -62,6 +62,7 @@ impl GeneralSection {
             current.table_alias_completion != saved.table_alias_completion,
             current.table_alias_use_as != saved.table_alias_use_as,
             current.grid_fk_labels != saved.grid_fk_labels,
+            current.grid_copy_column_names != saved.grid_copy_column_names,
             current.grid_header_click_sorts != saved.grid_header_click_sorts,
             current.toast_auto_dismiss_secs != saved.toast_auto_dismiss_secs,
             current.mcp_approval_notifications != saved.mcp_approval_notifications,
@@ -154,6 +155,7 @@ impl GeneralSection {
             GeneralFormRow::TableAlias,
             GeneralFormRow::TableAliasUseAs,
             GeneralFormRow::GridFkLabels,
+            GeneralFormRow::GridCopyColumnNames,
             GeneralFormRow::GridHeaderClickSorts,
             GeneralFormRow::RestoreSession,
             GeneralFormRow::ReopenConnections,
@@ -326,6 +328,11 @@ impl GeneralSection {
             }
             Some(GeneralFormRow::GridFkLabels) => {
                 self.gen_settings.grid_fk_labels = !self.gen_settings.grid_fk_labels;
+                cx.notify();
+            }
+            Some(GeneralFormRow::GridCopyColumnNames) => {
+                self.gen_settings.grid_copy_column_names =
+                    !self.gen_settings.grid_copy_column_names;
                 cx.notify();
             }
             Some(GeneralFormRow::GridHeaderClickSorts) => {
@@ -1036,6 +1043,17 @@ impl GeneralSection {
                 self.gen_settings.grid_fk_labels,
                 GeneralFormRow::GridFkLabels,
                 |this, value, _cx| this.gen_settings.grid_fk_labels = value,
+                cx,
+            ))
+            .child(self.render_gen_checkbox(
+                "grid-copy-column-names",
+                dbflux_i18n::t!("settings.general.grid_copy_column_names.label"),
+                Some(dbflux_i18n::t!(
+                    "settings.general.grid_copy_column_names.hint"
+                )),
+                self.gen_settings.grid_copy_column_names,
+                GeneralFormRow::GridCopyColumnNames,
+                |this, value, _cx| this.gen_settings.grid_copy_column_names = value,
                 cx,
             ))
             .child(self.render_gen_checkbox(

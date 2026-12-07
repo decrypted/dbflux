@@ -972,7 +972,7 @@ jobs:
           components: rust-src
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16  # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           prefix-key: "v0-rust"
           shared-key: windows-amd64
@@ -1123,7 +1123,7 @@ jobs:
           Copy-Item LICENSE-APACHE installer/LICENSE-APACHE
 
       - name: Build installer
-        uses: Minionguyjpro/Inno-Setup-Action@ec985ef724d1fb4a05bfbc1a8e49930dc76d2b0c  # v1.2.9
+        uses: Minionguyjpro/Inno-Setup-Action@36e43b836ce2c78d21787b1f7183caf85c60ba05  # v1.3.0
         env:
           DBFLUX_APP_NAME: ${{ env.APP_NAME }}
           DBFLUX_APP_ID: ${{ env.MY_APP_ID }}

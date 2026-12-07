@@ -36,6 +36,7 @@ mod columns;
 mod explain;
 mod items;
 mod sections;
+mod selection_copy;
 mod set_value;
 mod tree;
 
@@ -1768,9 +1769,7 @@ impl DataGridPanel {
             ContextMenuAction::CopyAsJson => {
                 self.copy_selection_with_format(ExportFormat::JsonPretty, window, cx)
             }
-            ContextMenuAction::CopyAsMarkdown => {
-                self.copy_to_clipboard_with_format(ExportFormat::Markdown, window, cx);
-            }
+            ContextMenuAction::CopyAsMarkdown => self.copy_cells_as_markdown(cx),
             ContextMenuAction::Paste => self.handle_paste(window, cx),
             ContextMenuAction::Edit => self.handle_edit(menu.row, menu.col, window, cx),
             ContextMenuAction::ViewValue => {

@@ -171,7 +171,11 @@ impl CodeDocument {
             );
             return Some(PlanTarget {
                 route: PlanRoute::Current,
-                statement_count: language.statement_count(&text),
+                statement_count: statements::script_statement_count(
+                    language,
+                    self.split_options(cx),
+                    &text,
+                ),
                 language: language.clone(),
                 text,
                 scope: dbflux_i18n::t!(
@@ -186,7 +190,8 @@ impl CodeDocument {
             return None;
         }
 
-        if let Some(range) = statements::cursor_statement(language, &buffer, state.cursor())
+        if let Some(range) =
+            statements::cursor_statement(language, self.split_options(cx), &buffer, state.cursor())
             && let Some(statement) = buffer.get(range.clone())
         {
             let start = statements::line_at(&buffer, range.start);
@@ -204,7 +209,8 @@ impl CodeDocument {
             });
         }
 
-        let statement_count = language.statement_count(&buffer);
+        let statement_count =
+            statements::script_statement_count(language, self.split_options(cx), &buffer);
         let scope = if statement_count > 1 {
             dbflux_i18n::t!("document.query_plan.scope.script", count = statement_count)
         } else {
@@ -277,10 +283,17 @@ impl CodeDocument {
                 database: origin.context.database.clone(),
             });
 
+        let options = statements::caption_split_options(
+            tab.origin
+                .as_ref()
+                .map(|origin| origin.context.root.dialect()),
+            self.split_options(cx),
+        );
+
         self.start_plan(
             PlanTarget {
                 route,
-                statement_count: language.statement_count(&query),
+                statement_count: statements::script_statement_count(&language, options, &query),
                 scope: tab.title.clone(),
                 text: query,
                 language,

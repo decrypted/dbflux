@@ -702,6 +702,7 @@ mod expressions;
 mod facets;
 mod fk_label_identity;
 mod fk_navigation;
+mod generated_ids;
 mod multi_edit;
 mod reload_pending_edits;
 mod reload_state;

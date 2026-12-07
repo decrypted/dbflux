@@ -410,17 +410,16 @@ impl SqlDialect for MysqlDialect {
         value_to_mysql_literal(value)
     }
 
-    /// Satisfies the `SqlDialect` trait contract.
+    /// Satisfies the `SqlDialect` trait contract; MySQL's own literals come
+    /// from `mysql_text_literal`, which is exact under every `sql_mode`.
     ///
-    /// MySQL string literals are produced exclusively by `value_to_literal` /
-    /// `mysql_text_literal` (mode-independent hex encoding). This method is
-    /// never reached for MySQL because `MysqlDialect::value_to_literal`
-    /// overrides the default body that would otherwise call `escape_string`.
-    /// No production caller should use this method to construct MySQL literals:
-    /// no single inner-quote escaping strategy is safe under both the default
-    /// sql_mode and `NO_BACKSLASH_ESCAPES`.
+    /// Backslashes are doubled as well as quotes because the default
+    /// `sql_mode` treats `\` as an escape: doubling quotes alone lets a value
+    /// ending in a backslash escape the closing quote. Under
+    /// `NO_BACKSLASH_ESCAPES` the result still cannot leave the literal, it
+    /// only reads the backslashes twice.
     fn escape_string(&self, s: &str) -> String {
-        s.replace('\'', "''")
+        s.replace('\\', "\\\\").replace('\'', "''")
     }
 
     fn placeholder_style(&self) -> PlaceholderStyle {
@@ -3125,6 +3124,28 @@ mod sql_statement_tests {
     }
 
     #[test]
+    fn show_index_statement_quotes_database_and_table() {
+        assert_eq!(
+            show_index_statement("app", "x`;GRANT ALL ON *.* TO 'app'@'%';#"),
+            "SHOW INDEX FROM `app`.`x``;GRANT ALL ON *.* TO 'app'@'%';#`"
+        );
+        assert_eq!(
+            show_index_statement("a`b", "t"),
+            "SHOW INDEX FROM `a``b`.`t`"
+        );
+    }
+
+    #[test]
+    fn escape_string_doubles_backslashes_and_quotes() {
+        assert_eq!(MYSQL_DIALECT.escape_string("it's"), "it''s");
+        assert_eq!(MYSQL_DIALECT.escape_string("x\\"), "x\\\\");
+        assert_eq!(
+            MYSQL_DIALECT.escape_string("\\' OR 1=1 -- "),
+            "\\\\'' OR 1=1 -- "
+        );
+    }
+
+    #[test]
     fn version_query_is_the_mysql_version_select() {
         assert_eq!(VERSION_QUERY, "SELECT VERSION()");
     }
@@ -4183,6 +4204,7 @@ fn use_database_statement(database: &str) -> Result<String, DbError> {
     Ok(format!("USE {}", mysql_quote_ident(database)))
 }
 
+/// `SHOW INDEX` takes no `?` placeholders, so both names are quoted.
 fn show_index_statement(database: &str, table: &str) -> String {
     format!(
         "SHOW INDEX FROM {}",

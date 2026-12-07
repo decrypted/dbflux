@@ -17,9 +17,11 @@ use gpui_component::scroll::ScrollbarMode;
 use gpui_component::theme::Theme;
 use uuid::Uuid;
 
+use crate::auth_profile_writes::AuthWriteCompletions;
 use crate::dashboard_manager::DashboardManager;
 use crate::notifications::NotificationCenter;
 use crate::object_tree::{ObjectTreeCoordinator, ObjectTreeEvent};
+use crate::profile_writes::ProfileWriteCompletions;
 use crate::saved_chart_manager::SavedChartManager;
 use crate::saved_document_query_manager::SavedDocumentQueryManager;
 use crate::saved_query_manager::SavedQueryManager;
@@ -115,6 +117,70 @@ fn apply_accent_setting(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) 
         dbflux_components::theme::apply_theme(theme, style, None, cx);
         cx.refresh_windows();
     }
+}
+
+/// Maps the product's key-hints settings onto the `bolt::key_hints`
+/// settings the key-hint windows read: the enums translate one to one, the
+/// delay is the stored milliseconds, and the leader is the Vim leader
+/// setting parsed as one gpui keystroke, `None` when it does not parse or
+/// names no key (which keeps a leader-scoped hint from ever showing).
+pub fn key_hint_settings_from_general(
+    settings: &dbflux_core::GeneralSettings,
+) -> bolt::key_hints::KeyHintSettings {
+    bolt::key_hints::KeyHintSettings {
+        enabled: settings.key_hints_enabled,
+        style: match settings.key_hints_style {
+            dbflux_core::KeyHintStyleSetting::Island => bolt::key_hints::KeyHintStyle::Island,
+            dbflux_core::KeyHintStyleSetting::Bar => bolt::key_hints::KeyHintStyle::Bar,
+            dbflux_core::KeyHintStyleSetting::Corner => bolt::key_hints::KeyHintStyle::Corner,
+        },
+        delay: std::time::Duration::from_millis(u64::from(settings.key_hints_delay_ms)),
+        order: match settings.key_hints_order {
+            dbflux_core::KeyHintOrderSetting::Keymap => bolt::key_hints::KeyHintOrder::Keymap,
+            dbflux_core::KeyHintOrderSetting::Alphabetical => {
+                bolt::key_hints::KeyHintOrder::Alphabetical
+            }
+        },
+        scope: match settings.key_hints_scope {
+            dbflux_core::KeyHintScopeSetting::LeaderOnly => {
+                bolt::key_hints::KeyHintScope::LeaderOnly
+            }
+            dbflux_core::KeyHintScopeSetting::AnyPending => {
+                bolt::key_hints::KeyHintScope::AnyPending
+            }
+        },
+        // The hint must name the leader the keymap actually binds, which falls
+        // back to the default when the stored setting is not one key.
+        leader: gpui::Keystroke::parse(&crate::keymap::gpui_keystroke(
+            &crate::keymap::vim_leader_from_setting(&settings.vim_leader),
+        ))
+        .ok(),
+    }
+}
+
+/// Publishes the key-hint settings now and after every app-state change, so
+/// the hints follow Settings > Keybindings live. The startup call sits next
+/// to `set_reduce_motion` in the app's `main`.
+pub fn publish_key_hint_settings(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
+    apply_key_hint_settings(app_state, cx);
+
+    cx.subscribe(app_state, |app_state, _: &AppStateChanged, cx| {
+        apply_key_hint_settings(&app_state, cx);
+    })
+    .detach();
+}
+
+/// Applies the key-hint settings from the app state's general settings.
+/// `set_settings` refreshes every window, so it is skipped when nothing
+/// changed: this runs on every app-state change.
+fn apply_key_hint_settings(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
+    let settings = key_hint_settings_from_general(app_state.read(cx).general_settings());
+
+    if bolt::key_hints::settings(cx) == settings {
+        return;
+    }
+
+    bolt::key_hints::set_settings(settings, cx);
 }
 
 fn apply_scrollbar_setting(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
@@ -297,6 +363,12 @@ pub struct AppStateEntity {
     /// Inner application state (pure, no GPUI dependencies).
     pub inner: AppState,
 
+    /// Callbacks waiting for an auth profile write to complete.
+    pub auth_write_completions: AuthWriteCompletions,
+
+    /// Callbacks waiting for a connection profile write to complete.
+    pub profile_write_completions: ProfileWriteCompletions,
+
     /// Handle to the settings window, if one is open.
     /// Used to focus/reuse an existing settings window rather than opening multiple.
     pub settings_window: Option<WindowHandle<Root>>,
@@ -315,7 +387,7 @@ pub struct AppStateEntity {
     /// Queries saved from the document query builder, listed per collection.
     pub saved_document_queries: SavedDocumentQueryManager,
 
-    /// Code snippets of every language, loaded lazily from SQLite.
+    /// Code snippets of every language, warmed from SQLite in the background.
     pub snippets: SnippetManager,
 
     /// Persisted schema-snapshot manager — mutated via `capture`/`capture_deep`
@@ -393,6 +465,8 @@ impl AppStateEntity {
 
         Ok(Self {
             inner,
+            auth_write_completions: AuthWriteCompletions::default(),
+            profile_write_completions: ProfileWriteCompletions::default(),
             settings_window: None,
             saved_charts,
             dashboards,
@@ -439,6 +513,8 @@ impl AppStateEntity {
 
         Ok(Self {
             inner,
+            auth_write_completions: AuthWriteCompletions::default(),
+            profile_write_completions: ProfileWriteCompletions::default(),
             settings_window: None,
             saved_charts,
             dashboards,
@@ -1039,7 +1115,9 @@ mod scrollbar_setting_tests {
 
 #[cfg(test)]
 mod accent_setting_tests {
-    use super::{AppStateChanged, AppStateEntity, publish_accent_setting};
+    use super::{
+        AppStateChanged, AppStateEntity, key_hint_settings_from_general, publish_accent_setting,
+    };
     use dbflux_core::AccentColor;
     use dbflux_storage::bootstrap::StorageRuntime;
     use gpui::{AppContext as _, TestAppContext};
@@ -1141,5 +1219,141 @@ mod accent_setting_tests {
             cx.update(|cx| Theme::global(cx).tokens.primary.color),
             palette_accent
         );
+    }
+
+    /// The default settings map to every bolt default except the leader:
+    /// the default Vim leader is one stored key, so it parses to a keystroke
+    /// instead of the bolt default's `None`.
+    #[test]
+    fn key_hint_settings_map_the_defaults_one_to_one() {
+        let settings = dbflux_core::GeneralSettings::default();
+
+        let mapped = key_hint_settings_from_general(&settings);
+
+        assert!(mapped.enabled);
+        assert_eq!(mapped.style, bolt::key_hints::KeyHintStyle::Island);
+        assert_eq!(
+            mapped.delay,
+            std::time::Duration::from_millis(u64::from(
+                dbflux_core::GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS
+            ))
+        );
+        assert_eq!(mapped.order, bolt::key_hints::KeyHintOrder::Keymap);
+        assert_eq!(mapped.scope, bolt::key_hints::KeyHintScope::LeaderOnly);
+        assert_eq!(
+            mapped.leader,
+            gpui::Keystroke::parse("space").ok(),
+            "the default Vim leader must parse into a leader keystroke"
+        );
+    }
+
+    #[test]
+    fn key_hint_settings_map_every_style_order_and_scope() {
+        let styles = [
+            (
+                dbflux_core::KeyHintStyleSetting::Island,
+                bolt::key_hints::KeyHintStyle::Island,
+            ),
+            (
+                dbflux_core::KeyHintStyleSetting::Bar,
+                bolt::key_hints::KeyHintStyle::Bar,
+            ),
+            (
+                dbflux_core::KeyHintStyleSetting::Corner,
+                bolt::key_hints::KeyHintStyle::Corner,
+            ),
+        ];
+        let orders = [
+            (
+                dbflux_core::KeyHintOrderSetting::Keymap,
+                bolt::key_hints::KeyHintOrder::Keymap,
+            ),
+            (
+                dbflux_core::KeyHintOrderSetting::Alphabetical,
+                bolt::key_hints::KeyHintOrder::Alphabetical,
+            ),
+        ];
+        let scopes = [
+            (
+                dbflux_core::KeyHintScopeSetting::LeaderOnly,
+                bolt::key_hints::KeyHintScope::LeaderOnly,
+            ),
+            (
+                dbflux_core::KeyHintScopeSetting::AnyPending,
+                bolt::key_hints::KeyHintScope::AnyPending,
+            ),
+        ];
+
+        for (product, bolt) in styles {
+            let settings = dbflux_core::GeneralSettings {
+                key_hints_style: product,
+                ..Default::default()
+            };
+            assert_eq!(key_hint_settings_from_general(&settings).style, bolt);
+        }
+
+        for (product, bolt) in orders {
+            let settings = dbflux_core::GeneralSettings {
+                key_hints_order: product,
+                ..Default::default()
+            };
+            assert_eq!(key_hint_settings_from_general(&settings).order, bolt);
+        }
+
+        for (product, bolt) in scopes {
+            let settings = dbflux_core::GeneralSettings {
+                key_hints_scope: product,
+                ..Default::default()
+            };
+            assert_eq!(key_hint_settings_from_general(&settings).scope, bolt);
+        }
+    }
+
+    #[test]
+    fn key_hint_settings_map_the_enabled_flag_and_the_delay() {
+        let mut settings = dbflux_core::GeneralSettings {
+            key_hints_enabled: false,
+            key_hints_delay_ms: 0,
+            ..Default::default()
+        };
+
+        let mapped = key_hint_settings_from_general(&settings);
+        assert!(!mapped.enabled);
+        assert_eq!(mapped.delay, std::time::Duration::ZERO);
+
+        settings.key_hints_enabled = true;
+        settings.key_hints_delay_ms = 2000;
+        let mapped = key_hint_settings_from_general(&settings);
+        assert!(mapped.enabled);
+        assert_eq!(mapped.delay, std::time::Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn key_hint_settings_parse_the_leader_and_drop_an_invalid_one() {
+        for leader in ["space", ",", "backspace"] {
+            let settings = dbflux_core::GeneralSettings {
+                vim_leader: leader.to_string(),
+                ..Default::default()
+            };
+
+            assert_eq!(
+                key_hint_settings_from_general(&settings).leader,
+                gpui::Keystroke::parse(leader).ok(),
+                "`{leader}` must parse into the leader keystroke"
+            );
+        }
+
+        for leader in ["", "ctrl+k g"] {
+            let settings = dbflux_core::GeneralSettings {
+                vim_leader: leader.to_string(),
+                ..Default::default()
+            };
+
+            assert_eq!(
+                key_hint_settings_from_general(&settings).leader,
+                gpui::Keystroke::parse("space").ok(),
+                "`{leader}` is not one key, so the keymap binds the default leader and the hint follows it"
+            );
+        }
     }
 }

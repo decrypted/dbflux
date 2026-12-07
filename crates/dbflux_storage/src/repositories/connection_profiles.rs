@@ -4,7 +4,7 @@
 //! create to connect to various databases.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -32,13 +32,47 @@ pub struct ConnectionProfileRepository {
 
 impl ConnectionProfileRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
+    }
+
+    /// Opens a repository over its own connection to the database at `path`,
+    /// for a caller that has no [`crate::StorageRuntime`] on its thread.
+    pub fn open_at(path: &std::path::Path) -> Result<Self, StorageError> {
+        let connection = crate::sqlite::open_database(path)?;
+
+        // The connection never leaves the thread that opened it.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let connection = std::sync::Arc::new(connection);
+
+        Ok(Self::new(connection))
     }
 
     /// Borrows the underlying connection.
     fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Runs `write` in one immediate transaction on the connection every
+    /// repository returned by this one shares: the statements of the child
+    /// repositories made inside `write` all commit together, or none does when
+    /// `write` fails. `write` must not start a transaction of its own.
+    pub fn in_transaction<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let sqlite_error = |source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        };
+
+        let transaction = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
+
+        let value = write()?;
+
+        transaction.commit().map_err(sqlite_error)?;
+        Ok(value)
     }
 
     /// Returns a configs repository for this profile.

@@ -8,6 +8,7 @@ pub mod repositories;
 pub mod service_configs;
 pub(crate) mod sqlite;
 pub mod sqlite_tree_store;
+pub mod ssh_tunnel_profiles;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
@@ -37,3 +38,4 @@ pub use repositories::{
     settings::SettingsRepository, ssh_tunnel_profiles::SshTunnelProfileRepository,
 };
 pub use service_configs::{load_service_configs, try_load_service_configs};
+pub use ssh_tunnel_profiles::{load_ssh_tunnel_profiles, try_load_ssh_tunnel_profiles};

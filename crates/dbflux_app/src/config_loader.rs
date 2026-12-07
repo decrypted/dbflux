@@ -1382,7 +1382,6 @@ pub fn load_config(
     let profiles_repo = runtime.connection_profiles();
     let auth_repo = runtime.auth_profiles();
     let proxy_repo = runtime.proxy_profiles();
-    let ssh_repo = runtime.ssh_tunnels();
     let hooks_repo = runtime.hook_definitions();
     let general_settings = load_general_settings(&runtime.general_settings());
     let (driver_overrides, driver_settings) = load_driver_maps(
@@ -1402,8 +1401,8 @@ pub fn load_config(
         load_auth_profiles(&auth_repo).map_err(|error| error.reading("auth profiles"))?;
     let proxy_profiles = load_proxy_profiles(&proxy_repo, &proxy_repo.auth_repo())
         .map_err(|error| error.reading("proxy profiles"))?;
-    let ssh_tunnels =
-        load_ssh_tunnels(&ssh_repo).map_err(|error| error.reading("SSH tunnel profiles"))?;
+    let ssh_tunnels = dbflux_storage::try_load_ssh_tunnel_profiles(runtime)
+        .map_err(|error| error.reading("SSH tunnel profiles"))?;
 
     Ok(LoadedConfig {
         general_settings,
@@ -2386,55 +2385,6 @@ fn load_proxy_profiles(
     }
 
     Ok(proxies)
-}
-
-// ---------------------------------------------------------------------------
-// SSH Tunnel helpers
-// ---------------------------------------------------------------------------
-
-fn load_ssh_tunnels(
-    repo: &dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository,
-) -> Result<Vec<SshTunnelProfile>, dbflux_storage::error::StorageError> {
-    let mut tunnels = Vec::new();
-
-    for dto in repo.all()? {
-        let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
-            continue;
-        };
-        let auth_method = match dto.auth_method.as_str() {
-            // `save_ssh_tunnels` only upserts, so a row left out here keeps
-            // its stored data.
-            "key" => match repo.get_auth(&dto.id) {
-                Ok(Some(auth_dto)) => dbflux_core::SshAuthMethod::PrivateKey {
-                    key_path: auth_dto.key_path.map(std::path::PathBuf::from),
-                },
-                Ok(None) => dbflux_core::SshAuthMethod::PrivateKey { key_path: None },
-                Err(error) => {
-                    log::warn!(
-                        "Skipping SSH tunnel profile {}: failed to load: {error}",
-                        dto.id
-                    );
-                    continue;
-                }
-            },
-            _ => dbflux_core::SshAuthMethod::Password,
-        };
-        let config = dbflux_core::SshTunnelConfig {
-            host: dto.host,
-            port: dto.port as u16,
-            user: dto.user,
-            auth_method,
-            ssh_config_host: dto.ssh_config_host,
-        };
-        tunnels.push(SshTunnelProfile {
-            id,
-            name: dto.name,
-            config,
-            save_secret: dto.save_secret,
-        });
-    }
-
-    Ok(tunnels)
 }
 
 #[cfg(test)]

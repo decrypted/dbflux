@@ -699,6 +699,7 @@ mod explain_entry;
 mod export_all;
 mod expressions;
 mod facets;
+mod filter_history;
 mod fk_label_identity;
 mod fk_navigation;
 mod reload_pending_edits;

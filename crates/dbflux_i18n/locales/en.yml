@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "Failed to save MCP connection policy assignment: %{error}"
     clear_policy: "Failed to clear MCP connection policy assignment: %{error}"
+  profile_error:
+    save_failed: "Failed to save the connection profile: %{error}"
+    delete_failed: "Failed to delete the connection profile: %{error}"
   tab:
     main: Main
     settings: Settings
@@ -570,8 +573,8 @@ connection_manager:
       hide_passphrase: Hide passphrase
     hint:
       no_native_picker: No native file picker on this system — type or paste the bundle path above.
-      external_refs: External value references travel as-is
-      external_refs_body: SSM, Secrets Manager, and environment references are imported unchanged and resolved against this machine at connect time.
+      external_refs: Listed value references are read on this machine
+      external_refs_body: "When you connect, each reference listed above (environment variable, file, dotenv, SSM or Secrets Manager) is read on this machine, and a reference that fills the password is sent to the host the connection uses. Import only bundles you trust."
       leave_empty_skip: Leave empty to skip.
       select_profile_or_skip: "Select a profile or skip:"
     modal_title: Import
@@ -597,6 +600,11 @@ connection_manager:
         one: "%{count} value may be required after import — secrets omitted from the bundle can be entered or skipped."
         many: "%{count} values may be required after import — secrets omitted from the bundle can be entered or skipped."
       driver_not_installed_banner: One or more connections reference a driver not installed on this machine and will be skipped.
+      hooks_disabled_banner: "Imported hooks are disabled"
+      hooks_disabled_body: "Hooks from a bundle never run until you enable them in the connection's Hooks tab. Read each one below first."
+      hooks_title: "Hooks in “%{name}”"
+      value_refs_title_host: "“%{name}” reads these on this machine and connects to %{host}"
+      value_refs_title: "“%{name}” reads these on this machine"
     conflict_kind:
       auth_profile: Auth profile
       ssh_tunnel: SSH tunnel
@@ -1233,6 +1241,8 @@ document:
       no_connection_selected: No connection selected
       connection_not_found: Connection not found
       connection_error: "Connection error: %{error}"
+      several_statements: "A chart runs one statement; this query has %{count}."
+      not_a_read: "A chart only runs statements that read data."
       collection_source_unsupported: "Collection source not supported in ChartDocument; open via DataDocument"
     metric_picker:
       apply: Apply
@@ -4401,6 +4411,11 @@ hooks:
   tab:
     intro: Select reusable hooks configured in Settings -> Hooks
     lua_process_run_note: Selected hook enables Lua process.run and can execute external programs with your user permissions
+key_hints:
+  leader: Leader
+  cancel: any other key cancels
+  more: "+%{count} more"
+  group: "%{count} bindings"
 language:
   native_name: English
 login:
@@ -4979,6 +4994,9 @@ settings:
     mcp_approval_notifications:
       label: "Notify when an MCP agent requests approval"
       hint: "Shows a desktop notification, or a toast when DBFlux is focused."
+    reduce_motion:
+      label: "Reduce motion"
+      hint: "Show interface changes instantly instead of animating them."
     share_stable_db:
       label: Use the stable database
       error: Failed to update the shared-database setting
@@ -5008,6 +5026,32 @@ settings:
     title: "Keyboard shortcuts"
     subtitle: "Every command and its keys, by context. Press the pencil to record a new chord."
     filter_placeholder: "Filter by command or key"
+    key_hints:
+      group: "Key hints"
+      enabled:
+        label: "Show key hints"
+        hint: "List the keys that can come next while a key sequence is pending."
+      style:
+        label: "Style"
+        island: Island
+        bar: Bar
+        corner: Corner
+      delay:
+        label: "Delay"
+        hint: "Wait before showing, for every trigger."
+        unit: "ms"
+      order:
+        label: "Order"
+        keymap: "Keymap order"
+        alphabetical: Alphabetical
+        hint: "Alphabetical sorts by key."
+      scope:
+        label: "Show for"
+        leader_only: "Leader key only"
+        any_pending: "Any pending keys"
+        hint: "Any pending keys also covers d d and y y in the results grid."
+    bindings:
+      group: Bindings
     binding_count:
       one: "1 binding"
       many: "%{count} bindings"
@@ -5430,6 +5474,8 @@ settings:
     inherited_from_named: "Inherited from %{trigger} '%{name}'."
     error:
       secret_store_failed: "The profile's secret could not be stored (the OS keyring may be locked or unavailable) and will not persist after restart."
+      save_failed: "Failed to save the auth profile: %{error}"
+      delete_failed: "Failed to delete the auth profile: %{error}"
       write_config_failed: "Failed to write profile to config: %{error}"
   mcp:
     badge:
@@ -5695,6 +5741,8 @@ settings:
       timeout_invalid: Timeout must be a valid number (milliseconds)
       duplicate_socket_id: "A service with socket ID '%{id}' already exists"
       save_failed: "Failed to save RPC service config: %{error}"
+      load_failed: "Could not read the saved RPC services: %{error}"
+      save_blocked: "RPC services were not saved because the saved list could not be read. Restart DBFlux and try again."
     toast:
       saved: RPC service saved. Restart required to apply changes.
       deleted: RPC service deleted. Restart required to apply changes.
@@ -5755,6 +5803,7 @@ settings:
     error:
       host_and_user_required: Host and user are required
       save_failed: "Failed to save SSH tunnel profiles: %{error}"
+      delete_failed: "Failed to delete the SSH tunnel profile: %{error}"
   proxies:
     group:
       authentication: "Authentication"
@@ -5791,6 +5840,7 @@ settings:
       disabled_caption: "off"
     error:
       save_failed: "Failed to save proxy profiles: %{error}"
+      delete_failed: "Failed to delete the proxy profile: %{error}"
     action:
       save: Save
       import: "Import"
@@ -5949,6 +5999,7 @@ sidebar:
     retry: "Retry"
     edit: "Edit connection"
     audit: "View in Audit"
+    dismiss: "Dismiss"
   confirm:
     delete_hint: Press x to confirm delete, ESC to cancel
     items:
@@ -5992,6 +6043,7 @@ sidebar:
     drop_collection: Drop collection
     connect: Connect
     retry_connect: Retry
+    dismiss_error: Dismiss error
     disconnect: Disconnect
     edit: Edit
     duplicate: Duplicate
@@ -6164,6 +6216,7 @@ sidebar:
     script_operation_failed: "The script operation failed: %{error}"
     list_secret_paths_failed: "Failed to list secret paths: %{error}"
   tree:
+    save_failed: "Could not save the connection tree: %{error}"
     container:
       relational: Tables (%{count})
       document: Collections (%{count})

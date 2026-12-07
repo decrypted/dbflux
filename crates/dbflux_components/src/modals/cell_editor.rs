@@ -58,9 +58,13 @@ const RESET_SIZE_SHORTCUT_FALLBACK: &str = if cfg!(target_os = "macos") {
 /// opens as plain text without wrapping instead of stalling the window.
 const LONG_LINE_BYTES: usize = 4_096;
 
+fn has_long_line(value: &str) -> bool {
+    value.lines().any(|line| line.len() > LONG_LINE_BYTES)
+}
+
 /// Editor language and soft wrap for a value about to be shown in `format`.
 fn editor_mode(value: &str, format: ValueFormat) -> (&'static str, bool) {
-    if value.lines().any(|line| line.len() > LONG_LINE_BYTES) {
+    if has_long_line(value) {
         return (ValueFormat::Text.editor_language(), false);
     }
 
@@ -370,10 +374,21 @@ impl CellEditorModal {
             }
         }
 
-        let shown = if self.format.is_structured() && !value.is_empty() {
-            format_value(&value, self.format).unwrap_or_else(|_| value.clone())
+        let formatted = if self.format.is_structured() && !value.is_empty() {
+            format_value(&value, self.format).ok()
         } else {
-            value.clone()
+            None
+        };
+        let shown = match formatted {
+            // A text value that still has a very long line once laid out, such
+            // as HTML with an embedded base64 image, opens as it is stored, in
+            // plain text, like any value with a long line.
+            Some(text) if !self.is_json && has_long_line(&text) => {
+                self.format = ValueFormat::Text;
+                value.clone()
+            }
+            Some(text) => text,
+            None => value.clone(),
         };
         self.original_value = value;
 

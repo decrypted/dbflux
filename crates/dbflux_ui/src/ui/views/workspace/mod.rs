@@ -15,6 +15,7 @@ use actions::TabPlacement;
 pub use inspector::{WorkspaceInspector, WorkspaceInspectorEvent};
 
 use crate::app::{AppStateChanged, AppStateEntity};
+use bolt::key_hints::KeyHints;
 use dbflux_components;
 use dbflux_core::observability::actions::CONFIG_CHANGE;
 use dbflux_ui_base::app_state_entity::{
@@ -347,6 +348,11 @@ pub struct Workspace {
     workspace_inspector: Entity<inspector::WorkspaceInspector>,
     _workspace_inspector_subscription: Subscription,
 
+    /// The window's key hints (which-key), observed so every visibility
+    /// change re-renders the workspace.
+    key_hints: Entity<KeyHints>,
+    _key_hints_subscription: Subscription,
+
     /// S8 modals — rendered as full-screen overlays via `Modal`.
     modal_delete_connection: Entity<crate::ui::overlays::modals::ModalDeleteConnection>,
     /// "Active query running" prompt shown before a disconnect or quit that
@@ -421,6 +427,12 @@ pub struct Workspace {
     /// Poll of the approval queue that raises those alerts.
     #[cfg(feature = "mcp")]
     _approval_alert_task: Option<Task<()>>,
+    /// The poll's queue read while one is in flight, which makes the next
+    /// tick skip instead of queueing a second read.
+    #[cfg(feature = "mcp")]
+    approval_poll_read: Option<Task<()>>,
+    #[cfg(feature = "mcp")]
+    approval_poll_in_flight: bool,
     #[cfg(feature = "telemetry")]
     _telemetry_task: Option<Task<()>>,
     #[cfg(feature = "telemetry")]
@@ -431,6 +443,11 @@ pub struct Workspace {
     ///
     /// Fields: `(provider_name, profile_name, url)`.
     pending_login_modal_open: Option<(String, String, Option<String>)>,
+
+    /// Metric panels whose chart and panel writes have not settled, keyed by
+    /// dashboard and metric identity. A second request for the same metric
+    /// is refused like one the dashboard already shows.
+    pending_metric_panels: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
 
 /// The operation the active-query prompt interrupted.
@@ -493,6 +510,11 @@ impl Workspace {
         cx.set_global(AppStateGlobal {
             entity: app_state.clone(),
         });
+        // The access writer starts first so its quit flush runs first: a stored
+        // connection profile hands the tree to the tree writer again, and the
+        // tree writer's own flush then stores it with the new profile in it.
+        dbflux_ui_base::access_writer::persist_access_writes_in_background(&app_state, cx);
+        dbflux_ui_base::tree_writer::persist_connection_tree_in_background(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_vim_setting(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_font_settings(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_scrollbar_setting(&app_state, cx);
@@ -524,6 +546,17 @@ impl Workspace {
         // slow or unmounted folder never delays the window.
         rescan_scripts_in_background(&app_state, cx);
 
+        // Fills the saved document queries cache once, in the background; the
+        // rail lists it as empty until then. Later windows find it requested.
+        dbflux_ui_base::saved_document_queries::warm(&app_state, cx);
+
+        // Same for the snippets: completion and the picker read an empty list
+        // until the cache lands, and a failure is only logged here because
+        // nothing the user did asked for it.
+        dbflux_ui_base::snippets::warm(&app_state, cx, |error, _| {
+            log::warn!("snippets could not be loaded at startup: {error}");
+        });
+
         let sidebar = cx.new(|cx| Sidebar::new(app_state.clone(), window, cx));
         let sidebar_dock = cx.new(|cx| SidebarDock::new(sidebar.clone(), cx));
         let tasks_panel = cx.new(|cx| TasksPanel::new(app_state.clone(), window, cx));
@@ -543,6 +576,9 @@ impl Workspace {
             cx.new(|cx| crate::ui::overlays::updates::WhatsNewDialog::new(app_state.clone(), cx));
         let welcome_dialog =
             cx.new(|cx| crate::ui::overlays::updates::WelcomeDialog::new(app_state.clone(), cx));
+
+        let key_hints = cx.new(|cx| KeyHints::new(window, cx));
+        let key_hints_subscription = cx.observe(&key_hints, |_, _, cx| cx.notify());
 
         #[cfg(feature = "telemetry")]
         cx.subscribe(
@@ -1810,6 +1846,8 @@ impl Workspace {
             tab_bar,
             workspace_inspector,
             _workspace_inspector_subscription: workspace_inspector_subscription,
+            key_hints,
+            _key_hints_subscription: key_hints_subscription,
             modal_delete_connection,
             modal_active_query,
             pending_active_query: None,
@@ -1848,11 +1886,16 @@ impl Workspace {
             approval_alerts: approval_alerts::ApprovalAlertTracker::default(),
             #[cfg(feature = "mcp")]
             _approval_alert_task: None,
+            #[cfg(feature = "mcp")]
+            approval_poll_read: None,
+            #[cfg(feature = "mcp")]
+            approval_poll_in_flight: false,
             #[cfg(feature = "telemetry")]
             _telemetry_task: None,
             #[cfg(feature = "telemetry")]
             telemetry_wake: std::rc::Rc::new(TelemetryWake::default()),
             pending_login_modal_open: None,
+            pending_metric_panels: Default::default(),
         };
 
         {

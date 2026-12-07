@@ -31,7 +31,8 @@ use dbflux_core::{
     DiagnosticSeverity as CoreDiagnosticSeverity, DriverCapabilities,
     EditorDiagnostic as CoreEditorDiagnostic, EditorLanguageProfile, ExecutionContext,
     ExecutionSourceContext, HistoryEntry, OutputReceiver, QueryLanguage, QueryRequest, QueryResult,
-    ReadOnlyEnforcement, RefreshPolicy, SchemaLoadingStrategy, TaskTarget, ValidationResult,
+    ReadOnlyEnforcement, RefreshPolicy, SchemaLoadingStrategy, SqlSplitOptions, TaskTarget,
+    ValidationResult,
 };
 use dbflux_ui_base::toast::{Toast, copy_action, now_hms};
 use dbflux_ui_base::{AppStateChanged, AppStateEntity};
@@ -450,6 +451,10 @@ pub(super) struct EditorState {
     /// splitter, refreshed on every edit. `None` when the language has no
     /// splitter, which also hides the statement gutter.
     pub(super) statement_ranges: Option<Vec<std::ops::Range<usize>>>,
+    /// Gutter marker offset of each statement in `statement_ranges`; kept so
+    /// an edit that moves a marker without moving a range still refreshes
+    /// the gutter.
+    pub(super) marker_offsets: Option<Vec<usize>>,
     /// The gutter style installed on the editor, compared against the theme
     /// on every render so a palette switch repaints the gutter.
     pub(super) gutter_style: Option<gpui_base::input::GutterStatementStyle>,
@@ -1211,6 +1216,7 @@ impl CodeDocument {
                 language_binding,
                 query_language,
                 statement_ranges: None,
+                marker_offsets: None,
                 gutter_style: None,
                 gutter_shown: false,
                 query_error: None,
@@ -1308,6 +1314,18 @@ impl CodeDocument {
         let (query, _from_selection) = self.auto_refresh_query(cx);
 
         self.connection_enforces_read_only(cx) && dbflux_core::is_safe_read_query(&query)
+    }
+
+    /// How the statement splitter reads string literals for this editor's
+    /// connection, from the connection's own dialect; the default (backslash
+    /// escapes on) while the editor has no live connection.
+    pub(super) fn split_options(&self, cx: &App) -> dbflux_core::SqlSplitOptions {
+        self.connection_id
+            .and_then(|id| self.app_state.read(cx).connections().get(&id))
+            .map(|connected| {
+                dbflux_core::SqlSplitOptions::for_dialect(connected.connection.dialect())
+            })
+            .unwrap_or_default()
     }
 
     fn connection_enforces_read_only(&self, cx: &App) -> bool {

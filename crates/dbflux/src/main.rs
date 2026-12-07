@@ -1,23 +1,20 @@
 #![windows_subsystem = "windows"]
 #![recursion_limit = "256"]
 
-mod cli;
 #[cfg(unix)]
 mod shell_path;
 
-use dbflux_app::mcp_command::run_mcp_command;
 use dbflux_audit::AuditService;
+use dbflux_cli::{Cli, Dispatch, Parser};
 use dbflux_core::ShutdownPhase;
-use dbflux_core::observability::actions::{SYSTEM_SHUTDOWN, SYSTEM_STARTUP};
+use dbflux_core::observability::actions::{SYSTEM_SHUTDOWN, SYSTEM_STARTUP, SYSTEM_STARTUP_FAILED};
 use dbflux_core::observability::tracing_bridge::{
     BridgeConfig, BridgeHandle, FmtWriter, ShutdownError,
 };
 use dbflux_core::observability::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_driver_ipc::shutdown_managed_hosts;
 use dbflux_ipc::{
-    APP_CONTROL_VERSION, framing, init_process_auth_tokens,
-    protocol::{AppControlRequest, AppControlResponse, IpcMessage, IpcResponse},
-    read_app_control_token, shutdown_managed_auth_provider_hosts,
+    init_process_auth_tokens, send_focus_request, shutdown_managed_auth_provider_hosts,
     shutdown_managed_secret_provider_hosts, socket_name,
 };
 use dbflux_ui::AppStateEntity;
@@ -35,11 +32,10 @@ use dbflux_ui_base::window_state::{self, WindowGeometry};
 use gpui::*;
 use gpui_component::Root;
 use interprocess::local_socket::{
-    Listener as IpcListener, ListenerNonblockingMode, ListenerOptions, Stream as IpcStream,
-    prelude::*,
+    Listener as IpcListener, ListenerNonblockingMode, ListenerOptions,
 };
 use log::info;
-use std::io::{self, Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,7 +132,7 @@ fn install_shutdown_signal_handlers() {
         if result != 0 {
             log::warn!(
                 "Failed to install {name} handler, graceful shutdown on {name} unavailable: {}",
-                io::Error::last_os_error()
+                std::io::Error::last_os_error()
             );
         }
     }
@@ -225,6 +221,55 @@ fn emit_system_startup(audit_service: &AuditService) {
     }
 }
 
+/// Reports a storage error that stops startup on stderr, in a native error
+/// dialog and in the audit log when it is still reachable, so the user
+/// learns why the window never opened.
+fn report_startup_failure(error: &dbflux_storage::error::StorageError) {
+    let message = format!("DBFlux could not start: {error}");
+    eprintln!("{message}\nCheck that the DBFlux data directory is accessible and not corrupted.");
+
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("DBFlux could not start")
+        .set_description(&message)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+
+    // After the dialog: opening the audit store can block on a locked or
+    // corrupted database, and the user must see the error first.
+    record_startup_failure(&message);
+}
+
+/// Records the startup failure in the audit log. An audit store that cannot
+/// be opened is reported on stderr and skipped, so it never replaces the
+/// original error.
+fn record_startup_failure(message: &str) {
+    let audit_service = match dbflux_storage::paths::dbflux_db_path()
+        .map_err(|error| error.to_string())
+        .and_then(|path| AuditService::new_sqlite(path).map_err(|error| error.to_string()))
+    {
+        Ok(service) => service,
+        Err(error) => {
+            eprintln!("DBFlux: the startup failure was not written to the audit log: {error}");
+            return;
+        }
+    };
+
+    let event = EventRecord::new(
+        dbflux_core::chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Error,
+        EventCategory::System,
+        EventOutcome::Failure,
+    )
+    .with_typed_action(SYSTEM_STARTUP_FAILED)
+    .with_summary(message)
+    .with_actor_id("system");
+
+    if let Err(error) = audit_service.record(event) {
+        eprintln!("DBFlux: the startup failure was not written to the audit log: {error}");
+    }
+}
+
 /// Emits a system shutdown audit event via the provided audit service.
 fn emit_system_shutdown(audit_service: &AuditService) {
     let now_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
@@ -271,46 +316,14 @@ fn main() {
     install_panic_hook();
     install_default_crypto_provider();
 
-    let args: Vec<String> = std::env::args().collect();
-
-    if args.get(1).map(|s| s.as_str()) == Some("mcp") {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "the guard above requires `args[1]` to exist, so \
-                      `args.len() >= 2` and the `[2..]` slice is in range"
-        )]
-        let exit_code = run_mcp_command(&args[2..]);
-        std::process::exit(exit_code);
+    match Cli::parse().run() {
+        Dispatch::Exit(code) => std::process::exit(code),
+        Dispatch::RunGui => run_gui(),
     }
-
-    if args.get(1).map(|s| s.as_str()) == Some("--gui") {
-        run_gui();
-        return;
-    }
-
-    if args.len() == 1 {
-        if let Ok(name) = socket_name()
-            && let Ok(mut stream) = IpcStream::connect(name)
-            && send_focus_request(&mut stream, 1).is_ok()
-        {
-            return;
-        }
-
-        run_gui();
-        return;
-    }
-
-    std::process::exit(cli::run(&args));
 }
 
 fn bind_ipc_socket() -> Result<IpcListener, ()> {
-    let connect_name = socket_name().map_err(|e| {
-        eprintln!("Failed to create socket name: {}", e);
-    })?;
-
-    if let Ok(mut stream) = IpcStream::connect(connect_name)
-        && send_focus_request(&mut stream, 1).is_ok()
-    {
+    if send_focus_request().is_ok() {
         std::process::exit(0);
     }
 
@@ -326,32 +339,6 @@ fn bind_ipc_socket() -> Result<IpcListener, ()> {
         .map_err(|e| {
             eprintln!("Failed to bind IPC socket: {}", e);
         })
-}
-
-fn send_focus_request<S: Read + Write>(stream: &mut S, request_id: u64) -> io::Result<()> {
-    let auth_token = read_app_control_token()?;
-    let request = AppControlRequest::new(request_id, Some(auth_token), IpcMessage::Focus);
-    framing::send_msg(&mut *stream, &request)?;
-
-    let response: AppControlResponse = framing::recv_msg(&mut *stream)?;
-
-    if !response
-        .protocol_version
-        .is_compatible_with(APP_CONTROL_VERSION)
-    {
-        return Err(io::Error::other(
-            "incompatible app-control protocol version",
-        ));
-    }
-
-    if response.request_id != request_id {
-        return Err(io::Error::other("mismatched app-control response id"));
-    }
-
-    match response.body {
-        IpcResponse::Error { message } => Err(io::Error::other(message)),
-        _ => Ok(()),
-    }
 }
 
 /// Runs the GPUI application: tracing, IPC listener, main window, shutdown
@@ -415,11 +402,8 @@ fn run_gui() {
 
         let app_state_inner = match AppStateEntity::new() {
             Ok(state) => state,
-            Err(e) => {
-                eprintln!(
-                    "DBFlux: failed to initialize storage — cannot open database: {e}\n\
-                     Check that ~/.local/share/dbflux is accessible and not corrupted."
-                );
+            Err(error) => {
+                report_startup_failure(&error);
                 cx.quit();
                 return;
             }
@@ -474,6 +458,8 @@ fn run_gui() {
         let font_settings =
             dbflux_ui_base::app_state_entity::resolve_font_settings(&general_settings, cx);
         dbflux_ui::theme::init_with_settings(theme_setting, style_setting, font_settings, cx);
+        cx.set_reduce_motion(general_settings.reduce_motion);
+        dbflux_ui_base::app_state_entity::publish_key_hint_settings(&app_state, cx);
 
         let channel = dbflux_core::ReleaseChannel::current();
 

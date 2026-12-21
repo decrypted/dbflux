@@ -138,6 +138,8 @@ pub enum Command {
     ResultsToggleExpression,
     // Context menu
     OpenContextMenu,
+    /// Opens the column header menu of the active cell's column.
+    OpenColumnMenu,
     /// Opens the menu of the focused pane's actions (its toolbar buttons and
     /// other pointer-only controls).
     OpenPaneActions,
@@ -495,6 +497,7 @@ impl Command {
             Command::ResultsSetDefault => "Set cell to column default",
             Command::ResultsToggleExpression => "Toggle literal / expression editor",
             Command::OpenContextMenu => "Open context menu",
+            Command::OpenColumnMenu => "Open column menu",
             Command::OpenPaneActions => "Open pane actions",
             Command::MenuUp => "Menu up",
             Command::MenuDown => "Menu down",
@@ -722,6 +725,7 @@ impl Command {
             Command::ResultsSetDefault => "results_set_default",
             Command::ResultsToggleExpression => "results_toggle_expression",
             Command::OpenContextMenu => "open_context_menu",
+            Command::OpenColumnMenu => "open_column_menu",
             Command::OpenPaneActions => "open_pane_actions",
             Command::MenuUp => "menu_up",
             Command::MenuDown => "menu_down",
@@ -966,6 +970,7 @@ impl Command {
             Command::ResultsSetDefault,
             Command::ResultsToggleExpression,
             Command::OpenContextMenu,
+            Command::OpenColumnMenu,
             Command::OpenPaneActions,
             Command::MenuUp,
             Command::MenuDown,
@@ -1185,6 +1190,7 @@ impl Command {
             | Command::ResultsSetDefault
             | Command::ResultsToggleExpression
             | Command::OpenContextMenu
+            | Command::OpenColumnMenu
             | Command::MenuUp
             | Command::MenuDown
             | Command::MenuSelect

@@ -179,6 +179,11 @@ pub struct GridHost<'a> {
     pub chevron_icon: IconSource,
     /// Icon drawn in the gutter of the reference row.
     pub reference_icon: IconSource,
+    /// The source columns the rows draw, in the order they draw them, for a
+    /// host that hides or reorders columns. `None` draws every column in the
+    /// source's order. Cell coordinates and widths stay source column
+    /// indices either way.
+    pub columns: Option<&'a [usize]>,
     /// A left press on a cell, before the release that completes a click,
     /// so the host can start a drag selection on it.
     pub on_cell_press: Option<GridCellMouseDown>,
@@ -188,9 +193,10 @@ pub struct GridHost<'a> {
     /// modifiers). With it set the gutter cell is a button named by the
     /// row's number.
     pub on_row_press: Option<GridRowPress>,
-    /// The columns to build cells for; `None` builds every column. The
-    /// columns before the range are covered by one spacer of their width,
-    /// so a wide result builds only the cells the viewport can show.
+    /// The columns to build cells for, as places in the drawing order of
+    /// [`Self::columns`]; `None` builds every drawn column. The columns
+    /// before the range are covered by one spacer of their width, so a wide
+    /// result builds only the cells the viewport can show.
     pub visible_columns: Option<Range<usize>>,
 }
 
@@ -297,25 +303,23 @@ pub fn render_rows(
 ) -> Vec<AnyElement> {
     let mut editor = editor;
 
-    let column_count = source.column_count();
-    let columns = host
+    let screen_columns: Vec<usize> = match host.columns {
+        Some(columns) => columns.to_vec(),
+        None => (0..source.column_count()).collect(),
+    };
+    let column_count = screen_columns.len();
+    let in_view = host
         .visible_columns
         .clone()
         .map_or(0..column_count, |range| {
             range.start.min(column_count)..range.end.min(column_count)
         });
-    let leading_width: f32 = (0..columns.start)
-        .map(|col_ix| column_width_or(host.column_widths, col_ix))
+    let leading_width: f32 = screen_columns
+        .iter()
+        .take(in_view.start)
+        .map(|&col_ix| column_width_or(host.column_widths, col_ix))
         .sum();
-    // The column facts the cells read, once per render rather than per row.
-    let group_children: Vec<bool> = columns
-        .clone()
-        .map(|col_ix| {
-            source
-                .column(col_ix)
-                .is_some_and(|column| column.group_child)
-        })
-        .collect();
+    let drawn_columns = drawn_columns(source, screen_columns.get(in_view).unwrap_or_default());
 
     visible_range
         .map(|visual_ix| {
@@ -349,9 +353,9 @@ pub fn render_rows(
                 visual_ix + 1
             };
 
-            let cells: Vec<AnyElement> = columns
-                .clone()
-                .map(|col_ix| {
+            let cells: Vec<AnyElement> = drawn_columns
+                .iter()
+                .map(|&(col_ix, group_child)| {
                     let view = source.cell(visual_ix, col_ix).unwrap_or_else(|| {
                         CellView::new(
                             SharedString::default(),
@@ -383,10 +387,7 @@ pub fn render_rows(
 
                     let paint = cell_paint(
                         &view,
-                        group_children
-                            .get(col_ix - columns.start)
-                            .copied()
-                            .unwrap_or(false),
+                        group_child,
                         is_pending_delete,
                         is_active,
                         colors,
@@ -588,6 +589,22 @@ pub fn render_rows(
                 })
                 .children(cells)
                 .into_any_element()
+        })
+        .collect()
+}
+
+/// The source columns the rows draw, in drawing order, each with its group
+/// flag. Built once per render and only for the drawn columns: a flattened
+/// collection can hide hundreds of them, and a flag kept apart from its
+/// column index could be read by the wrong one.
+fn drawn_columns(source: &dyn RowSource, columns: &[usize]) -> Vec<(usize, bool)> {
+    columns
+        .iter()
+        .map(|&col_ix| {
+            let group_child = source
+                .column(col_ix)
+                .is_some_and(|column| column.group_child);
+            (col_ix, group_child)
         })
         .collect()
 }

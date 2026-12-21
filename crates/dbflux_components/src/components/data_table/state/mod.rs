@@ -740,8 +740,9 @@ impl DataTableState {
 
     /// The columns the body viewport shows at the current horizontal offset,
     /// with one column of margin each side and the edited cell's column
-    /// included, as places in [`Self::visible_columns`]. `None` before the
-    /// viewport is measured, which builds all.
+    /// included, as places in [`Self::visible_columns`]. The columns in the
+    /// pinned strip are always drawn, so the range starts after them. `None`
+    /// before the viewport is measured, which builds all.
     pub fn visible_column_range(&self) -> Option<std::ops::Range<usize>> {
         let viewport_width = f32::from(self.viewport_size.width);
         if viewport_width <= 0.0 {
@@ -762,11 +763,14 @@ impl DataTableState {
             .partition_point(|&offset| offset < right)
             + 1)
         .min(column_count);
-        let mut range = first.min(end)..end;
+        let pinned = self.pinned_shown_count();
+        let end = end.max(pinned);
+        let mut range = first.clamp(pinned, end)..end;
 
         if let Some(editing) = self
             .editing_cell()
             .and_then(|cell| self.column_layout.view_position(cell.col))
+            .filter(|place| *place >= pinned)
         {
             range.start = range.start.min(editing);
             range.end = range.end.max(editing + 1);
@@ -1307,12 +1311,25 @@ impl DataTableState {
             return;
         }
 
+        // Pinned columns never scroll out of view, and the strip holding them
+        // and the gutter covers the left of the viewport, so a scrolling
+        // column must clear it to be seen.
+        let pinned = self.pinned_shown_count();
+        if col < pinned {
+            return;
+        }
+        let fixed = if pinned > 0 {
+            ROW_NUMBER_WIDTH + px(self.pinned_width())
+        } else {
+            px(0.0)
+        };
+
         let current_offset = self.horizontal_offset;
-        let visible_left = current_offset;
+        let visible_left = current_offset + fixed;
         let visible_right = current_offset + viewport_width;
 
         let new_offset = if col_left < visible_left {
-            col_left
+            col_left - fixed
         } else if col_right > visible_right {
             col_right - viewport_width
         } else {

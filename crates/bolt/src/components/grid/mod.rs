@@ -184,6 +184,9 @@ pub struct GridHost<'a> {
     /// source's order. Cell coordinates and widths stay source column
     /// indices either way.
     pub columns: Option<&'a [usize]>,
+    /// The leading drawn columns the host keeps at the grid's left edge, and
+    /// the strip it holds them in. `None` scrolls every column.
+    pub pinned: Option<GridPinned<'a>>,
     /// A left press on a cell, before the release that completes a click,
     /// so the host can start a drag selection on it.
     pub on_cell_press: Option<GridCellMouseDown>,
@@ -196,7 +199,8 @@ pub struct GridHost<'a> {
     /// The columns to build cells for, as places in the drawing order of
     /// [`Self::columns`]; `None` builds every drawn column. The columns
     /// before the range are covered by one spacer of their width, so a wide
-    /// result builds only the cells the viewport can show.
+    /// result builds only the cells the viewport can show. The pinned columns
+    /// are drawn whether the range holds them or not.
     pub visible_columns: Option<Range<usize>>,
 }
 
@@ -205,6 +209,18 @@ pub type GridCellMouseDown = Arc<dyn Fn(GridCellCoord, &MouseDownEvent, &mut Win
 
 /// A cell callback taking the pointer move that reached it.
 pub type GridCellMouseMove = Arc<dyn Fn(GridCellCoord, &MouseMoveEvent, &mut Window, &mut App)>;
+
+/// Pinned leading columns, as [`GridHost::pinned`] describes them.
+pub struct GridPinned<'a> {
+    /// How many of the drawn columns are pinned.
+    pub count: usize,
+    /// Their total width, which a spacer keeps free in the scrolling part
+    /// so the other cells stay where they are.
+    pub width: f32,
+    /// Builds the strip drawn over the row's left edge: it takes the row's
+    /// fill (`None` for a plain row), the gutter cell and the pinned cells.
+    pub strip: &'a dyn Fn(Option<Hsla>, AnyElement, Vec<AnyElement>) -> AnyElement,
+}
 
 /// A row-number callback taking the row and the modifiers held.
 pub type GridRowPress = Arc<dyn Fn(usize, Modifiers, &mut Window, &mut App)>;
@@ -307,19 +323,29 @@ pub fn render_rows(
         Some(columns) => columns.to_vec(),
         None => (0..source.column_count()).collect(),
     };
-    let column_count = screen_columns.len();
+    let pinned_count = host.pinned.as_ref().map_or(0, |pinned| pinned.count);
+    let (pinned_columns, scrolled_columns) =
+        screen_columns.split_at(pinned_count.min(screen_columns.len()));
     let in_view = host
         .visible_columns
         .clone()
-        .map_or(0..column_count, |range| {
-            range.start.min(column_count)..range.end.min(column_count)
+        .map_or(0..scrolled_columns.len(), |range| {
+            let place = |place: usize| {
+                place
+                    .saturating_sub(pinned_columns.len())
+                    .min(scrolled_columns.len())
+            };
+            place(range.start)..place(range.end)
         });
-    let leading_width: f32 = screen_columns
+    let leading_width: f32 = scrolled_columns
         .iter()
         .take(in_view.start)
         .map(|&col_ix| column_width_or(host.column_widths, col_ix))
         .sum();
-    let drawn_columns = drawn_columns(source, screen_columns.get(in_view).unwrap_or_default());
+    // The pinned columns are drawn however far the others scrolled.
+    let mut drawn = pinned_columns.to_vec();
+    drawn.extend_from_slice(scrolled_columns.get(in_view).unwrap_or_default());
+    let drawn_columns = drawn_columns(source, &drawn);
 
     visible_range
         .map(|visual_ix| {
@@ -529,8 +555,50 @@ pub fn render_rows(
                 })
                 .collect();
 
-            div()
+            // Row state background (dirty=yellow, error=red); otherwise the
+            // reference row, the row holding the focused cell and every
+            // second clean row take their washes. A pinned strip repeats the
+            // fill over its own base.
+            let row_fill = row_bg.or(if is_reference_row {
+                Some(tint.opacity(GridMetrics::REFERENCE_ROW_ALPHA))
+            } else if is_active_row {
+                Some(colors.table_active)
+            } else if visual_ix % 2 == 1 {
+                Some(colors.table_even)
+            } else {
+                None
+            });
+
+            let gutter = div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_end()
+                .w(GridMetrics::ROW_NUMBER_WIDTH)
+                .h_full()
+                .pr(GridMetrics::CELL_PADDING_X)
+                .text_size(font_size)
+                .text_color(if is_active_row || is_reference_row {
+                    tint
+                } else {
+                    colors.input
+                })
+                .map(|gutter| {
+                    if is_reference_row {
+                        gutter.child(
+                            Icon::new(host.reference_icon.clone())
+                                .size(nested_icon)
+                                .color(tint),
+                        )
+                    } else {
+                        gutter.child(row_number.to_string())
+                    }
+                });
+            let gutter = row_number_cell(gutter, visual_ix, row_number, host);
+
+            let row = div()
                 .id(("row", visual_ix))
+                .relative()
                 .flex()
                 .flex_shrink_0()
                 .w(px(total_width))
@@ -538,57 +606,19 @@ pub fn render_rows(
                 .overflow_hidden()
                 .border_b_1()
                 .border_color(colors.table_row_border)
-                // Row state background (dirty=yellow, error=red)
-                .when_some(row_bg, |d, bg| d.bg(bg))
-                // The row holding the focused cell gets the selected-row
-                // wash; clean rows otherwise alternate.
+                .when_some(row_fill, |d, fill| d.bg(fill))
                 .when(row_bg.is_none() && is_reference_row, |d| {
-                    d.bg(tint.opacity(GridMetrics::REFERENCE_ROW_ALPHA))
-                        .border_color(tint.opacity(GridMetrics::REFERENCE_ROW_BORDER_ALPHA))
-                })
-                .when(
-                    row_bg.is_none() && !is_reference_row && is_active_row,
-                    |d| d.bg(colors.table_active),
-                )
-                .when(
-                    row_bg.is_none() && !is_reference_row && !is_active_row && visual_ix % 2 == 1,
-                    |d| d.bg(colors.table_even),
-                )
-                .child(row_number_cell(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_end()
-                        .w(GridMetrics::ROW_NUMBER_WIDTH)
-                        .h_full()
-                        .pr(GridMetrics::CELL_PADDING_X)
-                        .text_size(font_size)
-                        .text_color(if is_active_row || is_reference_row {
-                            tint
-                        } else {
-                            colors.input
-                        })
-                        .map(|gutter| {
-                            if is_reference_row {
-                                gutter.child(
-                                    Icon::new(host.reference_icon.clone())
-                                        .size(nested_icon)
-                                        .color(tint),
-                                )
-                            } else {
-                                gutter.child(row_number.to_string())
-                            }
-                        }),
-                    visual_ix,
-                    row_number,
-                    host,
-                ))
-                .when(leading_width > 0.0, |row| {
-                    row.child(div().flex_shrink_0().w(px(leading_width)))
-                })
-                .children(cells)
-                .into_any_element()
+                    d.border_color(tint.opacity(GridMetrics::REFERENCE_ROW_BORDER_ALPHA))
+                });
+
+            place_cells(
+                row,
+                gutter,
+                cells,
+                leading_width,
+                row_fill,
+                host.pinned.as_ref(),
+            )
         })
         .collect()
 }
@@ -655,6 +685,39 @@ fn row_number_cell(
             on_accessible_press(visual_ix, Modifiers::default(), window, cx)
         })
         .into_any_element()
+}
+
+/// With pinned columns the gutter and the pinned cells move into the host's
+/// strip, and a spacer of the same width keeps the scrolling cells where they
+/// were. `leading_width` stands in for the scrolling columns left of the
+/// first one built.
+fn place_cells(
+    row: Stateful<Div>,
+    gutter: AnyElement,
+    mut cells: Vec<AnyElement>,
+    leading_width: f32,
+    row_fill: Option<Hsla>,
+    pinned: Option<&GridPinned<'_>>,
+) -> AnyElement {
+    let Some(pinned) = pinned.filter(|pinned| pinned.count > 0) else {
+        return row
+            .child(gutter)
+            .when(leading_width > 0.0, |row| {
+                row.child(div().flex_shrink_0().w(px(leading_width)))
+            })
+            .children(cells)
+            .into_any_element();
+    };
+
+    let scrolled = cells.split_off(pinned.count.min(cells.len()));
+    row.child(
+        div()
+            .flex_shrink_0()
+            .w(GridMetrics::ROW_NUMBER_WIDTH + px(pinned.width + leading_width)),
+    )
+    .children(scrolled)
+    .child((pinned.strip)(row_fill, gutter, cells))
+    .into_any_element()
 }
 
 /// The width column `col_ix` draws at: the host's laid-out width, or the

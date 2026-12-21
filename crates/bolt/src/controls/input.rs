@@ -9,9 +9,10 @@ use gpui::{
 use gpui_component::input::{Editor as GpuiEditor, EditorState};
 use gpui_component::{ActiveTheme, Sizable};
 
-use crate::primitives::{Chamfer, ChamferRing, Text};
+use crate::icon::IconSource;
+use crate::primitives::{Chamfer, ChamferRing, Icon, Text};
 use crate::selector::id_selector;
-use crate::tokens::{ChamferCut, ChromeColors, Fields, FontSizes, Spacing};
+use crate::tokens::{ChamferCut, ChromeColors, Fields, FontSizes, Heights, Spacing};
 
 pub use gpui_component::RopeExt;
 pub use gpui_component::input::{
@@ -64,7 +65,8 @@ pub struct Input {
     text_size: Option<AbsoluteLength>,
     line_height: Option<DefiniteLength>,
     font_weight: Option<FontWeight>,
-    error: Option<SharedString>,
+    notice: Option<(Notice, SharedString)>,
+    notice_icon: Option<IconSource>,
 }
 
 impl Input {
@@ -86,7 +88,8 @@ impl Input {
             text_size: None,
             line_height: None,
             font_weight: None,
-            error: None,
+            notice: None,
+            notice_icon: None,
         }
     }
 
@@ -192,7 +195,24 @@ impl Input {
     /// `None` draws a field without an error, exactly as it is drawn without
     /// this option at all.
     pub fn error(mut self, error: Option<impl Into<SharedString>>) -> Self {
-        self.error = error.map(Into::into);
+        self.notice = error.map(|message| (Notice::Danger, message.into()));
+        self
+    }
+
+    /// Draws the field frame in the warning color and `warning` as a caption
+    /// under the field, for a state that is not a failure (a wait, a limit).
+    /// The caption has element and accessibility id `<input id>-warning` and
+    /// the same alert role as an error caption. Setting an error after it
+    /// replaces it, and the other way around.
+    pub fn warning(mut self, warning: Option<impl Into<SharedString>>) -> Self {
+        self.notice = warning.map(|message| (Notice::Warning, message.into()));
+        self
+    }
+
+    /// Draws `icon` before the text of the error or warning caption, in the
+    /// caption's color. Without a caption it draws nothing.
+    pub fn caption_icon(mut self, icon: impl Into<IconSource>) -> Self {
+        self.notice_icon = Some(icon.into());
         self
     }
 
@@ -268,10 +288,13 @@ impl RenderOnce for Input {
         }
 
         let selector_id = self.id.clone();
-        let error = self.error;
-        let error_id = selector_id
-            .as_ref()
-            .map(|id| SharedString::from(format!("{id}-error")));
+        let notice = self.notice;
+        let notice_tone = notice.as_ref().map(|(tone, _)| *tone);
+        let notice_id = notice_tone.and_then(|tone| {
+            selector_id
+                .as_ref()
+                .map(|id| SharedString::from(format!("{id}-{}", tone.id_suffix())))
+        });
 
         if let Some(id) = self.id {
             input = input.id(id);
@@ -307,7 +330,7 @@ impl RenderOnce for Input {
                 .w_full()
                 .child(field_shape(
                     cx.theme().background,
-                    field_border(error.is_some(), cx),
+                    frame_border(notice_tone, cx),
                     focused && !self.disabled,
                     self.disabled,
                     cx,
@@ -318,23 +341,50 @@ impl RenderOnce for Input {
             input.into_any_element()
         };
 
-        let Some(error) = error else {
+        let Some((tone, message)) = notice else {
             return field;
         };
 
         // The caption is a sibling of the field, under it, one helper gap
         // away, so the field keeps the height of a field without one.
-        let caption = match error_id {
-            Some(error_id) => div()
-                .debug_selector(id_selector(&ElementId::from(error_id.clone())))
-                .id(error_id)
+        let text = Text::body(message.clone()).font_size(FontSizes::XS);
+        let text = match tone {
+            Notice::Danger => text.danger(),
+            Notice::Warning => text.warning(),
+        };
+        let icon_id = notice_id
+            .as_ref()
+            .map(|id| SharedString::from(format!("{id}-icon")));
+        let icon = self.notice_icon.map(|source| {
+            let icon = Icon::new(source).size(Heights::ICON_SM);
+            let icon = match tone {
+                Notice::Danger => icon.danger(),
+                Notice::Warning => icon.warning(),
+            };
+            match icon_id {
+                Some(icon_id) => div()
+                    .debug_selector(id_selector(&ElementId::from(icon_id.clone())))
+                    .id(icon_id)
+                    .child(icon)
+                    .into_any_element(),
+                None => icon.into_any_element(),
+            }
+        });
+        let line = div()
+            .flex()
+            .items_center()
+            .gap(Spacing::XS)
+            .children(icon)
+            .child(text);
+        let caption = match notice_id {
+            Some(notice_id) => div()
+                .debug_selector(id_selector(&ElementId::from(notice_id.clone())))
+                .id(notice_id)
                 .role(Role::Alert)
-                .aria_label(error.clone())
-                .child(Text::body(error).font_size(FontSizes::XS).danger())
+                .aria_label(message)
+                .child(line)
                 .into_any_element(),
-            None => div()
-                .child(Text::body(error).font_size(FontSizes::XS).danger())
-                .into_any_element(),
+            None => div().child(line).into_any_element(),
         };
 
         div()
@@ -356,6 +406,30 @@ fn text_weight(chamfered: bool, weight: Option<FontWeight>) -> FontWeight {
     } else {
         FontWeight::MEDIUM
     })
+}
+
+/// What a field's caption reports, which also colors its frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    Danger,
+    Warning,
+}
+
+impl Notice {
+    fn id_suffix(self) -> &'static str {
+        match self {
+            Notice::Danger => "error",
+            Notice::Warning => "warning",
+        }
+    }
+}
+
+fn frame_border(notice: Option<Notice>, cx: &App) -> Hsla {
+    match notice {
+        Some(Notice::Warning) => cx.theme().warning,
+        Some(Notice::Danger) => field_border(true, cx),
+        None => field_border(false, cx),
+    }
 }
 
 /// Color of a text field's frame line: the danger role while the field reports
@@ -455,14 +529,6 @@ pub struct ReadOnlyAccessibility {
     child: AnyElement,
 }
 
-impl IntoElement for ReadOnlyAccessibility {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ReadOnlyAccessibility {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -524,7 +590,11 @@ mod tests {
         prelude::FluentBuilder as _, px,
     };
 
-    use super::{EditorState, GpuiEditor, GpuiInput, Input, InputState, ReadOnlyEditor};
+    use gpui_component::input::{Textarea, TextareaState};
+
+    use super::{
+        EditorState, GpuiEditor, GpuiInput, Input, InputContentType, InputState, ReadOnlyEditor,
+    };
     use crate::tokens::Heights;
 
     /// Keeps the latest rendered accessibility frame of the window it observes.
@@ -1372,6 +1442,119 @@ mod tests {
         );
     }
 
+    /// A field whose caption is an error or a warning, with or without an icon.
+    struct NoticeField {
+        state: gpui::Entity<InputState>,
+        warning: bool,
+        icon: bool,
+    }
+
+    impl Render for NoticeField {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let mut input = Input::new(&self.state).id("cm-notice-field");
+            input = if self.warning {
+                input.warning(Some("Try again in 30 seconds"))
+            } else {
+                input.error(Some("Try again in 30 seconds"))
+            };
+            if self.icon {
+                input = input.caption_icon(gpui_component::IconName::TriangleAlert);
+            }
+
+            div().w_full().flex().flex_col().child(input)
+        }
+    }
+
+    fn open_notice_field(
+        warning: bool,
+        icon: bool,
+        cx: &mut TestAppContext,
+    ) -> (
+        Arc<crate::accessibility::FrameCapture>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| {
+            crate::theme::install(
+                crate::brand::Brand::neutral(),
+                crate::palette::PaletteMode::Dark,
+                crate::density::Density::Default,
+                cx,
+            );
+        });
+
+        let (_view, visual) = cx.add_window_view(move |window, cx| NoticeField {
+            state: cx.new(|cx| InputState::new(window, cx)),
+            warning,
+            icon,
+        });
+        visual.run_until_parked();
+        let capture = crate::accessibility::FrameCapture::observe(visual);
+
+        (capture, visual)
+    }
+
+    /// Opens the field and checks the caption's id, role and message; returns
+    /// whether the caption drew an icon inside itself.
+    fn caption_icon_bounds(
+        id: &'static str,
+        icon_id: &'static str,
+        warning: bool,
+        icon: bool,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        let (capture, visual) = open_notice_field(warning, icon, cx);
+        let frame = capture.frame(visual);
+        let caption = crate::accessibility::accessibility_node(&frame, id)
+            .expect("the caption is an accessible node");
+        assert_eq!(caption.role(), Role::Alert);
+        assert_eq!(caption.label(), Some("Try again in 30 seconds"));
+        let field = visual.debug_bounds("cm-notice-field").expect("the field");
+        let caption = visual.debug_bounds(id).expect("the caption is laid out");
+        assert!(
+            caption.top() > field.bottom(),
+            "the caption is under the field"
+        );
+        match visual.debug_bounds(icon_id) {
+            Some(icon) => {
+                assert!(icon.left() >= caption.left() && icon.right() <= caption.right());
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[gpui::test]
+    fn an_error_caption_with_an_icon_keeps_its_id_and_alert_role(cx: &mut TestAppContext) {
+        let (id, icon_id) = ("cm-notice-field-error", "cm-notice-field-error-icon");
+
+        assert!(!caption_icon_bounds(id, icon_id, false, false, cx));
+        assert!(caption_icon_bounds(id, icon_id, false, true, cx));
+    }
+
+    #[gpui::test]
+    fn a_warning_caption_has_its_own_id_and_the_same_alert_role(cx: &mut TestAppContext) {
+        let (id, icon_id) = ("cm-notice-field-warning", "cm-notice-field-warning-icon");
+
+        assert!(!caption_icon_bounds(id, icon_id, true, false, cx));
+        assert!(caption_icon_bounds(id, icon_id, true, true, cx));
+    }
+
+    #[gpui::test]
+    fn a_warning_frames_the_field_in_the_warning_color(cx: &mut TestAppContext) {
+        use gpui_component::ActiveTheme as _;
+
+        cx.update(gpui_component::init);
+
+        let warning = cx.update(|cx| super::frame_border(Some(super::Notice::Warning), cx));
+        let danger = cx.update(|cx| super::frame_border(Some(super::Notice::Danger), cx));
+        let plain = cx.update(|cx| super::frame_border(None, cx));
+
+        assert_eq!(warning, cx.update(|cx| cx.theme().warning));
+        assert_eq!(danger, cx.update(|cx| cx.theme().danger));
+        assert_eq!(plain, cx.update(|cx| cx.theme().border));
+    }
+
     #[gpui::test]
     fn a_field_without_an_error_draws_no_caption(cx: &mut TestAppContext) {
         let (capture, visual) = open_error_field(None, true, cx);
@@ -1400,5 +1583,221 @@ mod tests {
         assert_eq!(danger, cx.update(|cx| cx.theme().danger));
         assert_eq!(border, cx.update(|cx| cx.theme().border));
         assert_ne!(danger, border);
+    }
+
+    const SECRET: &str = "hunter2-s3cret";
+
+    /// Builds the element under test on every render of a [`LeakProbe`].
+    type BuildField = Box<dyn Fn() -> gpui::AnyElement>;
+
+    struct LeakProbe {
+        build: BuildField,
+    }
+
+    impl Render for LeakProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child((self.build)())
+        }
+    }
+
+    /// What one rendered frame tells an assistive technology about a field.
+    struct Disclosure {
+        /// Roles of the nodes that carry text input semantics.
+        text_inputs: Vec<Role>,
+        /// Synthetic `TextRun` nodes, which carry the text itself.
+        text_runs: usize,
+        /// Nodes whose complete debug output contains [`SECRET`].
+        leaking_nodes: usize,
+    }
+
+    /// Render a field holding [`SECRET`] with a frame observer attached and read
+    /// the whole AccessKit update of the frame, synthetic nodes included.
+    fn disclosure(
+        build: impl FnOnce(&mut Window, &mut gpui::App) -> BuildField + 'static,
+        cx: &mut TestAppContext,
+    ) -> Disclosure {
+        cx.update(gpui_component::init);
+
+        let capture = Arc::new(FrameCapture::default());
+        let capture_for_window = capture.clone();
+        let (_view, visual) = cx.add_window_view(move |window, cx| {
+            window.observe_frames(&capture_for_window);
+            window.refresh();
+            LeakProbe {
+                build: build(window, cx),
+            }
+        });
+        visual.run_until_parked();
+
+        let guard = capture.0.lock().expect("frame capture lock");
+        let frame = guard.as_ref().expect("the window rendered a frame");
+        let nodes = &frame.tree().nodes;
+
+        Disclosure {
+            text_inputs: nodes
+                .iter()
+                .map(|(_, node)| node.role())
+                .filter(|role| {
+                    matches!(
+                        role,
+                        Role::TextInput | Role::PasswordInput | Role::MultilineTextInput
+                    )
+                })
+                .collect(),
+            text_runs: nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::TextRun)
+                .count(),
+            leaking_nodes: nodes
+                .iter()
+                .filter(|(_, node)| format!("{node:?}").contains(SECRET))
+                .count(),
+        }
+    }
+
+    fn input_field(
+        configure: impl FnOnce(InputState) -> InputState + 'static,
+        decorate: impl Fn(GpuiInput) -> GpuiInput + 'static,
+    ) -> impl FnOnce(&mut Window, &mut gpui::App) -> BuildField {
+        move |window, cx| {
+            let state = cx.new(|cx| configure(InputState::new(window, cx).default_value(SECRET)));
+            Box::new(move || decorate(GpuiInput::new(&state)).into_any_element())
+        }
+    }
+
+    fn textarea_field(redacted: bool) -> impl FnOnce(&mut Window, &mut gpui::App) -> BuildField {
+        move |window, cx| {
+            let state = cx.new(|cx| TextareaState::new(window, cx).default_value(SECRET));
+            Box::new(move || {
+                Textarea::new(&state)
+                    .redacted(redacted)
+                    .h(px(96.0))
+                    .into_any_element()
+            })
+        }
+    }
+
+    fn editor_field(redacted: bool) -> impl FnOnce(&mut Window, &mut gpui::App) -> BuildField {
+        move |window, cx| {
+            let state = cx.new(|cx| EditorState::new(window, cx).default_value(SECRET));
+            Box::new(move || {
+                GpuiEditor::new(&state)
+                    .redacted(redacted)
+                    .h(px(96.0))
+                    .into_any_element()
+            })
+        }
+    }
+
+    /// The field is one text input of `role`, and neither its nodes nor its
+    /// runs carry the value.
+    #[track_caller]
+    fn assert_value_stays_private(disclosure: &Disclosure, role: Role) {
+        assert_eq!(
+            disclosure.text_inputs,
+            vec![role],
+            "exactly one node carries the text input semantics"
+        );
+        assert_eq!(disclosure.text_runs, 0, "no TextRun node is emitted");
+        assert_eq!(
+            disclosure.leaking_nodes, 0,
+            "no node of the AccessKit update contains the value"
+        );
+    }
+
+    #[gpui::test]
+    fn a_redacted_input_keeps_its_value_out_of_the_accessibility_update(cx: &mut TestAppContext) {
+        let seen = disclosure(input_field(|state| state, |input| input.redacted(true)), cx);
+
+        assert_value_stays_private(&seen, Role::TextInput);
+    }
+
+    #[gpui::test]
+    fn a_masked_input_keeps_its_value_out_of_the_accessibility_update(cx: &mut TestAppContext) {
+        let seen = disclosure(input_field(|state| state.masked(true), |input| input), cx);
+
+        assert_value_stays_private(&seen, Role::PasswordInput);
+    }
+
+    #[gpui::test]
+    fn a_password_input_keeps_its_value_out_of_the_accessibility_update(cx: &mut TestAppContext) {
+        let seen = disclosure(
+            input_field(
+                |state| state.masked(true),
+                |input| input.content_type(InputContentType::Password),
+            ),
+            cx,
+        );
+
+        assert_value_stays_private(&seen, Role::PasswordInput);
+    }
+
+    /// The input decides what it exposes with
+    /// `exposes_accessibility_value(content_type) && !redacted`, which is false
+    /// for a password content type whether or not the show-password toggle has
+    /// unmasked it. `Input::secret` documents the same: the value never reaches
+    /// the tree "even while a show-password toggle draws it in plain text".
+    #[gpui::test]
+    fn a_revealed_password_input_still_keeps_its_value_private(cx: &mut TestAppContext) {
+        let seen = disclosure(
+            input_field(
+                |state| state.masked(false),
+                |input| input.content_type(InputContentType::Password),
+            ),
+            cx,
+        );
+
+        assert_value_stays_private(&seen, Role::PasswordInput);
+    }
+
+    #[gpui::test]
+    fn a_secret_bolt_input_keeps_its_value_private_while_revealed(cx: &mut TestAppContext) {
+        let seen = disclosure(
+            |window, cx| {
+                let state = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(SECRET)
+                        .masked(false)
+                });
+                Box::new(move || Input::new(&state).secret(true).into_any_element())
+            },
+            cx,
+        );
+
+        assert_value_stays_private(&seen, Role::PasswordInput);
+    }
+
+    #[gpui::test]
+    fn a_redacted_textarea_keeps_its_value_out_of_the_accessibility_update(
+        cx: &mut TestAppContext,
+    ) {
+        let seen = disclosure(textarea_field(true), cx);
+
+        assert_value_stays_private(&seen, Role::MultilineTextInput);
+    }
+
+    #[gpui::test]
+    fn a_redacted_editor_keeps_its_value_out_of_the_accessibility_update(cx: &mut TestAppContext) {
+        let seen = disclosure(editor_field(true), cx);
+
+        assert_value_stays_private(&seen, Role::MultilineTextInput);
+    }
+
+    #[gpui::test]
+    fn a_plain_input_exposes_its_value_and_its_runs(cx: &mut TestAppContext) {
+        let seen = disclosure(input_field(|state| state, |input| input), cx);
+
+        assert_eq!(seen.text_inputs, vec![Role::TextInput]);
+        assert!(seen.text_runs > 0, "the text is exposed as runs");
+        assert!(seen.leaking_nodes > 0, "the value is visible to the probe");
+    }
+
+    #[gpui::test]
+    fn a_plain_textarea_exposes_its_value_and_its_runs(cx: &mut TestAppContext) {
+        let seen = disclosure(textarea_field(false), cx);
+
+        assert_eq!(seen.text_inputs, vec![Role::MultilineTextInput]);
+        assert!(seen.text_runs > 0, "the text is exposed as runs");
+        assert!(seen.leaking_nodes > 0, "the value is visible to the probe");
     }
 }

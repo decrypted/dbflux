@@ -8,6 +8,10 @@ use std::time::Instant;
 
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
+    AddCheckRequest, AddPrimaryKeyRequest, AddUniqueRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest, validate_constraint_columns, validated_referential_action,
+};
+use dbflux_core::{
     AddColumnRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenScope, CodeGenerator,
     CodeGeneratorInfo, ColumnInfo, ColumnKind, ColumnMeta, Connection, ConnectionExt,
     ConnectionProfile, ConstraintInfo, ConstraintKind, CreateIndexRequest, CrudResult,
@@ -18,14 +22,14 @@ use dbflux_core::{
     FormattedError, Icon, IndexData, IndexInfo, IsolationLevel, KeyValueConnection, LogErr,
     MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
     QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
-    ReindexRequest, RelationalConnection, RelationalSchema, Row, RowDelete, RowInsert, RowPatch,
-    SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan,
-    SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator,
-    SqlQueryBuilder, SyntaxInfo, TableInfo, TransactionCapabilities, TransactionStateNote,
-    TransferFamily, Value, ViewInfo, WhereOperator, field_file_path, generate_delete_template,
-    generate_drop_table, generate_insert_template, generate_select_star, generate_update_template,
-    render_semantic_filter_sql, strip_leading_comments, validate_column_type,
-    validate_ddl_fragment,
+    ReindexRequest, RelationalConnection, RelationalSchema, RenameColumnRequest, Row, RowDelete,
+    RowInsert, RowPatch, SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy,
+    SchemaSnapshot, SemanticPlan, SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect,
+    SqlMutationGenerator, SqlQueryBuilder, SyntaxInfo, TableInfo, TransactionCapabilities,
+    TransactionStateNote, TransferFamily, Value, ViewInfo, WhereOperator, field_file_path,
+    generate_delete_template, generate_drop_table, generate_insert_template, generate_select_star,
+    generate_update_template, render_semantic_filter_sql, strip_leading_comments,
+    validate_column_type, validate_ddl_fragment,
 };
 use rusqlite::{Connection as RusqliteConnection, InterruptHandle, OptionalExtension};
 
@@ -321,6 +325,16 @@ fn sqlite_drop_column_supported(version_number: i32) -> bool {
     version_number >= 3_035_000
 }
 
+/// SQLite has no `ALTER TABLE` form for adding or dropping a constraint; it
+/// needs the create-copy-drop-rename table rebuild, which constraint changes
+/// do not use yet.
+fn sqlite_constraint_rejection() -> DdlRejection {
+    DdlRejection {
+        reason: "SQLite cannot add or drop a constraint with ALTER TABLE; changing primary key, foreign key, unique or check constraints needs a table rebuild, which is not supported yet".to_string(),
+        followup: None,
+    }
+}
+
 impl CodeGenerator for SqliteCodeGenerator {
     fn capabilities(&self) -> CodeGenCapabilities {
         CodeGenCapabilities::CRUD
@@ -330,6 +344,8 @@ impl CodeGenerator for SqliteCodeGenerator {
             | CodeGenCapabilities::DROP_TABLE
             | CodeGenCapabilities::ADD_COLUMN
             | CodeGenCapabilities::DROP_COLUMN
+            | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE
     }
 
     fn generate_create_index(&self, req: &CreateIndexRequest) -> Option<String> {
@@ -407,6 +423,59 @@ impl CodeGenerator for SqliteCodeGenerator {
             table,
             self.quote(req.column_name)
         )])
+    }
+
+    fn generate_rename_column(
+        &self,
+        req: &RenameColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {};",
+            table,
+            self.quote(req.from_column),
+            self.quote(req.to_column)
+        )])
+    }
+
+    fn constraint_changes_rejection(&self) -> Option<DdlRejection> {
+        Some(sqlite_constraint_rejection())
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        _req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_drop_primary_key(
+        &self,
+        _req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_add_unique(&self, _req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_drop_unique(
+        &self,
+        _req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_add_check(&self, _req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_drop_check(
+        &self,
+        _req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
     }
 
     /// SQLite has no `ALTER COLUMN` statement: changing a column's type,
@@ -1220,6 +1289,18 @@ impl Connection for SqliteConnection {
         }
     }
 
+    fn generate_code_with_creation_metadata(
+        &self,
+        generator_id: &str,
+        table: &TableInfo,
+        _creation_metadata: Option<&dbflux_core::TableCreationMetadata>,
+    ) -> Result<String, DbError> {
+        match generator_id {
+            "create_table" => sqlite_generate_create_table_with_foreign_keys(table),
+            _ => self.generate_code(generator_id, table),
+        }
+    }
+
     fn update_row(&self, patch: &RowPatch) -> Result<CrudResult, DbError> {
         if !patch.identity.is_valid() {
             return Err(DbError::query_failed(
@@ -1381,16 +1462,18 @@ impl Connection for SqliteConnection {
     }
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
-        let query = match &request.query {
-            Some(q) => q.clone(),
+        // A query of the caller's goes through the single-statement guard: the
+        // text is sent as one string, so a second statement after the first
+        // would run, EXPLAIN or not.
+        let sql = match &request.query {
+            Some(query) => crate::plan::explain_statement(query)?,
             None => format!(
-                "SELECT * FROM {} LIMIT 100",
+                "EXPLAIN QUERY PLAN SELECT * FROM {} LIMIT 100",
                 request.table.quoted_with(self.dialect())
             ),
         };
 
-        let sql = format!("EXPLAIN QUERY PLAN {}", query);
-        self.execute(&QueryRequest::new(sql))
+        self.execute(&QueryRequest::new(sql).with_read_only(request.read_only))
     }
 
     fn query_plan(
@@ -2488,7 +2571,66 @@ fn sqlite_escape_string(s: &str) -> String {
 
 /// SQLite-specific CREATE TABLE to handle INTEGER PRIMARY KEY rowid semantics.
 fn sqlite_generate_create_table(table: &TableInfo) -> String {
-    let mut sql = format!("CREATE TABLE {} (\n", sqlite_quote_ident(&table.name));
+    sqlite_create_table_sql(table, &[])
+}
+
+/// `CREATE TABLE` that also declares the table's foreign keys. SQLite cannot
+/// add a foreign key to an existing table, so a new table carries its keys in
+/// its own definition. Used only where a changeset creates the table
+/// (`generate_code_with_creation_metadata`); `generate_code` keeps the
+/// key-less text.
+fn sqlite_generate_create_table_with_foreign_keys(table: &TableInfo) -> Result<String, DbError> {
+    let keys = table
+        .foreign_keys
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(sqlite_inline_foreign_key)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|rejection| {
+            DbError::NotSupported(format!(
+                "foreign key of table {}: {}",
+                table.name, rejection.reason
+            ))
+        })?;
+    Ok(sqlite_create_table_sql(table, &keys))
+}
+
+fn sqlite_inline_foreign_key(key: &ForeignKeyInfo) -> Result<String, dbflux_core::DdlRejection> {
+    validate_constraint_columns(&key.columns, "foreign key")?;
+    validate_constraint_columns(&key.referenced_columns, "foreign key reference")?;
+    let on_delete = validated_referential_action(key.on_delete.as_deref(), "ON DELETE")?;
+    let on_update = validated_referential_action(key.on_update.as_deref(), "ON UPDATE")?;
+
+    let quoted = |columns: &[String]| {
+        columns
+            .iter()
+            .map(|column| sqlite_quote_ident(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut sql = String::new();
+    if !key.name.is_empty() {
+        sql.push_str(&format!("CONSTRAINT {} ", sqlite_quote_ident(&key.name)));
+    }
+    // SQLite cannot qualify the referenced table with a schema.
+    sql.push_str(&format!(
+        "FOREIGN KEY ({}) REFERENCES {} ({})",
+        quoted(&key.columns),
+        sqlite_quote_ident(&key.referenced_table),
+        quoted(&key.referenced_columns)
+    ));
+    if let Some(action) = on_delete {
+        sql.push_str(&format!(" ON DELETE {action}"));
+    }
+    if let Some(action) = on_update {
+        sql.push_str(&format!(" ON UPDATE {action}"));
+    }
+    Ok(sql)
+}
+
+fn sqlite_create_table_sql(table: &TableInfo, foreign_keys: &[String]) -> String {
     let cols = table.columns.as_deref().unwrap_or(&[]);
 
     let pk_columns: Vec<&ColumnInfo> = cols.iter().filter(|c| c.is_primary_key).collect();
@@ -2499,37 +2641,32 @@ fn sqlite_generate_create_table(table: &TableInfo) -> String {
     let single_integer_pk =
         pk_columns.len() == 1 && pk_columns[0].type_name.eq_ignore_ascii_case("INTEGER");
 
-    for (i, col) in cols.iter().enumerate() {
-        // Handle empty type names (SQLite allows columns without explicit types)
-        let mut line = if col.type_name.is_empty() {
-            format!("    {}", sqlite_quote_ident(&col.name))
-        } else {
-            format!("    {} {}", sqlite_quote_ident(&col.name), col.type_name)
-        };
+    let mut lines: Vec<String> = cols
+        .iter()
+        .map(|col| {
+            // Handle empty type names (SQLite allows columns without explicit types)
+            let mut line = if col.type_name.is_empty() {
+                format!("    {}", sqlite_quote_ident(&col.name))
+            } else {
+                format!("    {} {}", sqlite_quote_ident(&col.name), col.type_name)
+            };
 
-        if !col.nullable {
-            line.push_str(" NOT NULL");
-        }
+            if !col.nullable {
+                line.push_str(" NOT NULL");
+            }
 
-        // SQLite: INTEGER PRIMARY KEY inline for rowid semantics
-        if single_integer_pk && col.is_primary_key {
-            line.push_str(" PRIMARY KEY");
-        }
+            // SQLite: INTEGER PRIMARY KEY inline for rowid semantics
+            if single_integer_pk && col.is_primary_key {
+                line.push_str(" PRIMARY KEY");
+            }
 
-        if let Some(ref default) = col.default_value {
-            line.push_str(&format!(" DEFAULT {}", default));
-        }
+            if let Some(ref default) = col.default_value {
+                line.push_str(&format!(" DEFAULT {}", default));
+            }
 
-        let is_last_column = i == cols.len() - 1;
-        let needs_pk_constraint = !pk_columns.is_empty() && !single_integer_pk;
-
-        if !is_last_column || needs_pk_constraint {
-            line.push(',');
-        }
-
-        sql.push_str(&line);
-        sql.push('\n');
-    }
+            line
+        })
+        .collect();
 
     // Add composite PRIMARY KEY constraint (only if not single INTEGER PK)
     if !pk_columns.is_empty() && !single_integer_pk {
@@ -2537,9 +2674,16 @@ fn sqlite_generate_create_table(table: &TableInfo) -> String {
             .iter()
             .map(|c| sqlite_quote_ident(&c.name))
             .collect();
-        sql.push_str(&format!("    PRIMARY KEY ({})\n", pk_quoted.join(", ")));
+        lines.push(format!("    PRIMARY KEY ({})", pk_quoted.join(", ")));
     }
 
+    lines.extend(foreign_keys.iter().map(|key| format!("    {key}")));
+
+    let mut sql = format!("CREATE TABLE {} (\n", sqlite_quote_ident(&table.name));
+    if !lines.is_empty() {
+        sql.push_str(&lines.join(",\n"));
+        sql.push('\n');
+    }
     sql.push_str(");");
     sql
 }
@@ -2645,46 +2789,29 @@ pub fn fetch_dependents(
         });
     }
 
-    // Foreign key children via pragma_foreign_key_list on all tables
-    let all_tables: Vec<String> = {
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents list_tables: {}", e).into())
-            })?;
+    // Foreign key children: one query joining every table to its
+    // `pragma_foreign_key_list`, rather than one prepared query per table.
+    let mut fk_stmt = conn
+        .prepare(
+            "SELECT m.name FROM sqlite_master m
+             WHERE m.type = 'table'
+               AND EXISTS (
+                   SELECT 1 FROM pragma_foreign_key_list(m.name) fk
+                   WHERE fk.\"table\" = ?1
+               )",
+        )
+        .map_err(|e| DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into()))?;
 
-        stmt.query_map([], |row| row.get(0))
-            .map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents list_tables: {}", e).into())
-            })?
-            .collect::<Result<_, _>>()
-            .map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents list_tables: {}", e).into())
-            })?
-    };
+    let children: Vec<String> = fk_stmt
+        .query_map([table], |row| row.get(0))
+        .map_err(|e| DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into()))?;
 
-    for child_table in all_tables {
-        let has_fk = {
-            let query = format!(
-                "SELECT 1 FROM pragma_foreign_key_list('{}') WHERE \"table\" = ?1 LIMIT 1",
-                child_table.replace('\'', "''")
-            );
-            let mut fk_stmt = conn.prepare(&query).map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into())
-            })?;
-
-            fk_stmt.exists([table]).map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into())
-            })?
-        };
-
-        if has_fk {
-            deps.push(RelationRef {
-                kind: RelationKind::ForeignKeyChild,
-                qualified_name: child_table,
-            });
-        }
-    }
+    deps.extend(children.into_iter().map(|child_table| RelationRef {
+        kind: RelationKind::ForeignKeyChild,
+        qualified_name: child_table,
+    }));
 
     Ok(deps)
 }
@@ -3044,12 +3171,13 @@ mod tests {
     use super::{
         RusqliteConnection, SqliteConnectionState, SqliteDialect, SqliteDriver, kind_from_decltype,
         plan_sqlite_semantic_request, sqlite_generate_create_table,
+        sqlite_generate_create_table_with_foreign_keys,
     };
     use dbflux_core::{
-        ColumnInfo, ColumnKind, DatabaseCategory, DbConfig, DbDriver, DriverCapabilities,
-        FormValues, MutationRequest, QueryGenerator, QueryLanguage, RowInsert, SemanticRequest,
-        SqlDialect, SqlMutationGenerator, TableBrowseRequest, TableInfo, TableRef, TransferFamily,
-        Value, WhereOperator,
+        CodeGenCapabilities, ColumnInfo, ColumnKind, DatabaseCategory, DbConfig, DbDriver,
+        DriverCapabilities, ForeignKeyInfo, FormValues, MutationRequest, QueryGenerator,
+        QueryLanguage, RowInsert, SemanticRequest, SqlDialect, SqlMutationGenerator,
+        TableBrowseRequest, TableInfo, TableRef, TransferFamily, Value, WhereOperator,
     };
 
     /// The generated truncate, drop-index and version statements must stay
@@ -3463,6 +3591,87 @@ mod tests {
         assert!(composite_sql.contains("PRIMARY KEY (\"user_id\", \"role_id\")"));
     }
 
+    fn orders_with_foreign_key(on_delete: Option<&str>) -> TableInfo {
+        let column = |name: &str, primary: bool| ColumnInfo {
+            name: name.to_string(),
+            type_name: "INTEGER".to_string(),
+            nullable: !primary,
+            is_primary_key: primary,
+            default_value: None,
+            enum_values: None,
+        };
+        TableInfo {
+            name: "orders".to_string(),
+            schema: None,
+            columns: Some(vec![column("id", true), column("customer_id", false)]),
+            indexes: None,
+            foreign_keys: Some(vec![ForeignKeyInfo {
+                name: "orders_customer_fk".to_string(),
+                columns: vec!["customer_id".to_string()],
+                referenced_table: "customers".to_string(),
+                referenced_schema: Some("main".to_string()),
+                referenced_columns: vec!["id".to_string()],
+                on_delete: on_delete.map(str::to_string),
+                on_update: Some("NO ACTION".to_string()),
+            }]),
+            constraints: None,
+            sample_fields: None,
+            presentation: dbflux_core::CollectionPresentation::DataGrid,
+            child_items: None,
+            storage_hints: None,
+            pseudo_columns: Box::default(),
+        }
+    }
+
+    #[test]
+    fn sqlite_create_table_text_is_unchanged_without_foreign_keys() {
+        let mut table = orders_with_foreign_key(None);
+        table.foreign_keys = None;
+
+        assert_eq!(
+            sqlite_generate_create_table(&table),
+            "CREATE TABLE \"orders\" (\n    \"id\" INTEGER NOT NULL PRIMARY KEY,\n    \"customer_id\" INTEGER\n);"
+        );
+        assert_eq!(
+            sqlite_generate_create_table_with_foreign_keys(&table).unwrap(),
+            sqlite_generate_create_table(&table)
+        );
+    }
+
+    #[test]
+    fn plain_generate_code_never_inlines_foreign_keys() {
+        let table = orders_with_foreign_key(Some("CASCADE"));
+
+        assert!(!sqlite_generate_create_table(&table).contains("FOREIGN KEY"));
+    }
+
+    #[test]
+    fn a_changeset_create_inlines_the_foreign_keys() {
+        let table = orders_with_foreign_key(Some("cascade"));
+
+        assert_eq!(
+            sqlite_generate_create_table_with_foreign_keys(&table).unwrap(),
+            "CREATE TABLE \"orders\" (\n    \"id\" INTEGER NOT NULL PRIMARY KEY,\n    \"customer_id\" INTEGER,\n    CONSTRAINT \"orders_customer_fk\" FOREIGN KEY (\"customer_id\") REFERENCES \"customers\" (\"id\") ON DELETE cascade ON UPDATE NO ACTION\n);"
+        );
+    }
+
+    #[test]
+    fn a_foreign_key_with_an_unknown_action_is_refused() {
+        let table = orders_with_foreign_key(Some("CASCADE; DROP TABLE x"));
+
+        let error = sqlite_generate_create_table_with_foreign_keys(&table).unwrap_err();
+
+        assert!(error.to_string().contains("ON DELETE"), "{error}");
+    }
+
+    #[test]
+    fn the_generator_advertises_inline_foreign_keys_but_no_alter_add() {
+        let capabilities = SqliteCodeGenerator.capabilities();
+
+        assert!(capabilities.contains(CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE));
+        assert!(!capabilities.contains(CodeGenCapabilities::ADD_FOREIGN_KEY));
+    }
+
     #[test]
     fn extract_values_returns_sqlite_path() {
         let driver = SqliteDriver::new();
@@ -3784,6 +3993,55 @@ mod tests {
     fn sqlite_drop_column_unsupported_before_3_35_0() {
         assert!(!sqlite_drop_column_supported(3_034_001));
         assert!(!sqlite_drop_column_supported(3_000_000));
+    }
+
+    #[test]
+    fn sqlite_codegen_generates_rename_column() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = SqliteCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            from_column: "name",
+            to_column: "full_name",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("sqlite should generate rename column sql");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE \"users\" RENAME COLUMN \"name\" TO \"full_name\";"]
+        );
+        assert!(
+            generator
+                .capabilities()
+                .contains(dbflux_core::CodeGenCapabilities::RENAME_COLUMN)
+        );
+    }
+
+    #[test]
+    fn sqlite_codegen_rename_column_quotes_hostile_identifiers() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = SqliteCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "us\"ers",
+            schema_name: None,
+            from_column: "a\"b",
+            to_column: "c d",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("sqlite should quote identifiers");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE \"us\"\"ers\" RENAME COLUMN \"a\"\"b\" TO \"c d\";"]
+        );
     }
 
     #[test]
@@ -4231,5 +4489,43 @@ mod read_only_tests {
             .and_then(|formatted| formatted.position)
             .expect("the syntax error carries a position");
         assert_eq!(&sql[position..=position], "=");
+    }
+}
+
+#[cfg(test)]
+mod constraint_codegen_tests;
+
+#[cfg(test)]
+mod dependents_tests {
+    use super::fetch_dependents;
+    use dbflux_core::RelationKind;
+    use rusqlite::Connection as RusqliteConnection;
+
+    #[test]
+    fn foreign_key_children_come_from_one_query_over_every_table() {
+        let conn = RusqliteConnection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id INTEGER, parent_id INTEGER REFERENCES parent(id));
+             CREATE TABLE other (id INTEGER, ref INTEGER REFERENCES child(id));
+             CREATE TABLE 'it''s' (parent_id INTEGER REFERENCES parent(id));
+             CREATE VIEW parent_view AS SELECT * FROM parent;",
+        )
+        .expect("create schema");
+
+        let dependents = fetch_dependents(&conn, "parent").expect("fetch dependents");
+        let children: Vec<&str> = dependents
+            .iter()
+            .filter(|dependent| dependent.kind == RelationKind::ForeignKeyChild)
+            .map(|dependent| dependent.qualified_name.as_str())
+            .collect();
+
+        assert_eq!(children, ["child", "it's"]);
+        assert!(
+            dependents
+                .iter()
+                .any(|dependent| dependent.kind == RelationKind::View
+                    && dependent.qualified_name == "parent_view")
+        );
     }
 }

@@ -696,6 +696,7 @@ mod copy_as_markdown;
 mod copy_extractors;
 mod copy_selection;
 mod edit_guard;
+mod environment_gate;
 mod explain_entry;
 mod export_all;
 mod expressions;

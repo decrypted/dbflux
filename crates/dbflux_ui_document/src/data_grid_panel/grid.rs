@@ -14,9 +14,7 @@ impl DataGridPanel {
 
         let ts = table_state.read(cx);
         let buffer = ts.edit_buffer();
-        let visual_order = buffer.compute_visual_order();
-
-        let base_row = match visual_order.get(visual_row).copied() {
+        let base_row = match buffer.visual_row_source(visual_row) {
             Some(VisualRowSource::Base(idx)) => self.result.rows.get(idx),
             _ => None,
         };
@@ -153,6 +151,9 @@ impl DataGridPanel {
                 .zip(&result.columns)
                 .all(|(new, old)| new.name == old.name && new.type_name == old.type_name);
         let loaded = result.rows.len();
+        // What the connection noted about how these rows came (a machine's
+        // cap, say) describes the whole result as it stands after the append.
+        let notes = rerun.metadata_extra.clone();
         let appended = same_columns && rerun.rows.get(..loaded) == Some(result.rows.as_slice());
         let combined = if appended {
             // Extended in place: `result` is the grid's own result, so the copy
@@ -161,6 +162,7 @@ impl DataGridPanel {
             let truncated = rerun.rows_truncated();
             combined.rows.extend(rerun.rows.into_iter().skip(loaded));
             combined.set_rows_truncated(truncated);
+            combined.metadata_extra = notes;
             (**result).clone()
         } else {
             // The rerun replaces the rows this grid came from too, so the
@@ -667,9 +669,9 @@ impl DataGridPanel {
         let state = table_state.read(cx);
         let buffer = state.edit_buffer();
 
-        let inserts = buffer.pending_insert_rows().len();
+        let inserts = buffer.pending_inserts().len();
         let updates = buffer.dirty_row_count();
-        let deletes = buffer.pending_delete_rows().len();
+        let deletes = buffer.pending_delete_count();
 
         (inserts, updates, deletes)
     }

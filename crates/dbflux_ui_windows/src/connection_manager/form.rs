@@ -5,7 +5,8 @@ use dbflux_core::secrecy::SecretString;
 use dbflux_core::values::ValueRef;
 use dbflux_core::{
     AccessKind, CancelPolicy, ConnectionMcpGovernance, ConnectionOverrides, ConnectionProfile,
-    DbConfig, FormFieldKind, HookPhase, SshTunnelConfig, TaskKind, TaskRequest, TaskTarget,
+    DbConfig, EnvironmentRef, FormFieldKind, HookPhase, SshTunnelConfig, TaskKind, TaskRequest,
+    TaskTarget,
 };
 use dbflux_ui_base::hook_phase_runner::{DetachedHookScope, HookPhaseState, run_hook_phase};
 use dbflux_ui_base::toast::{Toast, now_hms};
@@ -29,6 +30,7 @@ const PRIMARY_PASSWORD_SAVE_ERROR: &str =
 fn may_delete_unseen(stored: StoredPassword, what: &str, profile: &ConnectionProfile) -> bool {
     match stored {
         StoredPassword::Known => true,
+        StoredPassword::Skipped => false,
         StoredPassword::Loading | StoredPassword::Unreadable => {
             log::warn!(
                 "Keeping the saved {what} for profile {}: the keyring had not been read when \
@@ -263,7 +265,26 @@ impl ConnectionManagerWindow {
             }
         }
 
-        let uses_dynamic_auth_sources = self.collect_value_refs(cx).values().any(|value_ref| {
+        // A custom environment the catalog no longer has (deleted while this
+        // form was open) must not be saved onto the profile: the row the id
+        // points at is gone.
+        if let Some(custom_environment_id) = self.form.custom_environment_id
+            && self
+                .app_state
+                .read(cx)
+                .environment_catalog()
+                .definition(EnvironmentRef::Custom(custom_environment_id))
+                .is_none()
+        {
+            self.validation_errors
+                .push(dbflux_i18n::t!("form.validation.environment_not_found"));
+        }
+
+        let retained_refs = self
+            .build_profile(cx)
+            .map(|p| p.value_refs)
+            .unwrap_or_else(|| self.collect_value_refs(cx));
+        let uses_dynamic_auth_sources = retained_refs.values().any(|value_ref| {
             matches!(
                 value_ref,
                 ValueRef::Secret { .. } | ValueRef::Parameter { .. } | ValueRef::Auth { .. }
@@ -468,6 +489,8 @@ impl ConnectionManagerWindow {
 
         profile.save_password = self.form.form_save_password;
         profile.environment = self.form.environment;
+        profile.custom_environment_id = self.form.custom_environment_id;
+        profile.environment_rule_override = self.form.environment_rule_override;
         profile.navigator_view = self.form.navigator_view;
         profile.show_all_databases = self.form.show_all_databases;
         profile.read_only_flag = self.form.read_only;
@@ -476,6 +499,11 @@ impl ConnectionManagerWindow {
         profile.value_refs = self.collect_value_refs(cx);
         profile.settings_overrides = self.collect_connection_overrides(cx);
         profile.connection_settings = self.collect_connection_settings(cx);
+        let driver = self.form.selected_driver.as_ref()?;
+        driver.apply_profile_flags(
+            &mut profile,
+            &self.collect_form_values(driver.form_definition(), cx),
+        );
         profile.hook_bindings = self.collect_hook_bindings(cx);
         profile.mcp_governance = self.collect_mcp_governance(cx);
 
@@ -888,6 +916,11 @@ impl ConnectionManagerWindow {
         let password = self.form.input_password.read(cx).value().to_string();
         let password = (!password.is_empty()).then(|| SecretString::from(password));
         let ssh_secret = self.get_ssh_secret(cx).map(SecretString::from);
+        let ssh_target = self
+            .access
+            .ssh_enabled
+            .then(|| self.effective_ssh_test_config(cx))
+            .flatten();
 
         cx.spawn(async move |_this, cx| {
             let profile_id = profile.id;
@@ -961,7 +994,8 @@ impl ConnectionManagerWindow {
                                 .spawn(async move {
                                     let mut profile = pipeline_output.resolved_profile;
                                     if pipeline_output.access_handle.is_tunneled() {
-                                        profile.config.redirect_to_tunnel(
+                                        driver.redirect_to_tunnel(
+                                            &mut profile,
                                             pipeline_output.access_handle.local_port(),
                                         );
                                     }
@@ -1047,7 +1081,8 @@ impl ConnectionManagerWindow {
             )
             .await;
 
-            let settlement = TestSettlement::from_outcome(profile_name, outcome);
+            let settlement =
+                TestSettlement::from_outcome(profile_name, outcome).with_ssh_target(ssh_target);
 
             cx.update(|cx| {
                 let cancelled = settle_app_state.update(cx, |state, cx| {
@@ -1080,9 +1115,17 @@ struct TestSettlement {
     probe_failure: Option<String>,
     hook_failure: Option<String>,
     cleanup_failure: Option<String>,
+    /// The inline or saved SSH tunnel the test dialled, so a host-key refusal
+    /// is routed only while the form still names it.
+    ssh_target: Option<SshTunnelConfig>,
 }
 
 impl TestSettlement {
+    fn with_ssh_target(mut self, ssh_target: Option<SshTunnelConfig>) -> Self {
+        self.ssh_target = ssh_target;
+        self
+    }
+
     fn from_outcome(profile_name: String, outcome: TestConnectionOutcome) -> Self {
         let probe_failure = match &outcome.probe {
             Err(TestConnectionFailure::Probe(message)) => Some(message.clone()),
@@ -1100,6 +1143,7 @@ impl TestSettlement {
             probe_failure,
             hook_failure,
             cleanup_failure,
+            ssh_target: None,
         }
     }
 }
@@ -1121,6 +1165,7 @@ impl ConnectionManagerWindow {
             probe_failure,
             hook_failure,
             cleanup_failure,
+            ssh_target,
         } = settlement;
 
         if cancelled {
@@ -1156,8 +1201,16 @@ impl ConnectionManagerWindow {
             }
             Err(error) => {
                 info!("Test connection failed: {}", error);
+                if self.route_ssh_host_key_refusal(&error, ssh_target.as_ref(), cx) {
+                    self.test_result = None;
+                    cx.notify();
+                    return;
+                }
                 self.test_status = TestStatus::Failed;
-                let message = normalize_aws_credentials_error(&profile_name, &error);
+                let message = collapse_repeated_connection_failed(normalize_aws_credentials_error(
+                    &profile_name,
+                    &error,
+                ));
                 self.test_error = Some(message.clone());
                 self.test_result = None;
 
@@ -1484,6 +1537,20 @@ fn format_detached_hook_cleanup_failure(
     )
 }
 
+/// The driver error already starts with "Connection failed: ", and the paths
+/// that wrap it add the prefix again; the shown text carries it once.
+fn collapse_repeated_connection_failed(message: String) -> String {
+    const PREFIX: &str = "Connection failed: ";
+
+    let mut rest = message.as_str();
+    while let Some(inner) = rest.strip_prefix(PREFIX)
+        && inner.starts_with(PREFIX)
+    {
+        rest = inner;
+    }
+    rest.to_string()
+}
+
 /// Detect AWS SDK credential-resolution failures and replace them with a
 /// user-facing message that directs to `~/.aws/credentials`.
 ///
@@ -1620,16 +1687,9 @@ mod tests {
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
-        use std::sync::Arc;
-        use std::task::{Context, Poll, Wake, Waker};
+        use std::task::{Context, Poll, Waker};
 
-        struct NoopWaker;
-        impl Wake for NoopWaker {
-            fn wake(self: Arc<Self>) {}
-        }
-
-        let waker = Waker::from(Arc::new(NoopWaker));
-        let mut context = Context::from_waker(&waker);
+        let mut context = Context::from_waker(Waker::noop());
         let mut future = std::pin::pin!(future);
 
         match future.as_mut().poll(&mut context) {
@@ -2368,15 +2428,33 @@ mod tests {
         /// A secret ref whose reads fail while every other read succeeds.
         failing_ref: Arc<Mutex<Option<String>>>,
         values: Arc<Mutex<HashMap<String, SecretString>>>,
+        reads: Arc<Mutex<Vec<String>>>,
     }
 
     impl SecretStoreFixture {
+        fn reads_of(&self, secret_ref: &str) -> usize {
+            self.reads
+                .lock()
+                .expect("test secret store reads lock poisoned")
+                .iter()
+                .filter(|read| read.as_str() == secret_ref)
+                .count()
+        }
+
+        fn clear_reads(&self) {
+            self.reads
+                .lock()
+                .expect("test secret store reads lock poisoned")
+                .clear();
+        }
+
         fn new(outcome: PasswordSaveOutcome) -> Self {
             Self {
                 outcome: Arc::new(Mutex::new(outcome)),
                 read_fails: Arc::new(AtomicBool::new(false)),
                 failing_ref: Arc::new(Mutex::new(None)),
                 values: Arc::new(Mutex::new(HashMap::new())),
+                reads: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -2437,6 +2515,10 @@ mod tests {
         }
 
         fn get(&self, secret_ref: &str) -> Result<Option<SecretString>, dbflux_core::DbError> {
+            self.reads
+                .lock()
+                .expect("test secret store reads lock poisoned")
+                .push(secret_ref.to_string());
             let failing_ref = self
                 .failing_ref
                 .lock()
@@ -2539,11 +2621,12 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -2572,13 +2655,14 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -2675,12 +2759,169 @@ mod tests {
         profile: ConnectionProfile,
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
-        cx.update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                cx.new(|cx| ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx))
+        cx.foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
+                    cx.new(|cx| {
+                        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+                    })
+                })
+            }))
+            .expect("connection manager edit window opens")
+    }
+
+    #[::core::prelude::v1::test]
+    fn diagnostics_rereads_a_keyring_that_became_readable() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let mut profile = ConnectionProfile::new("locked", DbConfig::default_postgres());
+        profile.save_password = true;
+        if let DbConfig::Postgres { host, port, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+            *port = 1;
+        }
+        fixture.seed(&profile, "saved password");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        fixture.read_fails.store(true, Ordering::SeqCst);
+        let window = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+        cx.run_until_parked();
+        fixture.read_fails.store(false, Ordering::SeqCst);
+
+        window
+            .update(&mut cx, |manager, window, cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Unreadable);
+                manager.start_diagnostics(window, cx);
             })
-        })
-        .expect("connection manager edit window opens")
+            .expect("the window stays available");
+        cx.run_until_parked();
+
+        window
+            .update(&mut cx, |manager, _window, cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Known);
+                assert_eq!(
+                    manager.form.input_password.read(cx).value().to_string(),
+                    "saved password"
+                );
+                let unreadable =
+                    dbflux_i18n::t!("connection_diagnostics.error.password_unreadable");
+                let failed_on_password = manager.diagnostics.report().is_some_and(|report| {
+                    report.checks.iter().any(|check| {
+                        matches!(&check.summary,
+                            dbflux_core::CheckSummary::Error { message } if *message == unreadable)
+                    })
+                });
+                assert!(!failed_on_password, "the rerun uses the readable password");
+                assert!(
+                    manager.diagnostics.is_running() || manager.diagnostics.report().is_some(),
+                    "the run started after the reread"
+                );
+            })
+            .expect("the window stays available");
+
+        window
+            .update(&mut cx, |_, window, _| window.remove_window())
+            .expect("close the test window");
+    }
+
+    #[::core::prelude::v1::test]
+    fn diagnostics_reread_reads_only_the_database_password() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let profile = ssh_profile("locked ssh profile");
+        fixture.seed(&profile, "saved password");
+        fixture.seed_ssh(&profile, "saved ssh secret");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        fixture.read_fails.store(true, Ordering::SeqCst);
+        let window = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+        cx.run_until_parked();
+        fixture.read_fails.store(false, Ordering::SeqCst);
+        fixture.clear_reads();
+
+        window
+            .update(&mut cx, |manager, window, cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Unreadable);
+                assert_eq!(manager.form.stored_ssh_secret, StoredPassword::Unreadable);
+                manager.start_diagnostics(window, cx);
+            })
+            .expect("the window stays available");
+        cx.run_until_parked();
+
+        assert_eq!(fixture.reads_of(&profile.secret_ref()), 1);
+        assert_eq!(
+            fixture.reads_of(&profile.ssh_secret_ref()),
+            0,
+            "the SSH entry is not read again"
+        );
+        window
+            .update(&mut cx, |manager, _window, _cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Known);
+                assert_eq!(manager.form.stored_ssh_secret, StoredPassword::Unreadable);
+            })
+            .expect("the window stays available");
+        assert_eq!(ssh_password_input(&window, &mut cx), "");
+
+        window
+            .update(&mut cx, |_, window, _| window.remove_window())
+            .expect("close the test window");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_diagnose_deferred_behind_the_initial_read_rereads_once_then_runs() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let mut profile = ConnectionProfile::new("locked", DbConfig::default_postgres());
+        profile.save_password = true;
+        if let DbConfig::Postgres { host, port, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+            *port = 1;
+        }
+        fixture.seed(&profile, "saved password");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        fixture.read_fails.store(true, Ordering::SeqCst);
+        let window = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+
+        window
+            .update(&mut cx, |manager, window, cx| {
+                manager.start_diagnostics(window, cx);
+            })
+            .expect("the window stays available");
+        for _ in 0..20 {
+            cx.run_until_parked();
+            if fixture.reads_of(&profile.secret_ref()) >= 2 {
+                break;
+            }
+        }
+        cx.run_until_parked();
+
+        assert_eq!(
+            fixture.reads_of(&profile.secret_ref()),
+            2,
+            "the initial read plus exactly one reread"
+        );
+        window
+            .update(&mut cx, |manager, _window, _cx| {
+                assert!(
+                    manager.diagnostics.is_running() || manager.diagnostics.report().is_some(),
+                    "the run started after the single reread"
+                );
+            })
+            .expect("the window stays available");
+
+        window
+            .update(&mut cx, |_, window, _| window.remove_window())
+            .expect("close the test window");
     }
 
     #[::core::prelude::v1::test]
@@ -3782,11 +4023,12 @@ mod tests {
             SecretStoreFixture::new(PasswordSaveOutcome::Success),
         );
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
 
         window
@@ -3814,6 +4056,21 @@ mod tests {
 
         cx.simulate_keystrokes(window.into(), "right");
         assert!(uses_uri(&mut cx), "Right picks Connection URI");
+        window
+            .update(&mut cx, |manager, _, cx| {
+                let uri = manager
+                    .form
+                    .driver_inputs
+                    .get("uri")
+                    .unwrap()
+                    .read(cx)
+                    .value();
+                assert_eq!(
+                    uri.as_ref(),
+                    "postgresql://postgres@localhost:5432/postgres"
+                );
+            })
+            .unwrap();
         assert_eq!(
             window
                 .update(&mut cx, |manager, _, _| manager.form_focus)
@@ -3836,11 +4093,12 @@ mod tests {
         let app_state = test_app_state(cx, SecretStoreFixture::new(PasswordSaveOutcome::Success));
 
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         cx.run_until_parked();
 
@@ -3921,11 +4179,12 @@ mod tests {
         let app_state = test_app_state(cx, SecretStoreFixture::new(PasswordSaveOutcome::Success));
         app_state.update(cx, |state, _| seed(state));
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
 
         window
@@ -4011,7 +4270,7 @@ mod tests {
         let (_, edit_state, tab) = form_state(window, &mut cx);
         assert_eq!(
             (edit_state, tab),
-            (EditState::Navigating, ActiveTab::Mcp),
+            (EditState::Navigating, ActiveTab::Diagnostics),
             "Ctrl+H leaves the field for the previous tab"
         );
 
@@ -4078,6 +4337,563 @@ mod tests {
             .log_err();
     }
 
+    #[::core::prelude::v1::test]
+    fn rds_iam_can_be_enabled_and_reopened_in_the_postgres_form() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, _, _| {
+            let index = manager.main_extra_stops().iter().position(|stop| matches!(stop, super::super::MainExtraStop::DriverField(field) if field.id == "rds_iam")).expect("RDS IAM keyboard stop");
+            manager.form_focus = FormFocus::MainExtra(index as u8);
+        }).unwrap();
+        cx.simulate_keystrokes(form.into(), "enter");
+        let (state, profile) = form
+            .update(&mut cx, |manager, window, cx| {
+                manager.set_uri_mode(true, window, cx);
+                let uri = manager
+                    .form
+                    .driver_inputs
+                    .get("uri")
+                    .unwrap()
+                    .read(cx)
+                    .value();
+                assert!(uri.ends_with("?dbfluxAuth=rds-iam"));
+                manager.set_uri_mode(false, window, cx);
+                (
+                    manager.app_state.clone(),
+                    manager.build_profile(cx).unwrap(),
+                )
+            })
+            .unwrap();
+
+        assert!(!profile.save_password);
+        let edit = open_edit_profile_window(state, profile, &mut cx);
+        edit.update(&mut cx, |manager, window, cx| {
+            let profile = manager.build_profile(cx).unwrap();
+            assert!(
+                manager
+                    .form
+                    .selected_driver
+                    .as_ref()
+                    .unwrap()
+                    .generated_password(&profile)
+                    .is_some()
+            );
+            manager.set_uri_mode(true, window, cx);
+            let uri_input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            uri_input.update(cx, |input, cx| {
+                let uri = input.value();
+                input.set_value(
+                    uri.strip_suffix("?dbfluxAuth=rds-iam").unwrap().to_owned(),
+                    window,
+                    cx,
+                );
+            });
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn switching_to_uri_preserves_tls_options_when_the_fields_match() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, window, cx| {
+            manager.set_uri_mode(true, window, cx);
+            let input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            let uri =
+                "postgres://reader@db.example/app?sslmode=verify-full&application_name=reports";
+            input.update(cx, |state, cx| state.set_value(uri, window, cx));
+            manager.set_uri_mode(false, window, cx);
+            manager.set_uri_mode(true, window, cx);
+            assert_eq!(input.read(cx).value().as_ref(), uri);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_checkbox_edits_only_its_uri_option() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, window, cx| {
+            manager.set_uri_mode(true, window, cx);
+            let input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            let uri = "postgres://db%20reader@db.example:5433/app?awsRegion=us-east-1&DBFLUX%41uth=RDS-IAM&sslrootcert=%2Ftmp%2Fca.pem";
+            input.update(cx, |state, cx| state.set_value(uri, window, cx));
+            manager.sync_uri_to_fields(window, cx);
+            manager.set_driver_checkbox("rds_iam", false, window, cx);
+            let plain = "postgres://db%20reader@db.example:5433/app?awsRegion=us-east-1&sslrootcert=%2Ftmp%2Fca.pem";
+            assert_eq!(input.read(cx).value().as_ref(), plain);
+            let edited = plain.replace("/app?", "/other?");
+            input.update(cx, |state, cx| state.set_value(edited.clone(), window, cx));
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+            manager.set_driver_checkbox("rds_iam", true, window, cx);
+            assert_eq!(input.read(cx).value().as_ref(), format!("{edited}&dbfluxAuth=rds-iam"));
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+        }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_uri_only_options_survive_fields_switch_and_reopening_with_ssm() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let app_state = test_app_state(
+            &mut cx,
+            SecretStoreFixture::new(PasswordSaveOutcome::Success),
+        );
+        let ssm_id = uuid::Uuid::new_v4();
+        let mut profile = postgres_profile("IAM reader");
+        let original_uri = "postgres://reader@db.example/app?dbfluxAuth=rds-iam&awsProfile=reader&awsRegion=eu-west-1";
+        if let DbConfig::Postgres { uri, use_uri, .. } = &mut profile.config {
+            *use_uri = true;
+            *uri = Some(original_uri.into());
+        }
+        profile.access_kind = Some(dbflux_core::AccessKind::Managed {
+            provider: "aws-ssm".into(),
+            params: [
+                ("instance_id".into(), "i-test".into()),
+                ("region".into(), "eu-west-1".into()),
+                ("remote_port".into(), "5432".into()),
+                ("auth_profile_id".into(), ssm_id.to_string()),
+            ]
+            .into(),
+        });
+        cx.update(dbflux_ui_base::keymap::init_keymap);
+        let form = open_untouched_edit_window(app_state, profile, &mut cx);
+        let mut visual = gpui::VisualTestContext::from_window(form.into(), &cx);
+        visual.run_until_parked();
+        let fields = visual
+            .debug_bounds("segmented-enter-as-fields")
+            .expect("Fields segment");
+        visual.simulate_click(fields.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        form.update(&mut cx, |manager, window, cx| {
+            assert!(
+                manager
+                    .validation_errors
+                    .iter()
+                    .any(|error| error.contains("awsRegion"))
+            );
+            manager.validation_errors.clear();
+            manager.form_focus = FormFocus::UseUri;
+            manager.edit_state = EditState::Navigating;
+            window.focus(&manager.focus_handle, cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(form.into(), "left");
+        form.update(&mut cx, |manager, _, cx| {
+            assert_eq!(manager.access.selected_ssm_auth_profile_id, Some(ssm_id));
+            assert!(manager.validation_errors.iter().any(|e| e.contains("awsProfile") && e.contains("awsRegion")));
+            let rebuilt = manager.build_profile(cx).unwrap();
+            assert_eq!(rebuilt.auth_profile_id, None);
+            assert!(matches!(rebuilt.config, DbConfig::Postgres { use_uri: true, uri: Some(uri), .. } if uri == original_uri));
+            assert!(matches!(rebuilt.access_kind, Some(dbflux_core::AccessKind::Managed { params, .. }) if params.get("auth_profile_id") == Some(&ssm_id.to_string())));
+        }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_uri_edit_preserves_iam_and_an_unread_keyring_entry() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let mut profile = postgres_profile("IAM reader");
+        if let DbConfig::Postgres { uri, use_uri, .. } = &mut profile.config {
+            *use_uri = true;
+            *uri = Some("postgres://reader@db.example/app?dbfluxAuth=rds-iam".into());
+        }
+        fixture.seed(&profile, "previous password");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        let form = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+        cx.run_until_parked();
+        form.update(&mut cx, |manager, window, cx| {
+            assert_eq!(manager.form.stored_password, StoredPassword::Skipped);
+            assert_eq!(
+                manager.password_placeholder(true, cx),
+                manager.secret_field_label(cx)
+            );
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+            let uri_input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            uri_input.update(cx, |input, cx| {
+                input.set_value("postgres://reader@db.example/app", window, cx)
+            });
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+            manager.form.checkbox_states.insert("rds_iam".into(), true);
+            uri_input.update(cx, |input, cx| {
+                input.set_value("postgres://reader@db.example/other", window, cx)
+            });
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+            uri_input.update(cx, |input, cx| {
+                input.set_value(
+                    "postgres://reader@db.example/app?dbfluxAuth=rds-iam",
+                    window,
+                    cx,
+                )
+            });
+            manager.set_uri_mode(false, window, cx);
+            manager
+                .form
+                .driver_inputs
+                .get("database")
+                .unwrap()
+                .update(cx, |input, cx| {
+                    input.set_value("renamed", window, cx);
+                });
+            manager.sync_fields_to_uri(window, cx);
+            manager.set_uri_mode(true, window, cx);
+            assert!(
+                uri_input
+                    .read(cx)
+                    .value()
+                    .ends_with("/renamed?dbfluxAuth=rds-iam")
+            );
+            manager.set_uri_mode(false, window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+            manager
+                .form
+                .password_value_source_selector
+                .update(cx, |selector, cx| {
+                    selector.set_value_ref(
+                        Some(&ValueRef::secret("aws", "ignored", None)),
+                        window,
+                        cx,
+                    );
+                });
+            assert!(
+                manager.validate_form(true, cx),
+                "{:?}",
+                manager.validation_errors
+            );
+            let rebuilt = manager.build_profile(cx).unwrap();
+            assert!(
+                manager
+                    .form
+                    .selected_driver
+                    .as_ref()
+                    .unwrap()
+                    .generated_password(&rebuilt)
+                    .is_some()
+            );
+            assert!(!rebuilt.value_refs.contains_key("password"));
+            manager.save_profile(window, cx);
+        })
+        .unwrap();
+        assert_eq!(
+            fixture.saved(&profile).as_deref(),
+            Some("previous password")
+        );
+        assert!(window_is_closed(&form, &mut cx));
+    }
+
+    /// Editing a profile keeps its custom environment and rule override, which
+    /// the form has no control for yet; picking a built-in environment chip
+    /// replaces the custom environment but keeps the override.
+    #[::core::prelude::v1::test]
+    fn editing_keeps_custom_environment_and_rule_override() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let mut profile = window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("window is open")
+            .expect("the form builds a profile");
+        let custom = uuid::Uuid::new_v4();
+        profile.custom_environment_id = Some(custom);
+        profile.environment_rule_override = Some(dbflux_core::EnvironmentRule::ReadOnly);
+
+        let app_state = window
+            .update(&mut cx, |manager, _, _| manager.app_state.clone())
+            .expect("window is open");
+        let edit_window = cx
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
+                    cx.new(|cx| {
+                        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+                    })
+                })
+            }))
+            .expect("connection manager edit window opens");
+
+        let rebuilt = edit_window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("edit window is open")
+            .expect("the edit form builds a profile");
+        assert_eq!(rebuilt.custom_environment_id, Some(custom));
+        assert_eq!(
+            rebuilt.environment_rule_override,
+            Some(dbflux_core::EnvironmentRule::ReadOnly)
+        );
+
+        edit_window
+            .update(&mut cx, |manager, _, _| {
+                manager.form_focus = FormFocus::Environment;
+                manager.form.environment_cursor = Some(0);
+            })
+            .expect("edit window is open");
+        cx.simulate_keystrokes(edit_window.into(), "enter");
+
+        let after_chip = edit_window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("edit window is open")
+            .expect("the edit form builds a profile");
+        assert_eq!(
+            after_chip.environment,
+            Some(dbflux_core::ConnectionEnvironment::Production)
+        );
+        assert_eq!(after_chip.custom_environment_id, None);
+        assert_eq!(
+            after_chip.environment_rule_override,
+            Some(dbflux_core::EnvironmentRule::ReadOnly)
+        );
+    }
+
+    /// A form whose selected custom environment no longer exists in the
+    /// catalog refuses to save, saying which field to fix.
+    #[::core::prelude::v1::test]
+    fn saving_refuses_a_custom_environment_that_no_longer_exists() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let not_found = || dbflux_i18n::t!("form.validation.environment_not_found").to_string();
+        window
+            .update(&mut cx, |manager, _, cx| {
+                let custom = uuid::Uuid::new_v4();
+                manager.app_state.update(cx, |state, _| {
+                    state
+                        .save_custom_environment(
+                            custom,
+                            "QA".to_string(),
+                            dbflux_core::EnvironmentTone::Success,
+                            dbflux_core::EnvironmentRule::None,
+                        )
+                        .expect("add the custom environment");
+                });
+
+                manager.form.custom_environment_id = Some(custom);
+                let _ = manager.validate_form(true, cx);
+                assert!(
+                    !manager.validation_errors.contains(&not_found()),
+                    "an environment the catalog still has is not a validation error"
+                );
+
+                manager.form.custom_environment_id = Some(uuid::Uuid::new_v4());
+
+                assert!(
+                    !manager.validate_form(true, cx),
+                    "the save is refused for an environment the catalog lost"
+                );
+                assert!(manager.validation_errors.contains(&not_found()));
+            })
+            .expect("window is open");
+    }
+
+    /// A custom environment is a chip after the built-in ones: picking it
+    /// sets `custom_environment_id` and no built-in environment, picking a
+    /// built-in chip clears it again.
+    #[::core::prelude::v1::test]
+    fn a_custom_environment_chip_sets_the_custom_environment() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let custom = uuid::Uuid::new_v4();
+        window
+            .update(&mut cx, |manager, _, cx| {
+                manager.app_state.update(cx, |state, _| {
+                    state
+                        .save_custom_environment(
+                            custom,
+                            "QA".to_string(),
+                            dbflux_core::EnvironmentTone::Success,
+                            dbflux_core::EnvironmentRule::None,
+                        )
+                        .expect("add the custom environment");
+                });
+                manager.form_focus = FormFocus::Environment;
+                // Production, Staging, Development, then the custom chip.
+                manager.form.environment_cursor = Some(3);
+            })
+            .expect("window is open");
+        cx.simulate_keystrokes(window.into(), "enter");
+
+        let profile = window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("window is open")
+            .expect("the form builds a profile");
+        assert_eq!(profile.custom_environment_id, Some(custom));
+        assert_eq!(profile.environment, None);
+
+        window
+            .update(&mut cx, |manager, _, _| {
+                manager.form_focus = FormFocus::Environment;
+                manager.form.environment_cursor = Some(1);
+            })
+            .expect("window is open");
+        cx.simulate_keystrokes(window.into(), "enter");
+
+        let profile = window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("window is open")
+            .expect("the form builds a profile");
+        assert_eq!(profile.custom_environment_id, None);
+        assert_eq!(
+            profile.environment,
+            Some(dbflux_core::ConnectionEnvironment::Staging)
+        );
+    }
+
+    /// The safety rule row is a ring stop: Enter opens the dropdown, J moves
+    /// to a rule, Enter picks it and the saved profile carries it; picking
+    /// "Use environment rule" clears the override again.
+    #[::core::prelude::v1::test]
+    fn the_safety_rule_dropdown_sets_and_clears_the_override() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let override_of = |window: WindowHandle<ConnectionManagerWindow>,
+                           cx: &mut TestAppContext| {
+            window
+                .update(cx, |manager, _, cx| manager.build_profile(cx))
+                .expect("window is open")
+                .expect("the form builds a profile")
+                .environment_rule_override
+        };
+
+        window
+            .update(&mut cx, |manager, _, _| {
+                manager.form_focus = FormFocus::SafetyRule;
+            })
+            .expect("window is open");
+        assert_eq!(override_of(window, &mut cx), None, "no override at first");
+
+        cx.simulate_keystrokes(window.into(), "enter j enter");
+        assert_eq!(
+            override_of(window, &mut cx),
+            Some(dbflux_core::EnvironmentRule::WarnOnly)
+        );
+
+        cx.simulate_keystrokes(window.into(), "enter j enter");
+        assert_eq!(
+            override_of(window, &mut cx),
+            Some(dbflux_core::EnvironmentRule::TypedConfirmation)
+        );
+
+        cx.simulate_keystrokes(window.into(), "enter k k enter");
+        assert_eq!(override_of(window, &mut cx), None);
+    }
+
+    /// Editing a profile shows its override in the dropdown, and the dropdown
+    /// lists "Use environment rule" first and never "No rule".
+    #[::core::prelude::v1::test]
+    fn editing_shows_the_override_and_offers_no_no_rule_row() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let mut profile = window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("window is open")
+            .expect("the form builds a profile");
+        profile.environment_rule_override = Some(dbflux_core::EnvironmentRule::BlockDestructive);
+
+        let app_state = window
+            .update(&mut cx, |manager, _, _| manager.app_state.clone())
+            .expect("window is open");
+        let edit_window = cx
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
+                    cx.new(|cx| {
+                        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+                    })
+                })
+            }))
+            .expect("connection manager edit window opens");
+
+        let (value, labels) = edit_window
+            .update(&mut cx, |manager, _, cx| {
+                let dropdown = manager.form.safety_rule_dropdown.read(cx);
+                (
+                    dropdown.selected_value(),
+                    ConnectionManagerWindow::safety_rule_items()
+                        .into_iter()
+                        .map(|item| item.label.to_string())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .expect("edit window is open");
+
+        assert_eq!(value.as_deref(), Some("block_destructive"));
+        assert_eq!(
+            labels,
+            vec![
+                "Use environment rule",
+                "Warn only",
+                "Require typed confirmation",
+                "Require approval",
+                "Block destructive operations",
+                "Read-only",
+            ]
+        );
+    }
+
+    /// The help under the safety rule names the environment's rule and says
+    /// the connection rule adds to it.
+    #[::core::prelude::v1::test]
+    fn the_safety_rule_help_names_the_environment_rule() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let help = |window: WindowHandle<ConnectionManagerWindow>, cx: &mut TestAppContext| {
+            window
+                .update(cx, |manager, _, cx| manager.safety_rule_help(cx))
+                .expect("window is open")
+        };
+
+        assert_eq!(
+            help(window, &mut cx),
+            "This connection has no environment, so only the connection rule applies."
+        );
+
+        window
+            .update(&mut cx, |manager, _, cx| {
+                manager.form.environment = Some(dbflux_core::ConnectionEnvironment::Production);
+                manager.app_state.update(cx, |state, _| {
+                    assert!(
+                        state
+                            .save_environment_rule(
+                                dbflux_core::EnvironmentRef::BuiltIn(
+                                    dbflux_core::ConnectionEnvironment::Production,
+                                ),
+                                dbflux_core::EnvironmentRule::TypedConfirmation,
+                            )
+                            .expect("save the rule")
+                    );
+                });
+            })
+            .expect("window is open");
+
+        assert_eq!(
+            help(window, &mut cx),
+            "Production uses Require typed confirmation. A connection rule adds to it: for each statement the stricter of the two applies."
+        );
+
+        window
+            .update(&mut cx, |manager, _, _| {
+                manager.form.environment = Some(dbflux_core::ConnectionEnvironment::Staging);
+            })
+            .expect("window is open");
+        assert_eq!(
+            help(window, &mut cx),
+            "Staging has no rule, so only the connection rule applies."
+        );
+    }
+
     /// The read-only toggle is a ring stop: Enter flips it, the saved profile
     /// carries it, and editing a read-only profile shows it switched on.
     #[::core::prelude::v1::test]
@@ -4113,13 +4929,14 @@ mod tests {
             .update(&mut cx, |manager, _, _| manager.app_state.clone())
             .expect("window is open");
         let edit_window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
         let restored = edit_window
             .update(&mut cx, |manager, _, cx| {
@@ -4243,9 +5060,16 @@ mod tests {
         );
 
         cx.simulate_keystrokes(window.into(), "l");
+        assert_eq!(
+            form_state(window, &mut cx).0,
+            FormFocus::Diagnose,
+            "Diagnose follows the Copy button"
+        );
+
+        cx.simulate_keystrokes(window.into(), "l");
         assert_eq!(form_state(window, &mut cx).0, FormFocus::Save);
 
-        cx.simulate_keystrokes(window.into(), "h h");
+        cx.simulate_keystrokes(window.into(), "h h h");
         assert_eq!(form_state(window, &mut cx).0, FormFocus::TestConnection);
 
         window
@@ -4505,11 +5329,12 @@ mod tests {
 
         let capture = Arc::new(FrameCapture::default());
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -4727,13 +5552,14 @@ mod tests {
 
         let capture = Arc::new(FrameCapture::default());
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
         window
             .update(&mut cx, |manager, window, _cx| {
@@ -4899,11 +5725,12 @@ mod sqlserver_ssl_tests {
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -5015,13 +5842,14 @@ mod sqlserver_ssl_tests {
         let _toast_host = init_test_runtime(cx);
         let app_state = test_app_state(cx);
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
 
         let selected_mode = window
@@ -5137,11 +5965,12 @@ mod ssh_config_host_tests {
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -5535,13 +6364,14 @@ mod ssh_config_host_tests {
         let _toast_host = init_test_runtime(cx);
         let app_state = test_app_state(cx);
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
 
         let (alias, host, user, port, rebuilt) = window

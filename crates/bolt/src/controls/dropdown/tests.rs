@@ -195,13 +195,186 @@ fn the_mapped_command_ids_name_their_menu_keys() {
 
 #[test]
 fn the_label_badge_carries_the_text_and_the_tone() {
-    let badge = BadgeLabel {
-        label: "Staging".into(),
-        tone: BadgeTone::Warning,
-    };
+    let badge = BadgeLabel::new("Staging", BadgeTone::Warning);
 
     assert_eq!(badge.label, "Staging");
     assert_eq!(badge.tone, BadgeTone::Warning);
+    assert_eq!(
+        badge.tooltip, None,
+        "a badge explains nothing until told to"
+    );
+}
+
+#[test]
+fn a_segment_is_neutral_and_silent_until_told_otherwise() {
+    let plain = super::LabelSegment::new(
+        crate::icon::IconSource::Svg("icons/folder.svg".into()),
+        "vps-agents",
+    );
+
+    assert_eq!(plain.text, "vps-agents");
+    assert_eq!(plain.tone, BadgeTone::Neutral);
+    assert_eq!(plain.tooltip, None);
+
+    let loud = plain.tone(BadgeTone::Danger).tooltip("unreachable");
+
+    assert_eq!(loud.tone, BadgeTone::Danger);
+    assert_eq!(loud.tooltip.as_deref(), Some("unreachable"));
+}
+
+/// The trigger's label parts and the name it announces, through a real
+/// window: the badge and the segment draw in the toolbar trigger, a
+/// keyboard-focused trigger shows their explanations, and the owner can
+/// rename the control while it is on screen.
+mod label_parts {
+    use super::super::{BadgeLabel, Dropdown, DropdownItem, LabelSegment};
+    use crate::primitives::BadgeTone;
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, VisualTestContext, Window, div,
+    };
+
+    struct Host {
+        dropdown: Entity<Dropdown>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.dropdown.clone())
+        }
+    }
+
+    fn segment() -> LabelSegment {
+        LabelSegment::new(
+            crate::icon::IconSource::Svg("icons/folder.svg".into()),
+            "vps-agents",
+        )
+        .tooltip("Runs on vps-agents.")
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Dropdown>, &mut VisualTestContext) {
+        cx.update(gpui_component::init);
+
+        let (host, window) = cx.add_window_view(|_window, cx| {
+            let dropdown = cx.new(|_cx| {
+                Dropdown::new("label-parts")
+                    .toolbar_style(true)
+                    .items(vec![DropdownItem::new("shop-prod")])
+                    .selected_index(Some(0))
+            });
+            Host { dropdown }
+        });
+        window.run_until_parked();
+
+        let dropdown = host.read_with(window, |host, _cx| host.dropdown.clone());
+        (dropdown, window)
+    }
+
+    #[gpui::test]
+    fn the_segment_draws_after_the_badge_and_before_the_end_of_the_trigger(
+        cx: &mut TestAppContext,
+    ) {
+        let (dropdown, window) = open(cx);
+
+        window.update(|_, cx| {
+            dropdown.update(cx, |dropdown, cx| {
+                dropdown.set_label_badge(
+                    Some(BadgeLabel::new("prod", BadgeTone::Danger).tooltip("Production.")),
+                    cx,
+                );
+                dropdown.set_label_segment(Some(segment()), cx);
+            })
+        });
+        window.run_until_parked();
+
+        let badge = window
+            .debug_bounds("dropdown-label-badge")
+            .expect("the badge is drawn");
+        let segment = window
+            .debug_bounds("dropdown-label-segment")
+            .expect("the segment is drawn");
+
+        assert!(
+            badge.right() <= segment.origin.x,
+            "the segment sits after the badge"
+        );
+
+        window.update(|_, cx| {
+            dropdown.update(cx, |dropdown, cx| dropdown.set_label_segment(None, cx))
+        });
+        window.run_until_parked();
+
+        assert!(window.debug_bounds("dropdown-label-segment").is_none());
+    }
+
+    #[gpui::test]
+    fn a_focused_trigger_shows_the_explanations_and_an_unfocused_one_does_not(
+        cx: &mut TestAppContext,
+    ) {
+        let (dropdown, window) = open(cx);
+
+        window.update(|_, cx| {
+            dropdown.update(cx, |dropdown, cx| {
+                dropdown.set_label_badge(
+                    Some(BadgeLabel::new("prod", BadgeTone::Danger).tooltip("Production.")),
+                    cx,
+                );
+                dropdown.set_label_segment(Some(segment()), cx);
+            })
+        });
+        window.run_until_parked();
+
+        assert!(
+            window.debug_bounds("dropdown-focus-tooltip").is_none(),
+            "nothing opens before the keyboard arrives"
+        );
+
+        window.update(|window, cx| dropdown.update(cx, |dropdown, cx| dropdown.focus(window, cx)));
+        window.run_until_parked();
+
+        assert!(
+            window.debug_bounds("dropdown-focus-tooltip").is_some(),
+            "the focused trigger shows what hover would"
+        );
+
+        window.update(|_, cx| {
+            dropdown.update(cx, |dropdown, cx| {
+                assert_eq!(
+                    dropdown.label_tooltips(),
+                    vec![
+                        gpui::SharedString::from("Production."),
+                        gpui::SharedString::from("Runs on vps-agents."),
+                    ]
+                );
+                dropdown.set_label_badge(None, cx);
+                dropdown.set_label_segment(None, cx);
+            })
+        });
+        window.run_until_parked();
+
+        assert!(
+            window.debug_bounds("dropdown-focus-tooltip").is_none(),
+            "a trigger with nothing to explain shows nothing"
+        );
+    }
+
+    #[gpui::test]
+    fn the_owner_can_rename_the_control_while_it_is_on_screen(cx: &mut TestAppContext) {
+        let (dropdown, window) = open(cx);
+
+        window.update(|_, cx| {
+            dropdown.update(cx, |dropdown, cx| {
+                assert_eq!(dropdown.aria_label_text(), None);
+                dropdown.set_aria_label(Some("shop-prod, production, on vps-agents".into()), cx);
+                assert_eq!(
+                    dropdown.aria_label_text().map(|name| name.as_ref()),
+                    Some("shop-prod, production, on vps-agents")
+                );
+                dropdown.set_aria_label(None, cx);
+                assert_eq!(dropdown.aria_label_text(), None);
+            })
+        });
+    }
 }
 
 /// Keyboard tests against a real window: the test installs its own
@@ -750,6 +923,56 @@ mod menu_ids {
         );
     }
 
+    #[test]
+    fn an_item_has_no_hint_until_one_is_set() {
+        assert_eq!(DropdownItem::new("One").hint, None);
+        assert_eq!(DropdownItem::with_value("One", "1").hint, None);
+        assert_eq!(
+            DropdownItem::with_value("One", "1")
+                .hint("Blocks DROP")
+                .hint,
+            Some("Blocks DROP".into())
+        );
+    }
+
+    #[gpui::test]
+    fn a_row_draws_its_hint_right_aligned_after_the_label(cx: &mut TestAppContext) {
+        let (_host, dropdown, window) = open(cx);
+
+        window.update(|_, cx| {
+            dropdown.update(cx, |dropdown, cx| {
+                dropdown.set_items(
+                    vec![
+                        DropdownItem::new("One").hint("Asks first"),
+                        DropdownItem::new("Two"),
+                    ],
+                    cx,
+                );
+            })
+        });
+        window.run_until_parked();
+
+        let hint = window
+            .debug_bounds(selector("-item-0-hint"))
+            .expect("the first row draws its hint");
+        let label = window
+            .debug_bounds(selector("-item-0-label"))
+            .expect("the first row draws its label");
+        let row = window
+            .debug_bounds(selector("-item-0"))
+            .expect("the first row is laid out");
+        assert!(label.right() <= hint.origin.x, "the hint follows the label");
+        assert!(hint.right() <= row.right(), "the hint stays inside the row");
+        assert!(
+            row.right() - hint.right() < row.size.width / 4.0,
+            "the hint hugs the right edge of the row"
+        );
+        assert!(
+            window.debug_bounds(selector("-item-1-hint")).is_none(),
+            "a row without a hint draws none"
+        );
+    }
+
     #[gpui::test]
     fn clicking_a_row_by_its_id_selects_that_row(cx: &mut TestAppContext) {
         let (_host, dropdown, window) = open(cx);
@@ -777,7 +1000,7 @@ mod menu_scroll {
     use crate::tokens::Fields;
     use gpui::{
         AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Pixels,
-        Render, ScrollDelta, ScrollWheelEvent, Styled as _, TestAppContext, TouchPhase,
+        Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext, TouchPhase,
         VisualTestContext, Window, div, point, px,
     };
 
@@ -839,11 +1062,12 @@ mod menu_scroll {
                 .expect("the rows column is laid out")
                 .center();
             let rows = point(px(0.0), -(WHEEL_ROWS * self.row_height));
-            self.window.simulate_event(ScrollWheelEvent {
+            self.window.simulate_event(ScrollEvent {
                 position,
                 delta: ScrollDelta::Pixels(rows),
                 modifiers: Modifiers::none(),
                 touch_phase: TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
             });
             self.window.run_until_parked();
         }

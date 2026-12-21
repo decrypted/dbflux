@@ -16,10 +16,12 @@ dbflux_core.workspace = true
 dbflux_telemetry = { workspace = true, optional = true }
 dbflux_storage.workspace = true
 dbflux_ssh.workspace = true
+dbflux_machine_link = { path = "../dbflux_machine_link" }
 dbflux_proxy.workspace = true
 dbflux_audit.workspace = true
 dbflux_ipc.workspace = true
 dbflux_driver_ipc.workspace = true
+dbflux_driver_remote.workspace = true
 dbflux_driver_sqlite = { workspace = true, optional = true }
 dbflux_driver_postgres = { workspace = true, optional = true }
 dbflux_driver_mysql = { workspace = true, optional = true }
@@ -31,6 +33,8 @@ dbflux_driver_influxdb = { workspace = true, optional = true }
 dbflux_driver_mssql = { workspace = true, optional = true }
 dbflux_driver_redshift = { workspace = true, optional = true }
 dbflux_driver_clickhouse = { workspace = true, optional = true }
+dbflux_driver_trino = { workspace = true, optional = true }
+dbflux_driver_presto = { workspace = true, optional = true }
 dbflux_driver_turso = { workspace = true, optional = true }
 dbflux_driver_duckdb = { workspace = true, optional = true }
 dbflux_driver_s3 = { workspace = true, optional = true }
@@ -46,6 +50,7 @@ dbflux_ssm = { workspace = true, optional = true }
 chrono.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+futures = "0.3"
 uuid.workspace = true
 log.workspace = true
 indexmap.workspace = true
@@ -75,15 +80,18 @@ influxdb = ["dep:dbflux_driver_influxdb"]
 mssql = ["dep:dbflux_driver_mssql"]
 redshift = ["dbflux_driver_redshift", "dbflux_mcp_server?/redshift"]
 clickhouse = ["dbflux_driver_clickhouse", "dbflux_mcp_server?/clickhouse"]
+trino = ["dbflux_driver_trino", "dbflux_mcp_server?/trino"]
+presto = ["dbflux_driver_presto", "dbflux_mcp_server?/presto"]
 turso = ["dbflux_driver_turso", "dbflux_mcp_server?/turso"]
 duckdb = ["dbflux_driver_duckdb", "dbflux_mcp_server?/duckdb"]
 s3 = ["dep:dbflux_driver_s3"]
 aws_secrets = ["dep:dbflux_driver_aws_secrets"]
 lua = ["dbflux_lua"]
-aws = ["dbflux_aws", "dbflux_ssm", "dbflux_mcp_server?/aws"]
+aws = ["dbflux_driver_mongodb?/aws", "dbflux_driver_postgres?/aws", "dbflux_aws", "dbflux_ssm", "dbflux_mcp_server?/aws"]
 mcp = ["dbflux_approval", "dbflux_mcp", "dbflux_mcp_server", "dbflux_policy", "dbflux_core/mcp"]
 
 [dev-dependencies]
+tempfile = "3"
 dbflux_storage = { workspace = true, features = ["test-support"] }
 
 [lints]

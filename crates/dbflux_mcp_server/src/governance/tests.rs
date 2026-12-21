@@ -3,6 +3,8 @@ use dbflux_mcp::{McpRuntime, builtin_policies, builtin_roles};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+mod environment;
+
 /// Helper to create a test ServerState with minimal setup
 pub(crate) fn create_test_state() -> ServerState {
     // Use a temporary file for testing (in-memory does not work with the open pattern)
@@ -75,11 +77,14 @@ pub(crate) fn create_test_state() -> ServerState {
         connection_cache: Arc::new(RwLock::new(crate::connection_cache::ConnectionCache::new())),
         connection_setup_lock: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
+        closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ssh_tunnels: Default::default(),
         secret_manager: Arc::new(dbflux_core::SecretManager::new(Box::new(
             dbflux_core::NoopSecretStore,
         ))),
         mcp_enabled_by_default: true,
+        hooks_enabled: true,
+        egress: dbflux_core::EgressMode::Local,
         profile_store_path: None,
     }
 }

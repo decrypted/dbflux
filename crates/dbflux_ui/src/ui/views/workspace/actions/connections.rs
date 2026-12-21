@@ -26,30 +26,38 @@ impl Workspace {
             dbflux_ui_windows::connection_manager::WINDOW_MIN_HEIGHT,
         );
 
-        match cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             dbflux_ui_base::ui_automation::install(window, cx);
 
             let manager = cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx));
             cx.new(|cx| Root::new(manager, window, cx))
-        }) {
-            Ok(handle) => {
-                // Explicitly activate the window and force initial render (X11 fix)
-                if let Err(e) = handle.update(cx, |_root, window, cx| {
-                    window.activate_window();
-                    cx.notify();
-                }) {
-                    log::warn!("Failed to activate connection manager window: {:?}", e);
+        });
+
+        cx.spawn(async move |_this, cx| {
+            match open_task.await {
+                Ok(handle) => {
+                    // Explicitly activate the window and force initial render (X11 fix)
+                    cx.update(|cx| {
+                        if let Err(e) = handle.update(cx, |_root, window, cx| {
+                            window.activate_window();
+                            cx.notify();
+                        }) {
+                            log::warn!("Failed to activate connection manager window: {:?}", e);
+                        }
+                    });
+                }
+                Err(error) => {
+                    log::warn!("Failed to open connection manager window: {:?}", error);
                 }
             }
-            Err(error) => {
-                log::warn!("Failed to open connection manager window: {:?}", error);
-            }
-        }
+        })
+        .detach();
     }
 
     pub(in crate::ui::views::workspace) fn open_connection_manager_for_edit(
         &self,
         profile_id: uuid::Uuid,
+        diagnose: bool,
         cx: &mut Context<Self>,
     ) {
         let app_state = self.app_state.clone();
@@ -86,15 +94,23 @@ impl Workspace {
             dbflux_ui_windows::connection_manager::WINDOW_MIN_HEIGHT,
         );
 
-        if let Err(error) = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             dbflux_ui_base::ui_automation::install(window, cx);
 
             let manager =
                 cx.new(|cx| ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx));
+            if diagnose {
+                manager.update(cx, |manager, cx| manager.open_diagnostics(window, cx));
+            }
             cx.new(|cx| Root::new(manager, window, cx))
-        }) {
-            log::warn!("Failed to open connection editor window: {:?}", error);
-        }
+        });
+
+        cx.spawn(async move |_this, _cx| {
+            if let Err(error) = open_task.await {
+                log::warn!("Failed to open connection editor window: {:?}", error);
+            }
+        })
+        .detach();
     }
 
     pub(in crate::ui::views::workspace) fn open_connection_manager_in_folder(
@@ -121,18 +137,23 @@ impl Workspace {
             dbflux_ui_windows::connection_manager::WINDOW_MIN_HEIGHT,
         );
 
-        if let Err(error) = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             dbflux_ui_base::ui_automation::install(window, cx);
 
             let manager = cx
                 .new(|cx| ConnectionManagerWindow::new_in_folder(app_state, folder_id, window, cx));
             cx.new(|cx| Root::new(manager, window, cx))
-        }) {
-            log::warn!(
-                "Failed to open connection manager window for folder: {:?}",
-                error
-            );
-        }
+        });
+
+        cx.spawn(async move |_this, _cx| {
+            if let Err(error) = open_task.await {
+                log::warn!(
+                    "Failed to open connection manager window for folder: {:?}",
+                    error
+                );
+            }
+        })
+        .detach();
     }
 
     /// Open the in-app export modal for a single connection profile.
@@ -370,6 +391,22 @@ impl Workspace {
 
         let conn = active.connection.clone();
         let profile_id = active.profile.id;
+        self.reload_connection_schema(profile_id, conn, cx);
+
+        Toast::info(connections_refreshing_schema_message())
+            .meta_right(now_hms())
+            .push(cx);
+    }
+
+    /// Reloads the schema of the connection `profile_id` in the background and
+    /// drops its cached table details, so the sidebar and the command palette
+    /// list the tables it has now.
+    fn reload_connection_schema(
+        &mut self,
+        profile_id: uuid::Uuid,
+        conn: std::sync::Arc<dyn dbflux_core::Connection>,
+        cx: &mut Context<Self>,
+    ) {
         let session_generation = self
             .app_state
             .read(cx)
@@ -409,10 +446,41 @@ impl Workspace {
             });
         })
         .detach();
+    }
 
-        Toast::info(connections_refreshing_schema_message())
-            .meta_right(now_hms())
-            .push(cx);
+    /// A document ran DDL (the schema designer's or the schema diff's Apply):
+    /// refreshes what the sidebar and the palette list for that connection
+    /// without a manual refresh. A driver with a per-database refresh goes
+    /// through the sidebar's own refresh of that database; any other reloads
+    /// the whole connection schema.
+    pub(in crate::ui::views::workspace) fn refresh_schema_after_change(
+        &mut self,
+        profile_id: uuid::Uuid,
+        database: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_state
+            .update(cx, |state, _| state.clear_table_details(profile_id));
+
+        let Some(conn) = self
+            .app_state
+            .read(cx)
+            .connections()
+            .get(&profile_id)
+            .map(|connected| connected.connection.clone())
+        else {
+            return;
+        };
+
+        let refreshed_by_sidebar = database.is_some_and(|database| {
+            self.sidebar.update(cx, |sidebar, cx| {
+                sidebar.refresh_database_schema(profile_id, &database, cx)
+            })
+        });
+
+        if !refreshed_by_sidebar {
+            self.reload_connection_schema(profile_id, conn, cx);
+        }
     }
 }
 

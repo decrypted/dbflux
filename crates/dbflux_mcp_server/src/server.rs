@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use dbflux_core::access::{AccessHandle, AccessKind, AccessManager};
-use dbflux_core::auth::SharedDynAuthProvider;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::values::{CompositeValueResolver, ValueCache, ValueRef};
 use dbflux_core::{
@@ -556,6 +555,73 @@ async fn cleanup_connection_without_hooks(
     );
 }
 
+/// What a bounded teardown found, split by what each line means.
+///
+/// A deadline that ran out is the teardown working under its bound: the
+/// sessions it did not reach take the forced cleanup path instead. A failure
+/// says something was left behind. The whole-teardown report folds both into
+/// one message; the forced teardown reports only the failures, because there a
+/// zero bound makes the notices the expected outcome.
+#[derive(Debug, Default)]
+struct TeardownFindings {
+    lines: Vec<(TeardownLine, String)>,
+}
+
+/// One line of a teardown report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownLine {
+    /// A deadline ran out; the bound is the point of the call.
+    DeadlineNotice,
+    /// Something did not clean up.
+    Failure,
+}
+
+impl TeardownFindings {
+    fn notice(&mut self, message: String) {
+        self.lines.push((TeardownLine::DeadlineNotice, message));
+    }
+
+    fn failure(&mut self, message: String) {
+        self.lines.push((TeardownLine::Failure, message));
+    }
+
+    fn extend_failures(&mut self, messages: impl IntoIterator<Item = String>) {
+        for message in messages {
+            self.failure(message);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Every line in order, the way a whole teardown reports itself.
+    fn joined(&self) -> String {
+        self.lines
+            .iter()
+            .map(|(_, message)| message.as_str())
+            .collect::<Vec<&str>>()
+            .join("; ")
+    }
+
+    /// The lines that are failures rather than deadline notices.
+    fn failures(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|(kind, _)| *kind == TeardownLine::Failure)
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+
+    /// The lines that only say a deadline ran out.
+    fn notices(&self) -> impl Iterator<Item = &str> {
+        self.lines
+            .iter()
+            .filter(|(kind, _)| *kind == TeardownLine::DeadlineNotice)
+            .map(|(_, message)| message.as_str())
+    }
+}
+
 /// Termination outcomes recorded by the deadline-cleanup attempts. Handles are
 /// tracked by identity, not error text, so distinct handles with identical
 /// messages stay separate.
@@ -785,6 +851,19 @@ async fn validate_connection_hook_phase(
         .unwrap_or_default();
     if configured_hooks.is_empty() {
         return Ok(Vec::new());
+    }
+
+    // A hook is a command. Daemon mode runs none unless the operator enables
+    // them (M7), and the refusal names the profile and the phase so an operator
+    // who expected the hook to run can see why it did not.
+    if !state.hooks_enabled {
+        return Err(format!(
+            "{} hooks are disabled for this server: profile '{}' has {} configured hook(s) that \
+             will not run",
+            phase.label(),
+            profile.name,
+            configured_hooks.len()
+        ));
     }
 
     if let Some((index, _)) = configured_hooks
@@ -1278,6 +1357,7 @@ impl McpAccessManager {
         })?
     }
 
+    #[allow(clippy::result_large_err)]
     async fn open_managed(
         &self,
         provider: &str,
@@ -1422,11 +1502,16 @@ impl McpConnectionFactory {
         )
         .await?;
 
+        // A daemon reaches the database through a stream it hands the driver,
+        // never through a listener (C6): the hop is taken out of the profile
+        // here, before the pipeline could try to open it.
+        let (profile, dialer) = self.plan_egress(profile).await?;
+
         let connection_result = if profile.uses_pipeline() {
-            self.connect_with_pipeline(connection_key.clone(), driver_id, driver, profile)
+            self.connect_with_pipeline(connection_key.clone(), driver_id, driver, profile, dialer)
                 .await
         } else {
-            self.connect_direct(connection_key.clone(), driver_id, driver, profile)
+            self.connect_direct(connection_key.clone(), driver_id, driver, profile, dialer)
                 .await
         };
 
@@ -1443,25 +1528,60 @@ impl McpConnectionFactory {
         }
     }
 
+    /// Asks the daemon's egress transport how the profile reaches its
+    /// database. A desktop-style run has none and the driver opens whatever
+    /// hop the profile names, as before. A daemon whose transport is missing
+    /// refuses a profile that names a hop with `egress_unverifiable`, never
+    /// leaving the hop to the driver's own listener.
+    async fn plan_egress(
+        &self,
+        profile: dbflux_core::ConnectionProfile,
+    ) -> Result<
+        (
+            dbflux_core::ConnectionProfile,
+            Option<Arc<dyn dbflux_core::StreamDialer>>,
+        ),
+        String,
+    > {
+        let transport =
+            self.state
+                .egress
+                .transport_for(&profile)
+                .map_err(|failure| match failure {
+                    dbflux_core::EgressFailure::Unverifiable(reason) => {
+                        format!("egress_unverifiable: {reason}")
+                    }
+                    other => other.to_string(),
+                })?;
+        let Some(transport) = transport else {
+            return Ok((profile, None));
+        };
+        let requester = self.state.client_id.clone();
+        let planning = tokio::task::spawn_blocking(move || transport.plan(&profile, &requester));
+        let plan = tokio::time::timeout(self.deadlines.driver_connect, planning)
+            .await
+            .map_err(|_| "Timed out while opening the connection's tunnel or proxy".to_string())?
+            .map_err(|error| format!("Blocking task failed while planning the egress: {error}"))?
+            .map_err(|failure| failure.to_string())?;
+        Ok((plan.profile, plan.dialer))
+    }
+
     async fn connect_with_pipeline(
         &self,
         connection_key: String,
         driver_id: String,
         driver: Arc<dyn dbflux_core::DbDriver>,
         profile: dbflux_core::ConnectionProfile,
+        dialer: Option<Arc<dyn dbflux_core::StreamDialer>>,
     ) -> Result<Arc<CachedConnection>, String> {
         // The keyring password is resolved before the pipeline runs: the pipeline
         // only yields a password when the profile carries a `ValueRef` for it, so a
         // profile that routes through the pipeline (auth profile, access kind, value
         // refs) but stores its password in the OS keyring would otherwise connect
         // with no password at all. The GUI applies the same fallback.
-        let keyring_password = DbFluxServer::resolve_profile_secrets(
-            &self.state,
-            &profile,
-            driver.requires_password(),
-        )?
-        .password;
-        let pipeline_input = self.build_pipeline_input(profile).await?;
+        let keyring_password =
+            DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?.password;
+        let pipeline_input = self.build_pipeline_input(profile, driver.as_ref()).await?;
         let cancel = pipeline_input.cancel.clone();
         let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
         let pipeline_output = run_with_stage_deadline(
@@ -1477,9 +1597,7 @@ impl McpConnectionFactory {
         let access_handle = pipeline_output.access_handle;
 
         if access_handle.is_tunneled() {
-            profile
-                .config
-                .redirect_to_tunnel(access_handle.local_port());
+            driver.redirect_to_tunnel(&mut profile, access_handle.local_port());
         }
 
         let hook_profile = profile.clone();
@@ -1491,15 +1609,22 @@ impl McpConnectionFactory {
 
         let mut connection = connect_with_deadline(
             move || {
-                driver
-                    .connect_with_overrides(&profile, &overrides)
-                    .map_err(|error| {
-                        error_messages::connection_error(
-                            &connection_key_for_error,
-                            &driver_id_for_error,
-                            error,
-                        )
-                    })
+                match dialer {
+                    Some(dialer) => driver.connect_with_transport(
+                        &profile,
+                        overrides.password.as_ref(),
+                        None,
+                        dialer,
+                    ),
+                    None => driver.connect_with_overrides(&profile, &overrides),
+                }
+                .map_err(|error| {
+                    error_messages::connection_error(
+                        &connection_key_for_error,
+                        &driver_id_for_error,
+                        error,
+                    )
+                })
             },
             self.deadlines.driver_connect,
             &driver_id,
@@ -1547,12 +1672,10 @@ impl McpConnectionFactory {
         driver_id: String,
         driver: Arc<dyn dbflux_core::DbDriver>,
         profile: dbflux_core::ConnectionProfile,
+        dialer: Option<Arc<dyn dbflux_core::StreamDialer>>,
     ) -> Result<Arc<CachedConnection>, String> {
-        let resolved_secrets = DbFluxServer::resolve_profile_secrets(
-            &self.state,
-            &profile,
-            driver.requires_password(),
-        )?;
+        let resolved_secrets =
+            DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?;
         let password = resolved_secrets.password;
         let ssh_secret = resolved_secrets.ssh_secret;
         let connection_key_for_error = connection_key.clone();
@@ -1561,15 +1684,26 @@ impl McpConnectionFactory {
 
         let mut connection = connect_with_deadline(
             move || {
-                driver
-                    .connect_with_secrets(&profile, password.as_ref(), ssh_secret.as_ref())
-                    .map_err(|error| {
-                        error_messages::connection_error(
-                            &connection_key_for_error,
-                            &driver_id_for_error,
-                            error,
-                        )
-                    })
+                match dialer {
+                    Some(dialer) => driver.connect_with_transport(
+                        &profile,
+                        password.as_ref(),
+                        ssh_secret.as_ref(),
+                        dialer,
+                    ),
+                    None => driver.connect_with_secrets(
+                        &profile,
+                        password.as_ref(),
+                        ssh_secret.as_ref(),
+                    ),
+                }
+                .map_err(|error| {
+                    error_messages::connection_error(
+                        &connection_key_for_error,
+                        &driver_id_for_error,
+                        error,
+                    )
+                })
             },
             self.deadlines.driver_connect,
             &driver_id,
@@ -1609,7 +1743,8 @@ impl McpConnectionFactory {
 
     async fn build_pipeline_input(
         &self,
-        profile: dbflux_core::ConnectionProfile,
+        mut profile: dbflux_core::ConnectionProfile,
+        driver: &dyn dbflux_core::DbDriver,
     ) -> Result<PipelineInput, String> {
         let selected_auth_profile_id = profile
             .access_kind
@@ -1622,17 +1757,10 @@ impl McpConnectionFactory {
             })
             .or(profile.auth_profile_id);
 
-        let auth_profile = {
-            let auth_profiles = self.state.auth_profile_manager.read().await;
-            selected_auth_profile_id.and_then(|auth_id| {
-                auth_profiles
-                    .items
-                    .iter()
-                    .find(|profile| profile.id == auth_id && profile.enabled)
-                    .cloned()
-            })
-        };
-
+        let profiles = self.state.auth_profile_manager.read().await.items.clone();
+        let auth_profile = selected_auth_profile_id
+            .and_then(|id| profiles.iter().find(|p| p.id == id && p.enabled))
+            .cloned();
         let uses_managed_access = matches!(profile.access_kind, Some(AccessKind::Managed { .. }));
         if uses_managed_access && auth_profile.is_none() {
             return Err(
@@ -1663,35 +1791,28 @@ impl McpConnectionFactory {
             );
         }
 
-        let (auth_profile, auth_provider) = if let Some(profile) = auth_profile {
+        let resolve = |auth: dbflux_core::AuthProfile| {
             let provider = self
                 .state
                 .auth_provider_registry
-                .get(&profile.provider_id)
-                .cloned()
-                .ok_or_else(|| {
-                    format!("Auth provider '{}' is not available", profile.provider_id)
-                })?;
-
-            let profile_registry_snapshot: Vec<dbflux_core::auth::AuthProfile> = {
-                let manager = self.state.auth_profile_manager.read().await;
-                manager.items.clone()
-            };
-            let expanded = dbflux_core::auth::expand_auth_profile_refs(
-                &profile,
-                provider.form_def(),
-                &|target_id| {
-                    profile_registry_snapshot
-                        .iter()
-                        .find(|p| p.id == *target_id)
-                        .cloned()
-                },
-            );
-
-            (Some(expanded), Some(SharedDynAuthProvider::boxed(provider)))
-        } else {
-            (None, None)
+                .get(&auth.provider_id)
+                .cloned();
+            dbflux_core::pipeline::PipelineAuth::resolve(auth, &profiles, provider)
         };
+        let generated_password = driver.generated_password(&profile);
+        let database_auth = if let Some(auth) = generated_password {
+            auth.bind_auth_profile(&mut profile, auth_profile.as_ref(), &profiles)
+                .map_err(|error| error.to_string())?
+                .map(resolve)
+                .transpose()?
+        } else {
+            None
+        };
+        let (auth_profile, auth_provider) = auth_profile
+            .map(resolve)
+            .transpose()?
+            .map(|auth| (auth.profile, auth.provider))
+            .unzip();
 
         let mut resolver = CompositeValueResolver::new(Arc::new(ValueCache::new(
             std::time::Duration::from_secs(300),
@@ -1732,6 +1853,8 @@ impl McpConnectionFactory {
             profile,
             auth_provider,
             auth_profile,
+            database_auth,
+            generated_password,
             resolver,
             access_manager,
             cancel: CancelToken::new(),
@@ -1934,12 +2057,12 @@ impl DbFluxServer {
     fn resolve_profile_secrets(
         state: &ServerState,
         profile: &dbflux_core::ConnectionProfile,
-        driver_requires_password: bool,
+        driver: &dyn dbflux_core::DbDriver,
     ) -> Result<ResolvedSecrets, String> {
-        let password = if profile.save_password {
+        let password = if profile.save_password && driver.generated_password(profile).is_none() {
             let stored = dbflux_core::keyring_password_for_connect(
                 profile,
-                driver_requires_password,
+                driver.requires_password(),
                 state.secret_manager.get_password(profile),
             )
             .map_err(|error| format!("Profile '{}': {error}", profile.name))?;
@@ -2188,14 +2311,78 @@ impl DbFluxServer {
         }
     }
 
+    /// Ends everything one client's sessions own when the daemon itself stops.
+    ///
+    /// Running hooks are cancelled first, so a command a copied profile started
+    /// cannot outlive the process that owns it; then the sessions are disconnected
+    /// and their hook processes awaited, bounded by the drain timeout.
+    pub async fn shutdown_client(state: ServerState) -> Result<(), String> {
+        // Set first, under the cache lock: a connect that is already inside a driver
+        // either cached its session before this (the drain below sees it) or sees the
+        // flag and closes what it opened.
+        state.begin_closing().await;
+        state.detached_processes.cancel_running_hooks();
+        Self::disconnect_all(state.clone()).await?;
+        // Re-list after the drain: a session that reached the cache just before the
+        // flag was set, or that a hook phase cached again, is still closed.
+        Self::disconnect_all(state).await
+    }
+
+    /// Ends what a client still owns when its own teardown ran out of its bound.
+    ///
+    /// Nothing here can block on a session that will not answer: the hooks are
+    /// cancelled and every session is dropped with the cleanup a deadline expiry
+    /// already runs, without the disconnect hooks that could hang the same way.
+    pub async fn force_shutdown_client(state: ServerState) -> Result<(), String> {
+        // A teardown that panicked may not have got as far as setting the flag.
+        state.begin_closing().await;
+        state.detached_processes.cancel_running_hooks();
+        match Self::disconnect_all_findings(state, Duration::ZERO).await {
+            Ok(()) => Ok(()),
+            Err(findings) => {
+                // A zero bound is the point: every session takes the fallback
+                // path and reports its deadline notice. That is this teardown
+                // working, not failing, so a notice is not handed back as an
+                // error. A real cleanup failure is different: it says something
+                // was left behind, and the shutdown that forced the teardown
+                // must report it instead of logging it away.
+                for notice in findings.notices() {
+                    log::debug!("the forced teardown of a client reported: {notice}");
+                }
+                let failures = findings.failures();
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(failures.join("; "))
+                }
+            }
+        }
+    }
+
     pub(crate) async fn disconnect_all(state: ServerState) -> Result<(), String> {
         Self::disconnect_all_with_timeout(state, SHUTDOWN_DRAIN_TIMEOUT).await
     }
 
-    async fn disconnect_all_with_timeout(
+    pub(crate) async fn disconnect_all_with_timeout(
         state: ServerState,
         timeout: Duration,
     ) -> Result<(), String> {
+        Self::disconnect_all_findings(state, timeout)
+            .await
+            .map_err(|findings| findings.joined())
+    }
+
+    /// Drains and cleans up every session, reporting what the bounded teardown
+    /// found with deadline notices and cleanup failures kept apart.
+    ///
+    /// [`disconnect_all_with_timeout`] folds both into one message, which is
+    /// what a whole-teardown report wants; [`force_shutdown_client`] runs at a
+    /// zero bound, where the notices are expected and only the failures are
+    /// errors.
+    async fn disconnect_all_findings(
+        state: ServerState,
+        timeout: Duration,
+    ) -> Result<(), TeardownFindings> {
         let deadline = Instant::now() + timeout;
         let mut connection_ids = {
             let cache = state.connection_cache.read().await;
@@ -2205,12 +2392,12 @@ impl DbFluxServer {
         connection_ids.sort_unstable();
         connection_ids.dedup();
 
-        let mut errors = Vec::new();
+        let mut findings = TeardownFindings::default();
         let mut termination_outcomes = TerminationOutcomes::default();
         for connection_id in connection_ids {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                errors.push(format!(
+                findings.notice(format!(
                     "{connection_id}: shutdown drain exceeded {}ms",
                     timeout.as_millis()
                 ));
@@ -2233,9 +2420,9 @@ impl DbFluxServer {
             .await
             {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => errors.push(format!("{connection_id}: {error}")),
+                Ok(Err(error)) => findings.failure(format!("{connection_id}: {error}")),
                 Err(_) => {
-                    errors.push(format!(
+                    findings.notice(format!(
                         "{connection_id}: shutdown drain exceeded {}ms",
                         timeout.as_millis()
                     ));
@@ -2271,12 +2458,12 @@ impl DbFluxServer {
                 terminate_shared_detached_process,
             );
         }
-        errors.extend(termination_outcomes.into_final_errors());
+        findings.extend_failures(termination_outcomes.into_final_errors());
 
-        if errors.is_empty() {
+        if findings.is_empty() {
             Ok(())
         } else {
-            Err(errors.join("; "))
+            Err(findings)
         }
     }
 
@@ -2285,6 +2472,8 @@ impl DbFluxServer {
         connection_id: &str,
         database: Option<&str>,
     ) -> Result<Arc<dyn Connection>, String> {
+        state.refuse_if_closing()?;
+
         let cache_key = database
             .map(|database| format!("{}:{}", connection_id, database))
             .unwrap_or_else(|| connection_id.to_string());
@@ -2298,6 +2487,9 @@ impl DbFluxServer {
 
         let _setup_guard = lock_connection_setup(&state, connection_id).await;
 
+        // The client may have started closing while this waited for the lock.
+        state.refuse_if_closing()?;
+
         {
             let cache = state.connection_cache.read().await;
             if let Some(connection) = cache.get(&cache_key) {
@@ -2308,15 +2500,39 @@ impl DbFluxServer {
         let connection = McpConnectionFactory::new(state.clone())
             .connect(connection_id, database)
             .await?;
-        let trait_object = connection.connection();
 
         let mut cache = state.connection_cache.write().await;
+        if state.is_closing() {
+            // The daemon started stopping while this connect was inside a driver. The
+            // session must not survive the teardown it raced with, and nothing else
+            // holds this connection, so it is closed here.
+            drop(cache);
+            Self::close_unshared_session(connection).await?;
+            return Err(state.closing_refusal());
+        }
         if let Some(existing) = cache.get(&cache_key) {
             return Ok(existing.connection());
         }
 
+        let trait_object = connection.connection();
         cache.insert(cache_key, connection);
         Ok(trait_object)
+    }
+
+    /// Closes a session that was opened while its client was being torn down.
+    ///
+    /// The connection is not cached and nothing else holds it, so `Arc::get_mut`
+    /// still applies and the driver's own `close` runs instead of the connection
+    /// being dropped unclosed.
+    async fn close_unshared_session(mut connection: Arc<CachedConnection>) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || match Arc::get_mut(&mut connection) {
+            Some(cached) => cached
+                .close()
+                .map_err(|error| format!("closing the refused session failed: {error}")),
+            None => Err("the refused session is still shared".to_string()),
+        })
+        .await
+        .map_err(|error| format!("closing the refused session failed: {error}"))?
     }
 
     pub(crate) async fn connect_cached(
@@ -2384,15 +2600,21 @@ mod tests {
 
     #[cfg(feature = "aws")]
     mod access;
+    mod client_isolation;
+    mod daemon_hooks;
     mod execution_cancellation;
+    #[cfg(unix)]
     mod shutdown;
 
     use dbflux_core::secrecy::{ExposeSecret, SecretString};
     use dbflux_core::{
         ConnectionHooks, ConnectionOverrides, ConnectionProfile, DbConfig, DbDriver, DbError,
         DbKind, FormValues, HookFailureMode, HookKind, NoopSecretStore, QueryHandle, QueryRequest,
-        QueryResult, SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, ValueRef,
+        SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, ValueRef,
     };
+    // Only the unix-only drain tests read a query result.
+    #[cfg(unix)]
+    use dbflux_core::QueryResult;
     use dbflux_mcp::McpRuntime;
     use dbflux_test_support::FakeDriver;
     use std::io::Write;
@@ -2405,12 +2627,53 @@ mod tests {
         password: Option<String>,
     }
 
+    /// What a connection made over a provided stream was handed.
+    struct TransportedConnection {
+        profile: ConnectionProfile,
+        password: Option<String>,
+        route: String,
+    }
+
     #[derive(Clone)]
     struct RecordingDriver {
         inner: FakeDriver,
         invocations: Arc<Mutex<Vec<ConnectInvocation>>>,
+        transported: Arc<Mutex<Vec<TransportedConnection>>>,
         event_trace: Option<std::path::PathBuf>,
         connect_delay: Option<Duration>,
+        connect_gate: Option<ConnectGate>,
+    }
+
+    /// A gate that holds a driver connect inside `record_connection` until the
+    /// test releases it, so a test can synchronize on the connect being in
+    /// progress instead of sleeping and hoping the delay was long enough.
+    #[derive(Clone)]
+    struct ConnectGate {
+        entered: Arc<tokio::sync::watch::Sender<bool>>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ConnectGate {
+        /// The gate, and the receiver its entry is observed through.
+        fn new() -> (Self, tokio::sync::watch::Receiver<bool>) {
+            let (entered, entered_receiver) = tokio::sync::watch::channel(false);
+            (
+                Self {
+                    entered: Arc::new(entered),
+                    release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                },
+                entered_receiver,
+            )
+        }
+
+        /// Releases the connect the gate is holding.
+        fn release(&self) {
+            let (lock, changed) = &*self.release;
+            let mut released = lock.lock().expect("connect gate lock");
+            *released = true;
+            drop(released);
+            changed.notify_all();
+        }
     }
 
     impl RecordingDriver {
@@ -2420,11 +2683,18 @@ mod tests {
                 invocations: Arc::new(Mutex::new(Vec::new())),
                 event_trace: None,
                 connect_delay: None,
+                connect_gate: None,
+                transported: Arc::default(),
             }
         }
 
         fn with_connect_delay(mut self, delay: Duration) -> Self {
             self.connect_delay = Some(delay);
+            self
+        }
+
+        fn with_connect_gate(mut self, gate: ConnectGate) -> Self {
+            self.connect_gate = Some(gate);
             self
         }
 
@@ -2434,6 +2704,17 @@ mod tests {
         }
 
         fn record_connection(&self) {
+            if let Some(gate) = &self.connect_gate {
+                // `send_replace` stores the value even when no one watches: what
+                // matters is that a watcher never misses the entry, and it cannot
+                // fail, so there is no result to discard.
+                gate.entered.send_replace(true);
+                let (lock, changed) = &*gate.release;
+                let mut released = lock.lock().expect("connect gate lock");
+                while !*released {
+                    released = changed.wait(released).expect("connect gate wait");
+                }
+            }
             if let Some(delay) = self.connect_delay {
                 std::thread::sleep(delay);
             }
@@ -2489,6 +2770,31 @@ mod tests {
             ssh_secret: Option<&SecretString>,
         ) -> Result<Box<dyn Connection>, dbflux_core::DbError> {
             self.record_connection();
+            self.inner
+                .connect_with_secrets(profile, password, ssh_secret)
+        }
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "test recording driver: mutex poisoning makes the fixture's recorded \
+                state untrustworthy, so aborting the test is intentional"
+        )]
+        fn connect_with_transport(
+            &self,
+            profile: &ConnectionProfile,
+            password: Option<&SecretString>,
+            ssh_secret: Option<&SecretString>,
+            transport: Arc<dyn dbflux_core::StreamDialer>,
+        ) -> Result<Box<dyn Connection>, dbflux_core::DbError> {
+            self.record_connection();
+            self.transported
+                .lock()
+                .expect("recording driver mutex poisoned")
+                .push(TransportedConnection {
+                    profile: profile.clone(),
+                    password: password.map(|value| value.expose_secret().to_string()),
+                    route: transport.route().via,
+                });
             self.inner
                 .connect_with_secrets(profile, password, ssh_secret)
         }
@@ -2636,9 +2942,12 @@ mod tests {
             ),
             connection_setup_lock: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
+            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ssh_tunnels: Default::default(),
             secret_manager: Arc::new(dbflux_core::SecretManager::new(secret_store)),
             mcp_enabled_by_default: true,
+            hooks_enabled: true,
+            egress: dbflux_core::EgressMode::Local,
             profile_store_path: None,
         }
     }
@@ -2692,12 +3001,73 @@ mod tests {
         profile
     }
 
+    /// Where the hook child of `trace` records its process id.
+    fn hook_pid_file(trace: &std::path::Path) -> std::path::PathBuf {
+        let mut name = trace.as_os_str().to_owned();
+        name.push(".pids");
+        std::path::PathBuf::from(name)
+    }
+
+    /// The pids the hook children of `trace` recorded so far.
+    fn recorded_hook_pids(trace: &std::path::Path) -> Vec<u32> {
+        std::fs::read_to_string(hook_pid_file(trace))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    }
+
+    fn process_is_running(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// Waits until every hook child of `trace` that got as far as recording its
+    /// pid has ended, which is the event a stop produces. A fixed sleep proved the same thing only by hoping the
+    /// process would have completed inside it.
+    async fn wait_for_hook_processes_to_stop(trace: &std::path::Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let pids = recorded_hook_pids(trace);
+            // A child stopped before its test body ran never recorded a pid, and
+            // is as stopped as one that did.
+            if !pids.iter().any(|pid| process_is_running(*pid)) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a hook process was still running 20s after it was stopped: {pids:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[test]
     fn mcp_hook_child() {
         let Ok(trace_path) = std::env::var("DBFLUX_MCP_HOOK_TEST_TRACE") else {
             return;
         };
         let phase = std::env::var("DBFLUX_MCP_HOOK_TEST_PHASE").expect("hook phase");
+        {
+            // The pid goes to its own file so the phase trace the tests compare
+            // stays exactly the phases.
+            use std::io::Write;
+
+            let mut pids = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(hook_pid_file(std::path::Path::new(&trace_path)))
+                .expect("open hook pid file");
+            // One write per line: `writeln!` on a file issues the number and
+            // the newline as separate writes, and two hook children appending
+            // at once interleave them into one unparsable "pidpid" line.
+            pids.write_all(format!("{}\n", std::process::id()).as_bytes())
+                .expect("record hook pid");
+        }
         let mut trace = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -3144,6 +3514,73 @@ mod tests {
         assert!(!events.lines().any(|event| event == "complete"));
     }
 
+    /// Replacing a credential closes the sessions of every agent on that
+    /// connection and leaves the other connections and agents alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_connections_sessions_reaches_every_agent_that_holds_one() {
+        let profile = ConnectionProfile::new("shared", DbConfig::default_postgres());
+        let other = ConnectionProfile::new("other", DbConfig::default_postgres());
+        let (shared_id, other_id) = (profile.id.to_string(), other.id.to_string());
+        let driver = Arc::new(FakeDriver::new(DbKind::Postgres)) as Arc<dyn DbDriver>;
+        let shared = test_state_with_profiles_and_errors(
+            "postgres",
+            driver,
+            vec![profile, other],
+            HashMap::new(),
+            Box::new(NoopSecretStore),
+        );
+        let agent_a = shared.for_client("agent-a");
+        let agent_b = shared.for_client("agent-b");
+        let agent_idle = shared.for_client("agent-idle");
+        for (agent, id) in [
+            (&agent_a, &shared_id),
+            (&agent_b, &shared_id),
+            (&agent_b, &other_id),
+        ] {
+            let connection = McpConnectionFactory::new(agent.clone())
+                .connect(id, None)
+                .await
+                .expect("connect");
+            agent
+                .connection_cache
+                .write()
+                .await
+                .insert(id.clone(), connection);
+        }
+
+        let (closed, failures) = crate::daemon::close_sessions_on(
+            vec![
+                ("agent-a".to_string(), agent_a.clone()),
+                ("agent-b".to_string(), agent_b.clone()),
+                ("agent-idle".to_string(), agent_idle),
+            ],
+            &shared_id,
+        )
+        .await;
+
+        assert_eq!((closed, failures.as_slice()), (2, [].as_slice()));
+        for agent in [&agent_a, &agent_b] {
+            assert!(
+                agent
+                    .connection_cache
+                    .read()
+                    .await
+                    .get(&shared_id)
+                    .is_none()
+            );
+        }
+        assert!(
+            agent_b
+                .connection_cache
+                .read()
+                .await
+                .get(&other_id)
+                .is_some(),
+            "another connection of the same agent keeps its session"
+        );
+    }
+
     #[tokio::test]
     async fn detached_process_termination_skips_a_reaped_child() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
@@ -3254,12 +3691,201 @@ mod tests {
         DbFluxServer::disconnect_impl(state.clone(), &connection_id)
             .await
             .expect("disconnect should stop detached hook");
-        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        wait_for_hook_processes_to_stop(&trace).await;
 
         let events = std::fs::read_to_string(trace).expect("hook events");
         assert!(events.lines().any(|event| event == "pre_connect"));
         assert!(!events.lines().any(|event| event == "complete"));
         assert!(state.detached_processes.connection_ids().is_empty());
+    }
+
+    /// A detached pre-connect hook that reports ready on `HOOK_READY`, lives
+    /// `sleep_ms` and then writes `complete` to `trace`.
+    fn detached_pre_connect_hook(
+        trace: &std::path::Path,
+        sleep_ms: u64,
+    ) -> dbflux_core::ConnectionHook {
+        let mut hook = process_hook(trace, "pre_connect", false);
+        hook.execution_mode = dbflux_core::HookExecutionMode::Detached;
+        hook.ready_signal = Some("HOOK_READY".to_string());
+        hook.timeout_ms = Some(5_000);
+        hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_READY_SIGNAL".to_string(),
+            "HOOK_READY".to_string(),
+        );
+        hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_SLEEP_MS".to_string(),
+            sleep_ms.to_string(),
+        );
+        hook
+    }
+
+    fn profile_with_pre_connect_hook(
+        hook: dbflux_core::ConnectionHook,
+        endpoint_port: u16,
+    ) -> ConnectionProfile {
+        let mut hooks = ConnectionHooks::default();
+        hooks.pre_connect.push(hook);
+        let mut profile = ConnectionProfile::new("detached-hook", DbConfig::default_postgres());
+        // The pre-connect machinery probes the profile's host and port before
+        // the fake driver runs; pointing it at a listener the test owns keeps a
+        // clean machine — nothing on localhost:5432 — behaving like one that
+        // happens to run a database there.
+        if let DbConfig::Postgres { host, port, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+            *port = endpoint_port;
+        }
+        profile.hooks = Some(hooks);
+        profile
+    }
+
+    fn complete_events(trace: &std::path::Path) -> usize {
+        std::fs::read_to_string(trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|event| *event == "complete")
+            .count()
+    }
+
+    /// One agent's disconnect must not reach another agent's detached processes
+    /// (C2'): the processes belong to the sessions the kernel-attested identity
+    /// opened, not to the profile they happen to share.
+    #[tokio::test]
+    async fn one_agents_disconnect_does_not_kill_another_agents_detached_hook() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let trace = temp_dir.path().join("hook-events.log");
+        let driver =
+            RecordingDriver::new(FakeDriver::new(DbKind::Postgres)).with_event_trace(trace.clone());
+        let driver_handle = Arc::new(driver) as Arc<dyn DbDriver>;
+        // The listener the pre-connect endpoint probe targets, alive for the
+        // whole test so both of B's connects find it listening.
+        let endpoint =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind the hook endpoint");
+        let endpoint_port = endpoint.local_addr().expect("hook endpoint address").port();
+        let profile =
+            profile_with_pre_connect_hook(detached_pre_connect_hook(&trace, 3_000), endpoint_port);
+        let connection_id = profile.id.to_string();
+
+        let shared = test_state_with_driver("postgres", driver_handle, profile);
+        let agent_a = shared.for_client("agent-a");
+        let agent_b = shared.for_client("agent-b");
+
+        // B connects through its own state; its detached hook keeps running.
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&connection_id, None)
+            .await
+            .expect("the ready signal permits the connection");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(connection_id.clone(), connection);
+
+        // A has no session at all, so its disconnect must be a no-op for B.
+        DbFluxServer::disconnect_impl(agent_a.clone(), &connection_id)
+            .await
+            .expect("A's disconnect has nothing of its own to stop");
+        // The hook finishes 3 s after it starts; a loaded runner can take
+        // longer to get a core, so wait for the event instead of a fixed sleep.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while complete_events(&trace) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            agent_b
+                .connection_cache
+                .read()
+                .await
+                .get(&connection_id)
+                .is_some(),
+            "B keeps the session it opened"
+        );
+        assert_eq!(
+            complete_events(&trace),
+            1,
+            "B's detached hook ran to completion despite A's disconnect"
+        );
+
+        // The control, per client: B's own disconnect does stop its process.
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&connection_id, None)
+            .await
+            .expect("a second detached hook reports ready");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(connection_id.clone(), connection);
+        DbFluxServer::disconnect_impl(agent_b.clone(), &connection_id)
+            .await
+            .expect("B's own disconnect stops its detached hook");
+        wait_for_hook_processes_to_stop(&trace).await;
+
+        assert_eq!(
+            complete_events(&trace),
+            1,
+            "B's own disconnect stopped the second process before it completed"
+        );
+        assert!(
+            agent_b
+                .connection_cache
+                .read()
+                .await
+                .get(&connection_id)
+                .is_none(),
+            "B's own disconnect retired B's session"
+        );
+        assert!(
+            agent_b.detached_processes.connection_ids().is_empty(),
+            "B's own disconnect left no detached process behind"
+        );
+    }
+
+    /// The pending-session-shutdown set is per agent too: the cleanup a deadline
+    /// expiry runs for one agent must not claim another agent's sessions (C2').
+    #[tokio::test]
+    async fn one_agents_cleanup_does_not_claim_another_agents_pending_sessions() {
+        let driver = FakeDriver::new(DbKind::Postgres);
+        let profile = ConnectionProfile::new("pending-sessions", DbConfig::default_postgres());
+        let profile_id = profile.id.to_string();
+        let driver_handle = Arc::new(driver) as Arc<dyn DbDriver>;
+        let shared = test_state_with_driver("postgres", driver_handle, profile);
+        let agent_a = shared.for_client("agent-a");
+        let agent_b = shared.for_client("agent-b");
+
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&profile_id, None)
+            .await
+            .expect("B connects to the profile");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(profile_id.clone(), connection);
+        let retired = {
+            let mut cache = agent_b.connection_cache.write().await;
+            cache.drain_connection_variants_with_keys(&profile_id)
+        };
+        assert_eq!(retired.len(), 1, "B had one session to retire");
+        agent_b
+            .detached_processes
+            .pending_session_shutdowns()
+            .register(&retired);
+
+        // The deadline path for A, which has no session of its own.
+        let mut outcomes = TerminationOutcomes::default();
+        cleanup_connection_without_hooks(&agent_a, &profile_id, &mut outcomes).await;
+
+        let still_pending = agent_b
+            .detached_processes
+            .pending_session_shutdowns()
+            .take_variants(&profile_id);
+        assert_eq!(
+            still_pending.len(),
+            1,
+            "B's pending session shutdowns stay B's while A cleans up the same profile"
+        );
     }
 
     #[tokio::test]
@@ -3311,6 +3937,12 @@ mod tests {
             "DBFLUX_MCP_HOOK_TEST_SLEEP_MS".to_string(),
             "1200".to_string(),
         );
+        // The child prints this after it recorded its pid.
+        detached_hook.ready_signal = Some("HOOK_READY".to_string());
+        detached_hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_READY_SIGNAL".to_string(),
+            "HOOK_READY".to_string(),
+        );
         let mut hooks = ConnectionHooks::default();
         hooks.post_connect.push(detached_hook);
         hooks
@@ -3327,7 +3959,11 @@ mod tests {
             .expect("the later PostConnect hook must fail");
         assert!(error.contains("Post-connect hook #2 failed"));
         assert_eq!(driver.invocations().len(), 1);
-        tokio::time::sleep(Duration::from_millis(1_300)).await;
+        assert!(
+            !recorded_hook_pids(&trace).is_empty(),
+            "the detached child had started before the later hook failed"
+        );
+        wait_for_hook_processes_to_stop(&trace).await;
 
         let events = std::fs::read_to_string(trace).expect("hook events");
         assert!(!events.lines().any(|event| event == "complete"));
@@ -3388,7 +4024,7 @@ mod tests {
 
         endpoint.join().expect("endpoint listener thread");
         assert!(state.detached_processes.connection_ids().is_empty());
-        tokio::time::sleep(Duration::from_millis(1_700)).await;
+        wait_for_hook_processes_to_stop(&trace).await;
         let events = std::fs::read_to_string(trace).expect("hook events");
         assert!(events.lines().any(|event| event == "pre_connect"));
         assert!(events.lines().any(|event| event == "driver"));
@@ -3767,6 +4403,240 @@ mod tests {
         assert_eq!(
             connection.connection().active_database().as_deref(),
             Some("analytics")
+        );
+    }
+
+    /// A dialer that is never asked to dial: the driver under test only
+    /// records that it was given one.
+    struct NamedHop;
+
+    impl dbflux_core::StreamDialer for NamedHop {
+        fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+            Err(dbflux_core::DbError::NotSupported(
+                "not dialled".to_string(),
+            ))
+        }
+
+        fn route(&self) -> dbflux_core::TransportRoute {
+            dbflux_core::TransportRoute {
+                kind: dbflux_core::TransportKind::Proxy,
+                via: "SOCKS5 proxy proxy.internal:1080".to_string(),
+            }
+        }
+    }
+
+    /// An egress transport that takes the proxy out of a profile and records
+    /// who asked, or refuses.
+    struct StubEgress {
+        refusal: Option<dbflux_core::EgressFailure>,
+        requesters: Mutex<Vec<String>>,
+    }
+
+    impl StubEgress {
+        fn taking_the_proxy_out() -> Arc<Self> {
+            Arc::new(Self {
+                refusal: None,
+                requesters: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn refusing(failure: dbflux_core::EgressFailure) -> Arc<Self> {
+            Arc::new(Self {
+                refusal: Some(failure),
+                requesters: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl dbflux_core::EgressTransport for StubEgress {
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "test stub: mutex poisoning makes the fixture's recorded state \
+                untrustworthy, so aborting the test is intentional"
+        )]
+        fn plan(
+            &self,
+            profile: &ConnectionProfile,
+            requester: &str,
+        ) -> Result<dbflux_core::EgressPlan, dbflux_core::EgressFailure> {
+            self.requesters
+                .lock()
+                .expect("requesters")
+                .push(requester.to_string());
+            if let Some(failure) = &self.refusal {
+                return Err(failure.clone());
+            }
+            let mut direct = profile.clone();
+            direct.proxy_profile_id = None;
+            direct.access_kind = None;
+            Ok(dbflux_core::EgressPlan {
+                profile: direct,
+                dialer: Some(Arc::new(NamedHop)),
+            })
+        }
+    }
+
+    fn proxied_profile() -> ConnectionProfile {
+        let mut profile = ConnectionProfile::new("proxied-pg", DbConfig::default_postgres());
+        let proxy_id = uuid::Uuid::new_v4();
+        profile.proxy_profile_id = Some(proxy_id);
+        profile.access_kind = Some(AccessKind::Proxy {
+            proxy_profile_id: proxy_id,
+        });
+        profile
+    }
+
+    fn install_egress(state: &mut ServerState, transport: Arc<StubEgress>) {
+        state.egress = dbflux_core::EgressMode::Daemon(Some(transport));
+    }
+
+    #[tokio::test]
+    async fn a_daemon_egress_transport_gives_the_pipeline_path_a_stream_and_a_profile_without_the_hop()
+     {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = proxied_profile();
+        profile.value_refs.insert(
+            "password".to_string(),
+            ValueRef::literal("pipeline-password"),
+        );
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        let transport = StubEgress::taking_the_proxy_out();
+        install_egress(&mut state, transport.clone());
+        let client_id = state.client_id.clone();
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("the transported connection succeeds");
+
+        let transported = driver.transported.lock().expect("transported");
+        assert_eq!(transported.len(), 1, "connected over the provided stream");
+        assert_eq!(transported[0].route, "SOCKS5 proxy proxy.internal:1080");
+        assert_eq!(transported[0].profile.proxy_profile_id, None);
+        assert_eq!(transported[0].profile.access_kind, None);
+        assert_eq!(
+            transported[0].password.as_deref(),
+            Some("pipeline-password"),
+            "the pipeline's resolved password still reaches the driver"
+        );
+        assert!(
+            driver.invocations().is_empty(),
+            "the driver opens no connection of its own"
+        );
+        assert_eq!(
+            transport.requesters.lock().expect("requesters").as_slice(),
+            [client_id],
+            "the hop is audited for the client that asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_egress_transport_also_serves_a_profile_without_a_pipeline() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = ConnectionProfile::new("tunnelled-pg", DbConfig::default_postgres());
+        profile.save_password = false;
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        install_egress(&mut state, StubEgress::taking_the_proxy_out());
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("the transported connection succeeds");
+
+        assert_eq!(driver.transported.lock().expect("transported").len(), 1);
+        assert!(driver.invocations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_hop_is_the_connect_error_and_the_driver_never_connects() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let profile = proxied_profile();
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        install_egress(
+            &mut state,
+            StubEgress::refusing(dbflux_core::EgressFailure::Unverifiable(
+                "the proxy cannot be verified".to_string(),
+            )),
+        );
+
+        let error = McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .err()
+            .expect("a refused hop refuses the connection");
+
+        assert!(error.contains("the proxy cannot be verified"), "{error}");
+        assert!(driver.transported.lock().expect("transported").is_empty());
+        assert!(driver.invocations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_a_transport_refuses_a_profile_that_names_a_hop_and_the_driver_never_connects()
+     {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let profile = proxied_profile();
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        state.egress = dbflux_core::EgressMode::Daemon(None);
+
+        let error = McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .err()
+            .expect("a daemon that cannot plan the hop refuses the profile");
+
+        assert!(error.contains("egress_unverifiable"), "{error}");
+        assert!(
+            driver.transported.lock().expect("transported").is_empty()
+                && driver.invocations().is_empty(),
+            "the driver was not left to open the hop itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_a_transport_still_connects_a_profile_with_no_hop() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = ConnectionProfile::new("plain-pg", DbConfig::default_postgres());
+        profile.save_password = false;
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", driver_handle, profile);
+        state.egress = dbflux_core::EgressMode::Daemon(None);
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("a direct profile does not need a transport");
+    }
+
+    #[tokio::test]
+    async fn without_an_egress_transport_the_profile_reaches_the_driver_unchanged() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let driver_handle = Arc::new(driver.clone()) as Arc<dyn DbDriver>;
+        let mut profile = ConnectionProfile::new("plain-pg", DbConfig::default_postgres());
+        profile.save_password = false;
+        let connection_id = profile.id.to_string();
+        let state = test_state_with_driver("postgres", driver_handle, profile);
+
+        McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .expect("a plain connection succeeds");
+
+        assert!(
+            driver.transported.lock().expect("transported").is_empty(),
+            "the driver connected on its own, as it does outside a daemon"
         );
     }
 

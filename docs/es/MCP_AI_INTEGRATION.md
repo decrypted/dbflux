@@ -180,7 +180,7 @@ Las secciones raíz son los tipos de objeto que declara el driver y que se muest
 
 Cuando el driver hace fallar una llamada a `select_data`, `count_records`, `aggregate_data` o `describe_object` y la tabla o colección no figura en los metadatos de esquema de la base de datos o del esquema consultado, el error indica dónde se buscó el nombre y lista los nombres listados más parecidos. Dice "is not listed" (no figura), porque la tabla puede no existir o la conexión puede no tener acceso a ella. Si la llamada no pasó `database` y el servidor lista más de una base de datos, el error agrega que la tabla puede estar en otra. Para tablas, no para colecciones, `count_records`, `aggregate_data` y `select_data` donde no se revisa antes de ejecutarse (ver abajo) hacen lo mismo con una columna nombrada en `where` u `order_by`. Una sugerencia solo incluye los nombres que el cliente tiene permitido listar: los nombres de tablas requieren `list_tables`, los de columnas requieren `describe_object` y los datos de bases de datos requieren `list_databases`. El texto de error del driver se conserva al final. La búsqueda solo se ejecuta después de que el driver hace fallar la llamada, y los drivers que no exponen estos metadatos devuelven el error original.
 
-`select_data`, en cambio, revisa sus columnas antes de ejecutarse en los motores que leen un identificador entre comillas desconocido como un texto: SQLite y Turso, donde una columna mal escrita no devuelve filas en lugar de un error. En una tabla relacional, y en toda llamada con `joins`, cada nombre de `columns`, `where` u `order_by` sin calificar o calificado con su tabla se compara con los metadatos de columnas de la tabla, sean cuales sean sus caracteres, y solo las letras ASCII se igualan sin distinguir mayúsculas, como hace SQLite. Una columna que no figura se rechaza con la misma sugerencia, seguida de "The query was not run.", y no se ejecuta nada. Los nombres de tablas y vistas se resuelven sin distinguir mayúsculas ASCII, y cuentan como listadas las columnas generadas, las columnas ocultas de las tablas virtuales y `rowid`, `oid` y `_rowid_` donde el motor los acepta. Sin `describe_object` el rechazo no nombra ninguna otra columna. La revisión se omite, y la llamada se ejecuta como antes, cuando el driver no tiene metadatos de columnas para la tabla, y no se revisan las rutas anidadas ni los nombres calificados con otra tabla, porque el motor los rechaza. Cuesta una consulta de columnas por cada tabla de la que la llamada nombra una columna. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse y Redshift fallan ante una columna desconocida, así que sus llamadas se ejecutan sin revisión y un fallo recibe la sugerencia descrita arriba.
+`select_data`, en cambio, revisa sus columnas antes de ejecutarse en los motores que leen un identificador entre comillas desconocido como un texto: SQLite y Turso, donde una columna mal escrita no devuelve filas en lugar de un error. En una tabla relacional, y en toda llamada con `joins`, cada nombre de `columns`, `where` u `order_by` sin calificar o calificado con su tabla se compara con los metadatos de columnas de la tabla, sean cuales sean sus caracteres, y solo las letras ASCII se igualan sin distinguir mayúsculas, como hace SQLite. Una columna que no figura se rechaza con la misma sugerencia, seguida de "The query was not run.", y no se ejecuta nada. Los nombres de tablas y vistas se resuelven sin distinguir mayúsculas ASCII, y cuentan como listadas las columnas generadas, las columnas ocultas de las tablas virtuales y `rowid`, `oid` y `_rowid_` donde el motor los acepta. Sin `describe_object` el rechazo no nombra ninguna otra columna. La revisión se omite, y la llamada se ejecuta como antes, cuando el driver no tiene metadatos de columnas para la tabla, y no se revisan las rutas anidadas ni los nombres calificados con otra tabla, porque el motor los rechaza. Cuesta una consulta de columnas por cada tabla de la que la llamada nombra una columna. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Presto y Redshift fallan ante una columna desconocida, así que sus llamadas se ejecutan sin revisión y un fallo recibe la sugerencia descrita arriba.
 
 Una pseudocolumna que el driver declara para la tabla, como `rowid` de SQLite, `_rowid` de MySQL o `ctid` y `xmin` de PostgreSQL, cuenta como listada y nunca se sugiere. Una llamada sin `joins` cuyo `columns` nombra una se ejecuta como un SELECT generado, igual que un join, así que el valor se devuelve: PostgreSQL devuelve `ctid` como un texto del tipo `(0,1)` y sus otras columnas de sistema como enteros. Ese SELECT acepta menos que una llamada normal: solo los operadores de `where` que acepta un join, identificadores ASCII simples, cada columna una vez y `asc` o `desc` como dirección de orden. En los motores que no se revisan antes de ejecutar, encontrar la pseudocolumna cuesta una consulta de columnas, que solo se hace cuando una entrada de `columns` falta en las filas que leyó la llamada.
 
@@ -289,7 +289,7 @@ datos (en MongoDB y Redis la rechaza DBFlux, como muestra la tabla), y la llamad
 | MongoDB              | MongoDB no tiene sesión de solo lectura, así que DBFlux la aplica por operación: cada operación se clasifica antes de enviarse y se rechaza por encima de la clase del script (`read` o `metadata`), incluidos `runCommand`, `adminCommand` y un `aggregate` con una etapa `$out` o `$merge`. Se rechazan los change streams y las operaciones que DBFlux no reconoce |
 | Redis                | Redis no tiene sesión de solo lectura, así que DBFlux compara el único comando que envía el script con los flags que el servidor informa para él en `COMMAND INFO`, antes de enviarlo. El comando solo se ejecuta si el servidor lo marca `readonly` (o es `PING`, `ECHO`, `TIME` o `INFO`) y no informa ningún flag que indique un efecto secundario, como `write`, `admin`, `blocking`, `pubsub` o `may_replicate`. Los comandos con subcomandos, como `CONFIG` u `OBJECT`, se juzgan por el subcomando, lo que requiere Redis 7 o posterior. Se rechazan las transacciones, `SELECT`, las suscripciones, todos los comandos de script (`EVAL`, `EVALSHA`, `FCALL` y sus formas `_RO`), `PFCOUNT`, los comandos de módulos, los comandos que el servidor no describe y `SRANDMEMBER`, `HRANDFIELD` o `ZRANDMEMBER` con un conteo negativo. Esto protege los datos, no la disponibilidad: las lecturas costosas como `KEYS *` se siguen ejecutando, y DBFlux no fija ningún tiempo máximo de lectura en Redis |
 
-SQL Server, Turso, los drivers externos por IPC, DynamoDB, CloudWatch e
+SQL Server, Turso, Trino, Presto, los drivers externos por IPC, DynamoDB, CloudWatch e
 InfluxDB no pueden aplicar solo lectura, ni tampoco las conexiones a Redis
 Cluster ni los servidores Redis que no responden a `COMMAND INFO`. En esas conexiones, y en
 cualquier conexión cuya sesión ya tenga una transacción abierta, el script se
@@ -334,6 +334,33 @@ Cuando el perfil de una conexión tiene **Solo lectura** activado en el Connecti
 `execute_script` gobierna un script de lectura como `write` en un driver que no puede imponer solo lectura, como se describe arriba, así que en una conexión de solo lectura con ese driver también se deniega. `select_data`, `count_records` y las demás herramientas de lectura se siguen ejecutando.
 
 El servidor MCP lee el ajuste de `dbflux.db` en cada llamada, así que un cambio hecho en la GUI se aplica a la siguiente llamada sin reiniciar el servidor. Si el servidor no puede leer el archivo, trata la conexión como de solo lectura.
+
+### Reglas de seguridad del entorno
+
+El entorno de una conexión puede llevar una regla de seguridad, y la conexión
+puede añadir una propia más estricta (ver
+[Entornos y reglas de seguridad](ENVIRONMENTS.md)). El servidor la comprueba en
+cada llamada, justo después de la comprobación de solo lectura y antes de las
+políticas. Las llamadas de lectura y de metadatos nunca se ven afectadas. Para una
+llamada por encima de la clase `read`:
+
+| Regla | Qué recibe la llamada |
+|-------|-----------------------|
+| **Solo lectura**, o **Bloquear operaciones destructivas** en una llamada `destructive`, `admin` o `admin_destructive` | Se deniega con el código de error `environment_rule_refused`. |
+| **Exigir confirmación escrita** | Se deniega con el código de error `environment_requires_typed_confirmation`: un cliente MCP no puede escribir una confirmación. |
+| **Exigir aprobación** | Pasa a la aprobación descrita arriba aunque la política permitiera la llamada. Solo se ejecuta cuando una persona la aprueba y el agente repite la misma llamada. |
+| **Solo advertir** | Se permite. La advertencia queda registrada en el evento de auditoría. |
+
+La regla del entorno nunca relaja un rol ni una política: una llamada que las
+políticas deniegan sigue denegada. Cada denegación es un evento de auditoría
+`mcp_authorize` con resultado `failure`; una aprobación forzada y una advertencia
+registran `environment_decision` (`require_approval` o `warn`) en `details_json`
+junto con el entorno. Igual que **Solo lectura**, la regla se lee de `dbflux.db` en
+cada llamada, así que un cambio se aplica a la siguiente llamada. Una aprobación
+cubre exactamente esa llamada y sus argumentos. Las aprobaciones se guardan en
+`dbflux.db` y sobreviven a un reinicio; vencen 24 horas después de encolarse la
+llamada, y cuando `dbflux.db` no se puede abrir la cola pasa a memoria y sus
+aprobaciones se pierden al cerrar el proceso.
 
 ### Cancelar una llamada a una tool
 
@@ -595,6 +622,11 @@ Para evitar contaminar las máquinas de desarrollo durante los tests:
 
 - El perfil de la conexión tiene **Solo lectura** activado (Connection Manager → pestaña Main → Seguridad). En ella solo se ejecutan llamadas `metadata` y `read`, digan lo que digan las políticas.
 - Desactiva el ajuste para volver a permitir escrituras. La siguiente llamada ve el cambio.
+
+### Solicitud denegada por la regla del entorno
+
+- El código de error es `environment_rule_refused` o `environment_requires_typed_confirmation`. El entorno de la conexión (o la propia regla de seguridad de la conexión) es **Solo lectura**, bloquea las operaciones destructivas o exige confirmación escrita.
+- Cambia la regla en **Settings → Entornos** o en el Connection Manager. La siguiente llamada ve el cambio. Ver Reglas de seguridad del entorno, arriba.
 
 ### Policy denegada
 

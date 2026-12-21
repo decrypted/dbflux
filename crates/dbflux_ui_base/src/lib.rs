@@ -11,14 +11,17 @@ pub mod app_state_entity;
 pub mod async_ext;
 pub mod auth_profile_writes;
 pub mod child_environment;
+pub mod connection_context;
 pub mod dashboard_manager;
 pub mod driver_settings_writer;
+pub mod environment_gate;
 pub mod file_dialog;
 pub mod hook_phase_runner;
 pub mod interface_size;
 #[cfg(any(test, feature = "test-support"))]
 pub mod keyboard_coverage;
 pub mod keymap;
+pub mod machine_approvals;
 pub mod modals;
 pub mod notifications;
 pub mod object_tree;
@@ -52,8 +55,8 @@ mod style_guardrails;
 pub use app_state_entity::McpRuntimeEventRaised;
 pub use app_state_entity::{
     AppStateChanged, AppStateEntity, AppStateGlobal, AuthProfileCreated, OpenAuditRequested,
-    SaveTargetOutcome, SaveTargetProvider, SaveTargetRequest, UserErrorReported,
-    drain_hook_load_diagnostics,
+    OpenDiagnosticsRequested, SaveTargetOutcome, SaveTargetProvider, SaveTargetRequest,
+    UserErrorReported, drain_hook_load_diagnostics,
 };
 pub use async_ext::AsyncUpdateResultExt;
 pub use dashboard_manager::{

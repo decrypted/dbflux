@@ -512,6 +512,12 @@ impl Sidebar {
                 event.connection_id = Some(profile_id.to_string());
                 event.driver_id = disconnect_driver_id.clone();
                 event.summary = format!("Disconnected from '{}'", profile_name);
+                let event = event.with_environment(
+                    app_state
+                        .read(cx)
+                        .environment_audit(profile_id, None)
+                        .as_ref(),
+                );
                 if let Err(e) = audit_service.record(event) {
                     log::warn!("Failed to record disconnect audit event: {}", e);
                 }
@@ -704,6 +710,11 @@ impl Sidebar {
     }
 
     pub(crate) fn edit_profile(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
+        // A machine's profile is edited on the machine.
+        if self.app_state.read(cx).is_remote_profile(profile_id) {
+            return;
+        }
+
         let profile_exists = self
             .app_state
             .read(cx)

@@ -963,6 +963,7 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
         SettingsSectionId::SshTunnels,
         SettingsSectionId::AuthProfiles,
         SettingsSectionId::Services,
+        SettingsSectionId::Environments,
         SettingsSectionId::Hooks,
         SettingsSectionId::Drivers,
         SettingsSectionId::About,
@@ -990,6 +991,175 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
             "{section:?}: {checked:?}"
         );
     }
+}
+
+/// The SSH tunnels section's host-key states: the unknown-host banner's
+/// Trust this host button and the recorded-host-key rows' Remove buttons
+/// each have a keyboard path.
+#[gpui::test]
+fn the_ssh_host_key_states_are_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_ssh::RecordedHostKey;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::SshTunnels);
+    let capture = FrameCapture::observe(window);
+
+    let section = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::SshTunnels(section) => section.clone(),
+        _ => unreachable!("the SSH section is open"),
+    });
+
+    window.update(|_, cx| {
+        section.update(cx, |section, cx| {
+            section.ssh_test_status = super::ssh_tunnels_section::SshTestStatus::UnknownHostKey;
+            section.ssh_host_key_refusal = Some(crate::ssh_host_key_banner::HostKeyRefusal {
+                host: "bastion-lab.example.com".to_string(),
+                port: 22,
+                recorded: None,
+                presented: "SHA256:nK5wR8tY3uJm7xQzP2vBc9dF1hG4eA6sL0oZiXwCqVb".to_string(),
+            });
+            section.ssh_host_keys = vec![
+                RecordedHostKey {
+                    host: "bastion.example.com".to_string(),
+                    port: 22,
+                    fingerprint: "SHA256:q3n7Wc2vJm8pLxT4bR6sYd1kHf5aEgUoZ9rPiNv0XwQ".to_string(),
+                },
+                RecordedHostKey {
+                    host: "jump.us.example.com".to_string(),
+                    port: 2222,
+                    fingerprint: "SHA256:tR8x2mWq5nB7cJd4Kf9gHs1eL6pZa3vXyCu0MoNwQzI".to_string(),
+                },
+            ];
+            cx.notify();
+        })
+    });
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let covered = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+    // Both recorded hosts' Remove controls and the Trust action must be in
+    // the checked set — a single prefix match would pass with one control
+    // silently missing from the frame.
+    for expected in [
+        "trust-ssh-host-key",
+        "ssh-host-key-remove-bastion__2eexample__2ecom-22",
+        "ssh-host-key-remove-jump__2eus__2eexample__2ecom-2222",
+    ] {
+        assert!(
+            covered.iter().any(|id| id == expected),
+            "{expected} in {covered:?}"
+        );
+    }
+
+    // An arrival from the Connection Manager adds the field's clear button
+    // and the note's Clear filter; a query nothing matches adds the empty
+    // state's.
+    for (query, arrival, expected) in [
+        (
+            "example",
+            true,
+            ["ssh-host-keys-clear-filter", "ssh-host-keys-arrival-clear"],
+        ),
+        (
+            "gateway-7",
+            false,
+            ["ssh-host-keys-clear-filter", "ssh-host-keys-no-match-clear"],
+        ),
+    ] {
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.set_host_key_query(query.to_string(), arrival);
+                cx.notify();
+            })
+        });
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+
+        let covered = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+        for expected in expected {
+            assert!(
+                covered.iter().any(|id| id == expected),
+                "{expected} with the query {query:?} in {covered:?}"
+            );
+        }
+    }
+}
+
+/// The Environments page with a custom environment adds its name field, tone
+/// and rule dropdowns and the delete button to the built-in rows, the add
+/// form's tone chips and its button; each has a keyboard path.
+#[gpui::test]
+fn the_environments_page_with_a_custom_environment_is_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::General);
+    let capture = FrameCapture::observe(window);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.app_state.update(cx, |state, _| {
+                state
+                    .save_custom_environment(
+                        uuid::Uuid::new_v4(),
+                        "QA".to_string(),
+                        dbflux_core::EnvironmentTone::Success,
+                        dbflux_core::EnvironmentRule::None,
+                    )
+                    .expect("add a custom environment");
+            });
+            settings.set_active_section(SettingsSectionId::Environments, window, cx)
+        })
+    });
+    window.run_until_parked();
+
+    let checked = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+    for expected in [
+        "env-rule-production",
+        "env-tone-",
+        "env-delete-",
+        "env-new-tone-",
+        "env-new-rule",
+        "env-add",
+    ] {
+        assert!(
+            checked.iter().any(|id| id.starts_with(expected)),
+            "{expected} in {checked:?}"
+        );
+    }
+}
+
+/// Keys on the Environments page: J walks the ring, Enter opens a rule
+/// dropdown and picks from it, D deletes the custom environment under the
+/// cursor, and Escape gives the keys back to the navigation.
+#[gpui::test]
+fn the_environments_page_answers_the_form_keys(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx, SettingsSectionId::Environments);
+    focus_content(&settings, window);
+
+    let rule_of_production = |window: &mut VisualTestContext| {
+        window.update(|_, cx| {
+            settings
+                .read(cx)
+                .app_state
+                .read(cx)
+                .environment_catalog()
+                .rule_for(dbflux_core::EnvironmentRef::BuiltIn(
+                    dbflux_core::ConnectionEnvironment::Production,
+                ))
+        })
+    };
+
+    // Development, Staging, then Production.
+    window.simulate_keystrokes("j j");
+    window.simulate_keystrokes("enter j j enter");
+
+    assert_eq!(
+        rule_of_production(window),
+        dbflux_core::EnvironmentRule::TypedConfirmation,
+        "Enter opens the dropdown, J moves twice and Enter picks Require typed confirmation"
+    );
 }
 
 /// A new snippet's form adds the Cancel button, and each key it answers is

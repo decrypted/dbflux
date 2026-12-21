@@ -108,6 +108,14 @@ pub trait PaletteHost: 'static {
     /// open, or `None` when nothing is bound for it there.
     fn key_label(command: KeymapCommand) -> Option<SharedString>;
 
+    /// A number that changes whenever the product's keymap does. The palette
+    /// drops the keycaps it cached when it differs from the one they were
+    /// resolved under, so a rebinding made while the palette is open shows.
+    /// A product whose keymap never changes at runtime keeps the default.
+    fn keymap_revision() -> u64 {
+        0
+    }
+
     /// Registers on `element` the listener for the product's run-command
     /// action: it invokes `on_command` with the action's command id and
     /// propagates when `on_command` reports the palette did not answer it.
@@ -154,6 +162,16 @@ pub trait PaletteEntry: 'static {
     /// their product command is bound to; other kinds show none.
     fn keycaps(&self) -> Vec<SharedString> {
         Vec::new()
+    }
+    /// The keycaps of every item in `items`, in order, resolved in one pass.
+    /// The palette resolves the rows of a frame through this, so a product
+    /// whose lookup has a fixed setup cost pays it once per batch instead of
+    /// once per row. The default asks each item.
+    fn keycaps_batch(items: &[&Self]) -> Vec<Vec<SharedString>>
+    where
+        Self: Sized,
+    {
+        items.iter().map(|item| item.keycaps()).collect()
     }
     /// The selection the item yields when confirmed. `new_tab` is `true`
     /// when the user asked for another tab even if one already shows it.
@@ -403,6 +421,12 @@ pub struct CommandPalette<T: PaletteEntry, H: PaletteHost> {
     scroll_offset: usize,
     input_state: Entity<InputState>,
     matcher: SkimMatcherV2,
+    /// Keycaps of each item, resolved the first time the item is drawn after
+    /// the palette opens: resolving them reads the keymap, which costs far
+    /// more than a frame can spare when repeated for every visible row.
+    keycap_cache: Vec<Option<Vec<SharedString>>>,
+    /// The host's keymap revision the cached keycaps were resolved under.
+    keycap_revision: u64,
     /// The typed query without its scope prefix, for the match highlight.
     match_query: String,
     host: PhantomData<fn() -> H>,
@@ -451,6 +475,8 @@ where
             scroll_offset: 0,
             input_state,
             matcher: SkimMatcherV2::default(),
+            keycap_cache: Vec::new(),
+            keycap_revision: 0,
             match_query: String::new(),
             host: PhantomData,
         }
@@ -511,6 +537,8 @@ where
         items.extend(fresh);
         self.items = items;
         self.search_texts = texts;
+        // The cache is by item index, and the items moved.
+        self.keycap_cache = vec![None; self.items.len()];
 
         self.refilter_keeping(selected, cx);
     }
@@ -523,6 +551,7 @@ where
     fn set_items(&mut self, items: Vec<T>) {
         self.search_texts = items.iter().map(PaletteEntry::search_text).collect();
         self.items = items;
+        self.keycap_cache = vec![None; self.items.len()];
     }
 
     fn selected_key(&self) -> Option<String> {
@@ -557,6 +586,7 @@ where
         self.visible = !self.visible;
 
         if self.visible {
+            self.keycap_cache = vec![None; self.items.len()];
             self.input_state.update(cx, |state, cx| {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
@@ -696,6 +726,7 @@ where
         &self,
         display_idx: usize,
         item: &T,
+        keycaps: &[SharedString],
         is_selected: bool,
         cx: &App,
     ) -> Stateful<Div> {
@@ -731,10 +762,9 @@ where
                 })
                 .collect();
 
-        let keycaps: Vec<AnyElement> = item
-            .keycaps()
-            .into_iter()
-            .map(|part| Kbd::new(part).into_any_element())
+        let keycaps: Vec<AnyElement> = keycaps
+            .iter()
+            .map(|part| Kbd::new(part.clone()).into_any_element())
             .collect();
 
         let wash = tint.opacity(PaletteMetrics::SELECTED_ALPHA);
@@ -797,6 +827,44 @@ where
                 )
             })
             .children(keycaps)
+    }
+
+    /// Resolves the keycaps of the items the window shows that are not cached
+    /// yet.
+    fn cache_keycaps(&mut self, palette_indices: &[usize]) {
+        let revision = H::keymap_revision();
+
+        if revision != self.keycap_revision {
+            self.keycap_revision = revision;
+            self.keycap_cache = vec![None; self.items.len()];
+        }
+
+        let pending: Vec<(usize, &T)> = palette_indices
+            .iter()
+            .filter_map(|&palette_idx| {
+                let cached = self.keycap_cache.get(palette_idx)?;
+
+                if cached.is_some() {
+                    return None;
+                }
+
+                Some((palette_idx, self.items.get(palette_idx)?))
+            })
+            .collect();
+
+        if pending.is_empty() {
+            return;
+        }
+
+        let items: Vec<&T> = pending.iter().map(|&(_, item)| item).collect();
+        let resolved = T::keycaps_batch(&items);
+        let indices: Vec<usize> = pending.iter().map(|&(index, _)| index).collect();
+
+        for (palette_idx, keycaps) in indices.into_iter().zip(resolved) {
+            if let Some(slot) = self.keycap_cache.get_mut(palette_idx) {
+                *slot = Some(keycaps);
+            }
+        }
     }
 
     fn render_search_row(&self, cx: &App) -> Div {
@@ -1060,9 +1128,31 @@ mod tests {
             }
         }
 
+        fn keycaps(&self) -> Vec<gpui::SharedString> {
+            if self.name == "Rebound" {
+                REBOUND_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+            }
+
+            if self.name == "Counted" {
+                KEYCAP_RESOLUTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            Vec::new()
+        }
+
         fn select(&self, new_tab: bool) -> (TestKind, bool) {
             (self.kind, new_tab)
         }
+    }
+
+    /// How many times the palette asked the item named `Counted` for its keycaps.
+    static KEYCAP_RESOLUTIONS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    thread_local! {
+        /// The keymap revision the test host reports.
+        static KEYMAP_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static REBOUND_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// The test palette's closed event, as a product would own one.
@@ -1086,6 +1176,10 @@ mod tests {
 
         fn key_label(_command: KeymapCommand) -> Option<gpui::SharedString> {
             None
+        }
+
+        fn keymap_revision() -> u64 {
+            KEYMAP_REVISION.with(std::cell::Cell::get)
         }
 
         fn attach_run_command(
@@ -1309,6 +1403,79 @@ mod tests {
         assert_eq!(container_bounds(window), resting);
     }
 
+    /// Resolving keycaps reads the keymap, so a row asks once per opening and
+    /// every later frame reuses the answer.
+    #[gpui::test]
+    fn keycaps_are_resolved_once_per_opening_not_once_per_frame(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update(gpui_component::init);
+        let (palette, window) = cx.add_window_view(CommandPalette::<TestItem, TestHost>::new);
+        window.run_until_parked();
+        KEYCAP_RESOLUTIONS.store(0, Ordering::SeqCst);
+
+        window.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_with_items(vec![TestItem::command("Counted")], window, cx);
+            });
+        });
+        window.run_until_parked();
+
+        for _ in 0..3 {
+            window.update(|_, cx| palette.update(cx, |_, cx| cx.notify()));
+            window.run_until_parked();
+        }
+
+        assert_eq!(KEYCAP_RESOLUTIONS.load(Ordering::SeqCst), 1);
+
+        window.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_with_items(vec![TestItem::command("Counted")], window, cx);
+            });
+        });
+        window.run_until_parked();
+
+        assert_eq!(
+            KEYCAP_RESOLUTIONS.load(Ordering::SeqCst),
+            2,
+            "a new opening resolves again, so a rebinding shows"
+        );
+    }
+
+    /// A rebinding made while the palette is open shows on the next frame:
+    /// the cached keycaps are dropped when the host's keymap revision moves,
+    /// and kept while it does not.
+    #[gpui::test]
+    fn keycaps_are_resolved_again_when_the_keymap_changes_while_open(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update(gpui_component::init);
+        let (palette, window) = cx.add_window_view(CommandPalette::<TestItem, TestHost>::new);
+        window.run_until_parked();
+
+        window.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_with_items(vec![TestItem::command("Rebound")], window, cx);
+            });
+        });
+        window.run_until_parked();
+        REBOUND_RESOLUTIONS.with(|count| count.set(0));
+        // The opening above resolved with the revision it saw; rebinding now
+        // happens while the palette stays open.
+        KEYMAP_REVISION.with(|revision| revision.set(revision.get() + 1));
+
+        for _ in 0..3 {
+            window.update(|_, cx| palette.update(cx, |_, cx| cx.notify()));
+            window.run_until_parked();
+        }
+
+        assert_eq!(
+            REBOUND_RESOLUTIONS.with(std::cell::Cell::get),
+            1,
+            "a changed keymap resolves once more, then the answer is reused"
+        );
+    }
+
     /// A host view standing in for the workspace: it renders the palette
     /// and records the selections it emits.
     struct Host {
@@ -1376,6 +1543,11 @@ mod tests {
             let palette = palette.read(cx);
             assert_eq!(owner(palette), 2, "spliced");
             assert_eq!(palette.items().len(), 3);
+            assert_eq!(
+                palette.keycap_cache,
+                vec![None; 3],
+                "keycaps cached for the old positions are dropped"
+            );
             assert_eq!(
                 palette.filtered.len(),
                 2,

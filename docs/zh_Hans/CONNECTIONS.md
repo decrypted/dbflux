@@ -16,13 +16,15 @@
 
 ## 选择驱动
 
-连接管理器会显示一个驱动选择器。可用驱动取决于二进制构建时启用的 feature；标准构建包含 SQLite、PostgreSQL、MySQL/MariaDB、Microsoft SQL Server、Amazon Redshift、ClickHouse、TursoDB、DuckDB、MongoDB、DynamoDB、Redis、InfluxDB、CloudWatch Logs、Amazon S3 和 AWS Secrets。选择器按类别对驱动分组：关系型、文档、键值、时间序列和日志、对象存储、密钥存储。外部注册的 RPC 驱动在配置后也会出现在这里（参见 `docs/RPC_SERVICES_CONFIG.md`）。
+连接管理器会显示一个驱动选择器。可用驱动取决于二进制构建时启用的 feature；标准构建包含 SQLite、PostgreSQL、MySQL/MariaDB、Microsoft SQL Server、Amazon Redshift、ClickHouse、Trino、Presto、TursoDB、DuckDB、MongoDB、DynamoDB、Redis、InfluxDB、CloudWatch Logs、Amazon S3 和 AWS Secrets。选择器按类别对驱动分组：关系型、文档、键值、时间序列和日志、对象存储、密钥存储。外部注册的 RPC 驱动在配置后也会出现在这里（参见 `docs/RPC_SERVICES_CONFIG.md`）。
 
 使用 `/` 筛选驱动列表，`j`/`k`（或方向键）移动，`Enter` 确认选择。
 
 每个驱动都有自己的连接表单。表单是动态的：只显示该驱动真正需要的字段。以文件为基础的驱动（如 SQLite）使用文件路径表单。大多数关系型驱动也接受单个连接字符串，参见[表单模式与直接填写 URI](#表单模式与直接填写-uri)。
 
 主选项卡末尾的 **安全** 部分包含 **只读** 开关。开启后，DBFlux 会阻止在该连接上通过数据网格、可视化查询构建器和模式对比进行的更改，拒绝查询编辑器中会更改数据或模式的语句，并拒绝高于 `read` 类别的 MCP 调用（参见[只读连接](MCP_AI_INTEGRATION.md#只读连接)）。读取语句仍会执行。在应用中，开启该设置会立即作用于已打开的连接，关闭则在重新连接后生效。MCP 会在下一次调用时采用任一方向的更改。编辑器根据文本对语句分类，因此在 `SELECT` 中调用有副作用的函数（如 PostgreSQL 的 `setval`）仍会执行：数据库中的只读凭据仍是更强的边界。
+
+主选项卡还有一个 **环境** 选择器（开发、预发布、生产、**无** 或自定义环境）和一个默认为 **使用环境规则** 的 **安全规则** 行。环境的规则决定 DBFlux 在执行会更改数据的语句之前做什么，连接规则只能让它更严格。参见[环境与安全规则](ENVIRONMENTS.md)。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/connections/driver-picker-dark.webp">
@@ -64,6 +66,8 @@
 
 如果连接尝试失败，错误会以提示消息显示，并且该连接行会保留一个红色错误图标。将指针悬停在图标上即可查看错误。在该行的上下文菜单中选择 **重试**，或在该行上按 `Enter`，即可重新连接。当新的尝试开始、连接成功或你编辑该连接时，该标记会被清除。
 
+要了解哪个步骤失败以及原因，请在该行的上下文菜单（**诊断…**）或错误提示消息中运行 **诊断**。参见[连接诊断](CONNECTION_DIAGNOSTICS.md)。
+
 ## 在查询执行时断开连接
 
 断开一个仍有查询在执行的连接时会先询问：**取消查询** 会停止查询并保持连接，**继续等待** 两者都不动，**仍然断开** 会取消查询并断开连接。`Enter` 选择 **取消查询**，`Escape` 选择 **继续等待**。任何连接上有查询在执行时关闭 DBFlux 窗口，会列出这些连接并提出同样的问题，其中 **仍然断开** 换成 **仍然退出**。
@@ -97,6 +101,24 @@ SSH 隧道有两种用法：
 **SSH 配置主机**下拉框会列出 `~/.ssh/config` 中定义的每个 `Host`，并显示各自解析出的用户名、主机名和端口。选择后保存的是别名而不是解析结果，因此之后修改 SSH 配置会在下一次连接时生效，无需改动该配置。选中别名期间，**主机**、**端口**和**用户名**字段不再显示任何内容并被禁用——别名就是目标；密钥路径留空时会采用该主机指定的 `IdentityFile`，若未指定则回退到 SSH agent 或默认密钥。`Include`、`Match` 以及 `IdentityFile` 中的 `%h`、`%r`、`%d` 标记都按 OpenSSH 的方式解析。
 
 配置中需要 `ProxyJump` 或 `ProxyCommand` 的主机会被列出并标记：DBFlux 无法连接它，连接会带着该原因失败，而不会直接连接跳板机。主机密钥仍按 DBFlux 数据目录中的自有存储校验，而不是你的 `~/.ssh/known_hosts`，因此即使你多年来一直从终端访问某台主机，首次连接时仍会要求确认其密钥。
+
+### 已记录的主机密钥
+
+隧道只会连接 DBFlux 已固定其密钥的主机。**Settings → SSH 隧道 → 已记录的主机密钥**
+按主机、再按端口列出此桌面信任的所有密钥，总数显示在标题中（`· 1,284`）。
+
+- **搜索** — 列表上方的输入框保留 `host:port` 或 SHA256 指纹包含所输入内容的密钥，
+  不区分大小写；输入 `bastion.example.com:22` 会按原样匹配该主机和端口。筛选期间，
+  标题显示为 `· 3 / 1,284`。按 **Esc** 或 **清除筛选** 可清空。
+- **长列表** — 列表有自己的滚动区域，会随窗口增高，并且只绘制可见的行，因此数千个
+  密钥与寥寥几个一样流畅。
+- **键盘** — **↑ ↓** 移动，**PgUp PgDn** 翻页跳转，**Enter** 移除光标所在的密钥，
+  在搜索框中按 **↓** 进入列表。
+- **来自密钥变更警告** — 在 Connection Manager 的密钥变更横幅上点击 **Open Settings**，
+  会打开已按该主机和端口筛选的此列表。移除其密钥后筛选会自动清除，重新显示完整
+  列表，你可以再次测试隧道以比较新的指纹。
+
+移除密钥后，下次连接会拒绝该主机，直到你再次信任它。
 
 ### SSH 密钥保存在哪里
 
@@ -134,6 +156,28 @@ SSH 隧道有两种用法：
 
 > DBFlux 会从你的 `~/.aws/config` 实时同步 AWS 配置文件，这些条目显示为**只读**：你可以在这里选择，但不能编辑；如需修改，请直接编辑 AWS 配置文件。
 
+### 使用 IAM 连接 Amazon RDS 上的 PostgreSQL
+
+在支持 PostgreSQL 和 AWS 的构建中，选择 **Main → Authentication → AWS RDS IAM**。输入真实的 RDS 端点、数据库端口、数据库名称和已启用 IAM 认证的数据库用户名，密码留空。在 **Access** 中选择用于签名的 AWS SSO 或共享凭据配置文件。直连且未选择配置文件时，AWS SDK 使用默认凭据链。
+
+对于私有端点，请在 **Access** 中选择 **AWS SSM**，将远程端口设为数据库端口。SSM 访问配置文件负责建立隧道，默认也用于签署令牌。如果单独选择数据库认证配置文件或在 URI 中设置 `awsProfile`，则使用指定的配置文件签名。DBFlux 连接本地转发端口，使用真实的 RDS 端点签名并验证 TLS 主机名。IAM 始终要求验证 TLS。如需指定 RDS CA 证书包，请选择 **verify-full** 并填写根证书路径。SDK 会为每个新连接生成令牌。建立 SSM 隧道仍需 AWS CLI 和 Session Manager 插件。
+
+也可以使用以下 URI。选择 DBFlux 认证配置文件时请省略 `awsProfile`。可选参数 `awsRegion` 指定数据库所在的区域。未指定时，DBFlux 依次从标准 RDS 主机名、所选认证配置文件的区域设置和 AWS SDK 区域链确定签名区域。
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
+### 通过 AWS IAM 连接 MongoDB Atlas
+
+在支持 MongoDB 和 AWS 的构建中，选择 **Connection URI** 和 **Direct** 访问方式。在 **Access** 中选择 AWS SSO 或共享凭据配置文件，留空则使用 AWS SDK 的默认凭据链。用户名和密码均留空。驱动程序在每次身份验证时获取当前凭据。
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+SRV 连接默认使用经过验证的 TLS。使用 `mongodb://` 种子列表时，请加上 `tls=true`。保持 URI 模式以保留认证机制和读取偏好。MongoDB IAM 不支持 SSH、代理或 SSM 访问。
+
 ### 创建 AWS SSO 配置文件
 
 表单由提供程序驱动。创建 AWS SSO 配置文件需要填写：
@@ -163,7 +207,7 @@ SSH 隧道有两种用法：
 
 ### 按连接选择认证配置文件
 
-- **直连、SSH 隧道与代理模式** —— 认证配置文件*可选*，显示在该访问方式自身的字段下方。仅在需要解析 AWS 云密钥管理 / AWS 参数存储 / 认证会话字段取值来源时才用到（见下一节）。这些取值来源会在打开隧道或代理之前解析，因此经由堡垒主机的 SSH 隧道同样可以从密钥管理器获取数据库密码。
+- **直连、SSH 隧道与代理模式** —— 认证配置文件*可选*，显示在该访问方式自身的字段下方。可用于登录 MongoDB Atlas、签署 RDS IAM 令牌或解析 AWS 云密钥管理 / AWS 参数存储 / 认证会话字段取值来源（见下一节）。这些取值来源会在打开隧道或代理之前解析，因此经由堡垒主机的 SSH 隧道同样可以从密钥管理器获取数据库密码。
 - **SSM 模式** —— 认证配置文件**必填**。
 - 切换访问方式时，已选择的认证配置文件会保留。
 - 如果任何字段使用了由认证提供程序支持的 AWS 云密钥管理 / AWS 参数存储取值来源，则**必须**指定匹配的认证配置文件，否则连接会在建立之前被拒绝。
@@ -323,7 +367,7 @@ DBFlux 只读取文件。这些工具拥有并解密这些文件；DBFlux 从不
 - URI 模式适用于 **PostgreSQL、MySQL/MariaDB、SQL Server、MongoDB 和 Redis**；SQLite、DynamoDB、CloudWatch 和 InfluxDB 则使用各自基于字段的表单。
 - **开启** URI 模式时，以单个 URI 字段为准，其他字段会被忽略；**关闭**时则使用各个字段。
 - URI 中内嵌的密码会被提取出来单独保存（保存时存入密钥环），不会留在 URI 文本里。
-- 通过 SSH/代理/SSM 隧道连接时，即使你填写的是 URI，DBFlux 也始终使用基于字段的配置（重写为 `127.0.0.1:<本地端口>`）。
+- 使用 SSH、代理或 SSM 隧道时，DBFlux 通常将连接字段改写为本地转发地址。通过 SSM 使用 RDS IAM 时，DBFlux 保留 URI 或字段中的原始端点，用于签名和 TLS 验证，仅在建立套接字连接时使用本地端口。
 
 ---
 
@@ -342,5 +386,7 @@ DBFlux 只读取文件。这些工具拥有并解密这些文件；DBFlux 从不
 
 - [快速开始](GETTING_STARTED.md) —— 基础的连接、查询与结果查看流程。
 - [设置与 Hooks](SETTINGS.md) —— 管理 SSH、代理、认证配置文件与 Hook。
+- [环境与安全规则](ENVIRONMENTS.md) —— 环境、标签，以及控制更改的规则。
 - [数据与隐私](PRIVACY.md#本机上的数据) —— 凭据和数据的保存位置。
+- [连接诊断](CONNECTION_DIAGNOSTICS.md) —— 逐步说明连接失败原因的报告。
 - [RPC 服务](RPC_SERVICES_CONFIG.md) —— 外部驱动程序与认证提供程序。

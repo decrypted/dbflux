@@ -1,3 +1,4 @@
+use super::ssh_test::HostKeyAction;
 use crate::settings::SettingsSectionId;
 use crate::ssh_shared::SshAuthSelection;
 use dbflux_app::keymap::{Command, ContextId};
@@ -6,41 +7,13 @@ use dbflux_components::controls::DropdownItem;
 use dbflux_core::FormFieldKind;
 use gpui::*;
 
+use super::diagnostics;
+use super::environment::step_environment_chip;
 use super::{
     AccessTabMode, ActiveTab, ConnectionManagerWindow, DismissEvent, DriverFocus, EditState,
     FormFocus, MainExtraStop, TestStatus, View,
 };
-
-/// The environment chips of the Main tab, in display order; `None` is the
-/// chip that clears the environment.
-pub(super) const ENVIRONMENT_CHIPS: [Option<dbflux_core::ConnectionEnvironment>; 4] = [
-    Some(dbflux_core::ConnectionEnvironment::Production),
-    Some(dbflux_core::ConnectionEnvironment::Staging),
-    Some(dbflux_core::ConnectionEnvironment::Development),
-    None,
-];
-
-/// Index of the chip showing `environment`.
-pub(super) fn environment_chip_index(
-    environment: Option<dbflux_core::ConnectionEnvironment>,
-) -> usize {
-    ENVIRONMENT_CHIPS
-        .iter()
-        .position(|chip| *chip == environment)
-        .unwrap_or(ENVIRONMENT_CHIPS.len() - 1)
-}
-
-/// The chip the roving cursor lands on after one step left or right from
-/// `index`, wrapping at both ends.
-pub(super) fn step_environment_chip(index: usize, forward: bool) -> usize {
-    let count = ENVIRONMENT_CHIPS.len();
-
-    if forward {
-        (index + 1) % count
-    } else {
-        (index + count - 1) % count
-    }
-}
+use dbflux_core::DiagnosticStep;
 
 fn next_active_tab(current: ActiveTab, has_access_tab: bool) -> ActiveTab {
     match current {
@@ -48,7 +21,8 @@ fn next_active_tab(current: ActiveTab, has_access_tab: bool) -> ActiveTab {
         ActiveTab::Main => ActiveTab::Settings,
         ActiveTab::Access => ActiveTab::Settings,
         ActiveTab::Settings => ActiveTab::Mcp,
-        ActiveTab::Mcp => ActiveTab::Main,
+        ActiveTab::Mcp => ActiveTab::Diagnostics,
+        ActiveTab::Diagnostics => ActiveTab::Main,
     }
 }
 
@@ -83,11 +57,12 @@ fn step_choice(values: &[String], current: &str, forward: bool) -> Option<String
 
 fn prev_active_tab(current: ActiveTab, has_access_tab: bool) -> ActiveTab {
     match current {
-        ActiveTab::Main => ActiveTab::Mcp,
+        ActiveTab::Main => ActiveTab::Diagnostics,
         ActiveTab::Access => ActiveTab::Main,
         ActiveTab::Settings if has_access_tab => ActiveTab::Access,
         ActiveTab::Settings => ActiveTab::Main,
         ActiveTab::Mcp => ActiveTab::Settings,
+        ActiveTab::Diagnostics => ActiveTab::Mcp,
     }
 }
 
@@ -98,6 +73,9 @@ pub(super) struct SshNavState {
     pub(super) has_selected_tunnel: bool,
     pub(super) auth_method: SshAuthSelection,
     pub(super) can_save_tunnel: bool,
+    /// The action of the host-key banner under Test SSH, when one shows: a
+    /// ring stop between the test row and the Test connection button.
+    pub(super) host_key_action: Option<HostKeyAction>,
 }
 
 impl SshNavState {
@@ -114,7 +92,13 @@ impl SshNavState {
             has_selected_tunnel,
             auth_method,
             can_save_tunnel,
+            host_key_action: None,
         }
+    }
+
+    pub(super) fn with_host_key_action(mut self, action: Option<HostKeyAction>) -> Self {
+        self.host_key_action = action;
+        self
     }
 }
 
@@ -186,7 +170,8 @@ impl FormFocus {
         if state.uses_file_form {
             return match self {
                 Name => Environment,
-                Environment => Database,
+                Environment => SafetyRule,
+                SafetyRule => Database,
                 Database | FileBrowse => TestConnection,
                 TestConnection => Save,
                 Save => Name,
@@ -197,7 +182,8 @@ impl FormFocus {
         if state.has_uri_option && state.uri_mode_active {
             return match self {
                 Name => Environment,
-                Environment => UseUri,
+                Environment => SafetyRule,
+                SafetyRule => UseUri,
                 UseUri => HostValueSource,
                 HostValueSource | Host | Port => PasswordValueSource,
                 DatabaseValueSource | Database | UserValueSource | User => PasswordValueSource,
@@ -211,7 +197,8 @@ impl FormFocus {
         if state.has_uri_option {
             return match self {
                 Name => Environment,
-                Environment => UseUri,
+                Environment => SafetyRule,
+                SafetyRule => UseUri,
                 UseUri => HostValueSource,
                 HostValueSource | Host | Port => DatabaseValueSource,
                 DatabaseValueSource | Database => UserValueSource,
@@ -225,7 +212,8 @@ impl FormFocus {
 
         match self {
             Name => Environment,
-            Environment => HostValueSource,
+            Environment => SafetyRule,
+            SafetyRule => HostValueSource,
             HostValueSource | Host | Port => DatabaseValueSource,
             DatabaseValueSource | Database => UserValueSource,
             UserValueSource | User => PasswordValueSource,
@@ -243,7 +231,8 @@ impl FormFocus {
             return match self {
                 Name => Save,
                 Environment => Name,
-                Database | FileBrowse => Environment,
+                SafetyRule => Environment,
+                Database | FileBrowse => SafetyRule,
                 TestConnection => Database,
                 Save => TestConnection,
                 _ => Save,
@@ -254,7 +243,8 @@ impl FormFocus {
             return match self {
                 Name => Save,
                 Environment => Name,
-                UseUri => Environment,
+                SafetyRule => Environment,
+                UseUri => SafetyRule,
                 HostValueSource | Host | Port => UseUri,
                 DatabaseValueSource | Database | UserValueSource | User => HostValueSource,
                 PasswordValueSource | Password | PasswordToggle | PasswordSave => HostValueSource,
@@ -268,7 +258,8 @@ impl FormFocus {
             return match self {
                 Name => Save,
                 Environment => Name,
-                UseUri => Environment,
+                SafetyRule => Environment,
+                UseUri => SafetyRule,
                 HostValueSource | Host | Port => UseUri,
                 DatabaseValueSource | Database => HostValueSource,
                 UserValueSource | User => DatabaseValueSource,
@@ -282,7 +273,8 @@ impl FormFocus {
         match self {
             Name => Save,
             Environment => Name,
-            HostValueSource | Host | Port => Environment,
+            SafetyRule => Environment,
+            HostValueSource | Host | Port => SafetyRule,
             DatabaseValueSource | Database => HostValueSource,
             UserValueSource | User => DatabaseValueSource,
             PasswordValueSource | Password | PasswordToggle | PasswordSave => UserValueSource,
@@ -366,6 +358,16 @@ impl FormFocus {
         }
     }
 
+    /// The stop below the Test SSH row (and Save as tunnel): the host-key
+    /// banner's action while one shows, else Test connection.
+    fn below_ssh_test_row(state: SshNavState) -> Self {
+        match state.host_key_action {
+            Some(HostKeyAction::Trust) => FormFocus::SshTrustHost,
+            Some(HostKeyAction::OpenSettings) => FormFocus::SshOpenHostKeys,
+            None => FormFocus::TestConnection,
+        }
+    }
+
     // === SSH Tab: Vertical Navigation (j/k) ===
 
     pub(super) fn down_ssh(self, state: SshNavState) -> Self {
@@ -392,7 +394,8 @@ impl FormFocus {
                 }
                 SshTunnelSelector | SshTunnelClear => SshEditInSettings,
                 SshEditInSettings => TestSsh,
-                TestSsh => TestConnection,
+                TestSsh => Self::below_ssh_test_row(state),
+                SshTrustHost | SshOpenHostKeys => TestConnection,
                 TestConnection => Save,
                 Save => Name,
                 _ => Name,
@@ -429,10 +432,11 @@ impl FormFocus {
                     if state.can_save_tunnel {
                         SaveAsTunnel
                     } else {
-                        TestConnection
+                        Self::below_ssh_test_row(state)
                     }
                 }
-                SaveAsTunnel => TestConnection,
+                SaveAsTunnel => Self::below_ssh_test_row(state),
+                SshTrustHost | SshOpenHostKeys => TestConnection,
                 TestConnection => Save,
                 Save => Name,
                 _ => Name,
@@ -465,7 +469,11 @@ impl FormFocus {
                     }
                 }
                 TestSsh => SshEditInSettings,
-                TestConnection => TestSsh,
+                SshTrustHost | SshOpenHostKeys => TestSsh,
+                TestConnection => match state.host_key_action {
+                    Some(_) => Self::below_ssh_test_row(state),
+                    None => TestSsh,
+                },
                 Save => TestConnection,
                 _ => Save,
             }
@@ -498,8 +506,17 @@ impl FormFocus {
                         SshPassword
                     }
                 }
-                TestConnection => {
+                SshTrustHost | SshOpenHostKeys => {
                     if state.can_save_tunnel {
+                        SaveAsTunnel
+                    } else {
+                        TestSsh
+                    }
+                }
+                TestConnection => {
+                    if state.host_key_action.is_some() {
+                        Self::below_ssh_test_row(state)
+                    } else if state.can_save_tunnel {
                         SaveAsTunnel
                     } else {
                         TestSsh
@@ -1129,6 +1146,12 @@ impl ConnectionManagerWindow {
             (_, command) => command,
         };
 
+        if self.form.safety_rule_dropdown.read(cx).is_open()
+            && self.handle_dropdown_command(&self.form.safety_rule_dropdown.clone(), command, cx)
+        {
+            return true;
+        }
+
         if self.access.proxy_dropdown.read(cx).is_open()
             && self.handle_proxy_dropdown_command(command, cx)
         {
@@ -1539,8 +1562,10 @@ impl ConnectionManagerWindow {
             }
             Command::FocusLeft | Command::FocusRight if on_environment_row => {
                 let forward = command == Command::FocusRight;
+                let count = self.environment_chips(cx).len();
                 self.form.environment_cursor = Some(step_environment_chip(
-                    self.environment_cursor_index(),
+                    count,
+                    self.environment_cursor_index(cx),
                     forward,
                 ));
                 cx.notify();
@@ -1597,24 +1622,7 @@ impl ConnectionManagerWindow {
     ) -> bool {
         match self.form_focus {
             FormFocus::UseUri => {
-                let use_uri = self
-                    .form
-                    .checkbox_states
-                    .get("use_uri")
-                    .copied()
-                    .unwrap_or(false);
-
-                if use_uri != forward {
-                    self.form
-                        .checkbox_states
-                        .insert("use_uri".to_string(), forward);
-
-                    if forward {
-                        self.sync_fields_to_uri(window, cx);
-                    } else {
-                        self.sync_uri_to_fields(window, cx);
-                    }
-                }
+                self.set_uri_mode(forward, window, cx);
                 true
             }
             FormFocus::MainExtra(index) => self.step_main_extra_choice(index, forward),
@@ -1748,6 +1756,7 @@ impl ConnectionManagerWindow {
             self.access.ssh_auth_method,
             can_save_tunnel,
         )
+        .with_host_key_action(self.ssh_host_key_action(cx))
     }
 
     pub(super) fn proxy_nav_state(&self, cx: &Context<Self>) -> ProxyNavState {
@@ -1828,7 +1837,7 @@ impl ConnectionManagerWindow {
                     next_focus = SsmAuthManage;
                 }
             }
-            ActiveTab::Settings | ActiveTab::Mcp => {}
+            ActiveTab::Settings | ActiveTab::Mcp | ActiveTab::Diagnostics => {}
         }
 
         if next_focus == CopyTestError && self.test_status != TestStatus::Failed {
@@ -1843,7 +1852,7 @@ impl ConnectionManagerWindow {
         false
     }
 
-    fn focus_scroll_index(&self) -> usize {
+    pub(super) fn focus_scroll_index(&self) -> usize {
         use FormFocus::*;
         match self.active_tab {
             ActiveTab::Main => match self.form_focus {
@@ -1886,7 +1895,9 @@ impl ConnectionManagerWindow {
                         SshKeyPath | SshKeyBrowse | SshPassphrase | SshSaveSecret | SshPassword => {
                             4 + tunnel_offset
                         }
-                        TestSsh | SaveAsTunnel => 5 + tunnel_offset,
+                        TestSsh | SaveAsTunnel | SshTrustHost | SshOpenHostKeys => {
+                            5 + tunnel_offset
+                        }
                         SsmAuthProfile | SsmAuthManage | SsmAuthLogin | SsmAuthRefresh => {
                             self.auth_profile.optional_section_index
                         }
@@ -1920,10 +1931,17 @@ impl ConnectionManagerWindow {
                 _ => 0,
             },
             ActiveTab::Mcp => 0,
+            // Children are the summary, then one block per report group, in
+            // the order `render_diagnostics_tab` pushes them. Only
+            // Go to Authentication sits inside the report.
+            ActiveTab::Diagnostics => match self.form_focus {
+                DiagGoToAuth => diagnostics::group_scroll_index(DiagnosticStep::Authentication),
+                _ => 0,
+            },
         }
     }
 
-    fn scroll_to_focused(&mut self) {
+    pub(super) fn scroll_to_focused(&mut self) {
         let index = self.focus_scroll_index();
         self.form_scroll_handle.scroll_to_item(index);
     }
@@ -2080,21 +2098,35 @@ impl ConnectionManagerWindow {
         }
     }
 
-    /// Left and Right along Test connection, the Copy button of a failed
-    /// test and Save. Returns whether the cursor was on that row with the
-    /// Copy button shown.
+    /// Left and Right along the footer row: Test connection, the Copy button
+    /// of a failed test, Diagnose and Save. Returns whether the cursor was on
+    /// that row and moved along it.
     fn step_test_row(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
         use FormFocus::*;
 
-        if self.test_status != TestStatus::Failed {
-            return false;
-        }
+        let copy_shown = self.test_status == TestStatus::Failed;
+        let row: Vec<FormFocus> = [
+            Some(TestConnection),
+            copy_shown.then_some(CopyTestError),
+            Some(Diagnose),
+            Some(Save),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
 
-        let next = match (self.form_focus, forward) {
-            (TestConnection, true) | (Save, false) => CopyTestError,
-            (CopyTestError, true) => Save,
-            (CopyTestError, false) => TestConnection,
-            _ => return false,
+        let Some(index) = row.iter().position(|stop| *stop == self.form_focus) else {
+            return false;
+        };
+
+        let next = if forward {
+            row.get(index + 1)
+        } else {
+            index.checked_sub(1).and_then(|previous| row.get(previous))
+        };
+
+        let Some(next) = next.copied() else {
+            return false;
         };
 
         self.form_focus = next;
@@ -2102,10 +2134,22 @@ impl ConnectionManagerWindow {
         true
     }
 
-    pub(super) fn focus_down(&mut self, cx: &mut Context<Self>) {
-        if self.form_focus == FormFocus::CopyTestError {
+    /// Up and Down leave the footer's side stops for Test connection, the
+    /// stop the per-tab rings know. Diagnose stays a stop of its own tab's ring.
+    fn leave_footer_side_stop(&mut self) {
+        let side_stop = match self.form_focus {
+            FormFocus::CopyTestError => true,
+            FormFocus::Diagnose => self.active_tab != ActiveTab::Diagnostics,
+            _ => false,
+        };
+
+        if side_stop {
             self.form_focus = FormFocus::TestConnection;
         }
+    }
+
+    pub(super) fn focus_down(&mut self, cx: &mut Context<Self>) {
+        self.leave_footer_side_stop();
 
         self.form_focus = match self.active_tab {
             ActiveTab::Main => self.form_focus.down_main(self.main_nav_state(cx)),
@@ -2118,6 +2162,7 @@ impl ConnectionManagerWindow {
                 .form_focus
                 .down_settings(self.settings_driver_field_count()),
             ActiveTab::Mcp => self.step_mcp_stop(true, cx),
+            ActiveTab::Diagnostics => self.step_diagnostics_stop(true),
         };
         self.normalize_focus_for_state(cx);
         self.scroll_to_focused();
@@ -2125,9 +2170,7 @@ impl ConnectionManagerWindow {
     }
 
     fn focus_up(&mut self, cx: &mut Context<Self>) {
-        if self.form_focus == FormFocus::CopyTestError {
-            self.form_focus = FormFocus::TestConnection;
-        }
+        self.leave_footer_side_stop();
 
         self.form_focus = match self.active_tab {
             ActiveTab::Main => self.form_focus.up_main(self.main_nav_state(cx)),
@@ -2140,18 +2183,22 @@ impl ConnectionManagerWindow {
                 .form_focus
                 .up_settings(self.settings_driver_field_count()),
             ActiveTab::Mcp => self.step_mcp_stop(false, cx),
+            ActiveTab::Diagnostics => self.step_diagnostics_stop(false),
         };
         self.normalize_focus_for_state(cx);
         self.scroll_to_focused();
         cx.notify();
     }
 
-    /// Chip under the environment row's roving cursor: the one moved to with
-    /// the arrow keys, or the selected one.
-    pub(super) fn environment_cursor_index(&self) -> usize {
-        self.form
-            .environment_cursor
-            .unwrap_or_else(|| environment_chip_index(self.form.environment))
+    /// Index of the chip under the environment row's roving cursor: the one
+    /// moved to with the arrow keys, or the selected one.
+    pub(super) fn environment_cursor_index(&self, cx: &App) -> usize {
+        self.form.environment_cursor.unwrap_or_else(|| {
+            super::environment::environment_chip_index(
+                &self.environment_chips(cx),
+                self.selected_environment_chip(),
+            )
+        })
     }
 
     fn focus_left(&mut self, cx: &mut Context<Self>) {
@@ -2166,7 +2213,9 @@ impl ConnectionManagerWindow {
                 self.ssh_nav_state(cx),
                 self.proxy_nav_state(cx),
             ),
-            ActiveTab::Settings | ActiveTab::Mcp => self.form_focus.left_settings(),
+            ActiveTab::Settings | ActiveTab::Mcp | ActiveTab::Diagnostics => {
+                self.form_focus.left_settings()
+            }
         };
 
         if self.active_tab == ActiveTab::Access
@@ -2193,7 +2242,9 @@ impl ConnectionManagerWindow {
                 self.ssh_nav_state(cx),
                 self.proxy_nav_state(cx),
             ),
-            ActiveTab::Settings | ActiveTab::Mcp => self.form_focus.right_settings(),
+            ActiveTab::Settings | ActiveTab::Mcp | ActiveTab::Diagnostics => {
+                self.form_focus.right_settings()
+            }
         };
 
         if self.active_tab == ActiveTab::Access
@@ -2211,21 +2262,38 @@ impl ConnectionManagerWindow {
     fn next_tab(&mut self, cx: &mut Context<Self>) {
         let has_access_tab = !self.uses_file_form();
 
-        self.active_tab = next_active_tab(self.active_tab, has_access_tab);
-
-        self.form_focus = self.initial_focus_for_tab(cx);
-
-        self.scroll_to_focused();
-        cx.notify();
+        self.enter_tab(next_active_tab(self.active_tab, has_access_tab), cx);
     }
 
     fn prev_tab(&mut self, cx: &mut Context<Self>) {
         let has_access_tab = !self.uses_file_form();
 
-        self.active_tab = prev_active_tab(self.active_tab, has_access_tab);
+        self.enter_tab(prev_active_tab(self.active_tab, has_access_tab), cx);
+    }
 
+    /// A click on a tab trigger leaves edit mode first, even on the active
+    /// tab, as keyboard tab switching does; otherwise commands keep going to
+    /// the editing handler.
+    pub(super) fn click_tab(
+        &mut self,
+        tab: ActiveTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.exit_edit_mode(window, cx);
+        self.enter_tab(tab, cx);
+    }
+
+    /// Shows `tab` with the cursor on its first stop, so Enter never targets
+    /// a control of the tab that was left. Keyboard tab switching and a click
+    /// on a tab trigger both come here.
+    pub(super) fn enter_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+
+        self.active_tab = tab;
         self.form_focus = self.initial_focus_for_tab(cx);
-
         self.scroll_to_focused();
         cx.notify();
     }
@@ -2235,7 +2303,7 @@ impl ConnectionManagerWindow {
             ActiveTab::Main => FormFocus::Name,
             ActiveTab::Access => FormFocus::AccessMethod,
             ActiveTab::Settings => FormFocus::SettingsRefreshPolicy,
-            ActiveTab::Mcp => FormFocus::Name,
+            ActiveTab::Mcp | ActiveTab::Diagnostics => FormFocus::Name,
         }
     }
 
@@ -2443,16 +2511,18 @@ impl ConnectionManagerWindow {
                 self.browse_ssh_key(window, cx);
             }
 
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "`ENVIRONMENT_CHIPS` is a four-element array and \
-                          `environment_cursor_index()` is either the wrapped \
-                          `step_environment_chip` result or a `position()` hit \
-                          over the same array, both below its length"
-            )]
             FormFocus::Environment => {
-                self.form.environment = ENVIRONMENT_CHIPS[self.environment_cursor_index()];
-                self.form.environment_cursor = None;
+                let chips = self.environment_chips(cx);
+
+                if let Some(chip) = chips.get(self.environment_cursor_index(cx)).copied() {
+                    self.select_environment_chip(chip);
+                }
+            }
+
+            FormFocus::SafetyRule => {
+                self.form.safety_rule_dropdown.update(cx, |dropdown, cx| {
+                    dropdown.open(cx);
+                });
             }
 
             FormFocus::UseUri => {
@@ -2462,16 +2532,7 @@ impl ConnectionManagerWindow {
                     .get("use_uri")
                     .copied()
                     .unwrap_or(false);
-                let new_value = !current;
-                self.form
-                    .checkbox_states
-                    .insert("use_uri".to_string(), new_value);
-
-                if new_value {
-                    self.sync_fields_to_uri(window, cx);
-                } else {
-                    self.sync_uri_to_fields(window, cx);
-                }
+                self.set_uri_mode(!current, window, cx);
             }
             FormFocus::PasswordSave => {
                 if self
@@ -2559,6 +2620,12 @@ impl ConnectionManagerWindow {
             }
             FormFocus::SaveAsTunnel => {
                 self.save_current_ssh_as_tunnel(cx);
+            }
+            FormFocus::SshTrustHost => {
+                self.trust_ssh_host_key(cx);
+            }
+            FormFocus::SshOpenHostKeys => {
+                self.open_ssh_host_keys_settings(cx);
             }
 
             FormFocus::SettingsRefreshPolicy => {
@@ -2661,6 +2728,13 @@ impl ConnectionManagerWindow {
                     cx.write_to_clipboard(ClipboardItem::new_string(error));
                 }
             }
+            focus @ (FormFocus::Diagnose
+            | FormFocus::DiagStop
+            | FormFocus::DiagCopy
+            | FormFocus::DiagRunAgain
+            | FormFocus::DiagGoToAuth) => {
+                self.activate_diagnostics_stop(focus, window, cx);
+            }
             FormFocus::Save => {
                 self.save_profile(window, cx);
             }
@@ -2691,7 +2765,7 @@ impl ConnectionManagerWindow {
                             .get(&field.id)
                             .copied()
                             .unwrap_or(false);
-                        self.form.checkbox_states.insert(field.id.clone(), !checked);
+                        self.set_driver_checkbox(&field.id, !checked, window, cx);
                     }
                     FormFieldKind::Select { .. } => {
                         self.step_main_extra_choice(index, true);
@@ -2841,35 +2915,10 @@ impl ConnectionManagerWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccessTabMode, ActiveTab, ENVIRONMENT_CHIPS, FormFocus, MainNavState, ProxyNavState,
-        SshNavState, environment_chip_index, next_active_tab, prev_active_tab,
-        step_environment_chip,
+        AccessTabMode, ActiveTab, FormFocus, MainNavState, ProxyNavState, SshNavState,
+        next_active_tab, prev_active_tab,
     };
     use crate::ssh_shared::SshAuthSelection;
-    use dbflux_core::ConnectionEnvironment;
-
-    #[test]
-    fn environment_cursor_starts_on_the_selected_chip() {
-        assert_eq!(
-            environment_chip_index(Some(ConnectionEnvironment::Production)),
-            0
-        );
-        assert_eq!(
-            environment_chip_index(Some(ConnectionEnvironment::Development)),
-            2
-        );
-        assert_eq!(environment_chip_index(None), 3);
-    }
-
-    #[test]
-    fn environment_cursor_roves_both_ways_and_wraps() {
-        let last = ENVIRONMENT_CHIPS.len() - 1;
-
-        assert_eq!(step_environment_chip(0, true), 1);
-        assert_eq!(step_environment_chip(1, false), 0);
-        assert_eq!(step_environment_chip(last, true), 0);
-        assert_eq!(step_environment_chip(0, false), last);
-    }
 
     fn ssh_disabled() -> SshNavState {
         SshNavState::new(false, false, false, SshAuthSelection::PrivateKey, false)
@@ -2914,6 +2963,9 @@ mod tests {
         assert_eq!(focus, FormFocus::Environment);
 
         focus = focus.down_main(state);
+        assert_eq!(focus, FormFocus::SafetyRule);
+
+        focus = focus.down_main(state);
         assert_eq!(focus, FormFocus::UseUri);
 
         focus = focus.down_main(state);
@@ -2930,6 +2982,42 @@ mod tests {
 
         focus = focus.down_main(state);
         assert_eq!(focus, FormFocus::TestConnection);
+    }
+
+    /// The safety rule row sits right under the environment row on every
+    /// Main tab shape, both ways.
+    #[test]
+    fn the_safety_rule_row_follows_the_environment_row() {
+        let server = main_state(false, false, true, true);
+        let file = MainNavState {
+            uses_file_form: true,
+            ..server
+        };
+
+        assert_eq!(
+            FormFocus::Environment.down_main(server),
+            FormFocus::SafetyRule
+        );
+        assert_eq!(
+            FormFocus::SafetyRule.down_main(server),
+            FormFocus::HostValueSource
+        );
+        assert_eq!(
+            FormFocus::HostValueSource.up_main(server),
+            FormFocus::SafetyRule
+        );
+        assert_eq!(
+            FormFocus::SafetyRule.up_main(server),
+            FormFocus::Environment
+        );
+
+        assert_eq!(
+            FormFocus::Environment.down_main(file),
+            FormFocus::SafetyRule
+        );
+        assert_eq!(FormFocus::SafetyRule.down_main(file), FormFocus::Database);
+        assert_eq!(FormFocus::Database.up_main(file), FormFocus::SafetyRule);
+        assert_eq!(FormFocus::SafetyRule.up_main(file), FormFocus::Environment);
     }
 
     /// The extra stops sit between the named fields and Test connection,
@@ -2978,6 +3066,9 @@ mod tests {
         let mut focus = FormFocus::Name;
         focus = focus.down_main(state);
         assert_eq!(focus, FormFocus::Environment);
+
+        focus = focus.down_main(state);
+        assert_eq!(focus, FormFocus::SafetyRule);
 
         focus = focus.down_main(state);
         assert_eq!(focus, FormFocus::UseUri);
@@ -3556,12 +3647,18 @@ mod tests {
         assert!(matches!(tab, ActiveTab::Mcp));
 
         tab = next_active_tab(tab, true);
+        assert!(matches!(tab, ActiveTab::Diagnostics));
+
+        tab = next_active_tab(tab, true);
         assert!(matches!(tab, ActiveTab::Main));
     }
 
     #[test]
-    fn tab_reverse_cycle_from_main_enters_mcp() {
+    fn tab_reverse_cycle_from_main_enters_diagnostics() {
         let tab = prev_active_tab(ActiveTab::Main, true);
+        assert!(matches!(tab, ActiveTab::Diagnostics));
+
+        let tab = prev_active_tab(tab, true);
         assert!(matches!(tab, ActiveTab::Mcp));
     }
 }

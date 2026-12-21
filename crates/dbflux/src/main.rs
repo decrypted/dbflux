@@ -321,11 +321,23 @@ fn main() {
     }
 }
 
-fn bind_ipc_socket() -> Result<IpcListener, ()> {
-    if send_focus_request().is_ok() {
-        std::process::exit(0);
+/// Hands off to an instance that is already running: focuses it and exits, or
+/// exits when it is running but does not answer. Runs before this process
+/// publishes its own app-control token, because the probe authenticates with
+/// the running instance's token and replacing it would lock clients out of
+/// that instance.
+fn exit_if_instance_running() {
+    match send_focus_request() {
+        Ok(()) => std::process::exit(0),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            eprintln!("A running DBFlux instance did not respond ({error}); not replacing it.");
+            std::process::exit(1);
+        }
+        Err(_) => {}
     }
+}
 
+fn bind_ipc_socket() -> Result<IpcListener, ()> {
     let bind_name = socket_name().map_err(|e| {
         eprintln!("Failed to create socket name: {}", e);
     })?;
@@ -379,6 +391,8 @@ fn run_gui() {
 
     #[cfg(unix)]
     shell_path_import.log();
+
+    exit_if_instance_running();
 
     let auth_token = match init_process_auth_tokens() {
         Ok(token) => token,
@@ -490,7 +504,8 @@ fn run_gui() {
         // AeroSpace, Spaces and Stage Manager.
         platform::apply_main_window_options(&mut main_window_options, 800.0, 600.0);
 
-        let window_result = cx.open_window(main_window_options, |window, cx| {
+        let app_state_for_open = app_state.clone();
+        let window_task = cx.open_window(main_window_options, move |window, cx| {
             let workspace = cx.new(|cx| Workspace::new(app_state.clone(), window, cx));
             workspace.update(cx, |workspace, cx| workspace.start_update_flow(cx));
 
@@ -592,92 +607,107 @@ fn run_gui() {
             cx.new(|cx| Root::new(workspace, window, cx))
         });
 
-        let window_handle = match window_result {
-            Ok(handle) => handle,
-            Err(error) => {
-                log::error!("Failed to open main window: {error:#}");
-                eprintln!(
-                    "DBFlux: failed to open the main window: {error:#}\n\
-                     If this mentions GPU adapters, check that a Vulkan driver works on this \
-                     system, for example with `vulkaninfo --summary`."
-                );
-                shutdown_all_managed_hosts();
-                cx.quit();
-                return;
-            }
-        };
-
-        *MAIN_WINDOW_FOR_SHUTDOWN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(window_handle);
-
-        let app_state_for_close = app_state.clone();
-        window_handle
-            .update(cx, |_root, window, cx| {
-                window.on_window_should_close(cx, move |window, cx| {
-                    // The window is in hand here and out of `App` until this
-                    // callback returns, so this is the one place the geometry
-                    // can be read on the way out.
-                    record_main_window_geometry(window);
-
-                    let already_shutting_down = app_state_for_close.read(cx).is_shutting_down();
-                    if already_shutting_down {
-                        let phase = app_state_for_close.read(cx).shutdown_phase();
-                        if matches!(phase, ShutdownPhase::Complete | ShutdownPhase::Failed) {
-                            return true;
-                        }
-                        return false;
-                    }
-
-                    // A running query, then unsaved changes the quit cannot
-                    // save on its own, ask first; the shutdown then starts
-                    // from the answer that quits instead of from here.
-                    let workspace = WORKSPACE_FOR_SHUTDOWN
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .as_ref()
-                        .and_then(|weak| weak.upgrade());
-
-                    if let Some(workspace) = workspace
-                        && !workspace.update(cx, |workspace, cx| workspace.request_quit(window, cx))
-                    {
-                        return false;
-                    }
-
-                    initiate_graceful_shutdown(&app_state_for_close, cx);
-
-                    false
-                });
-            })
-            .unwrap_or_else(|error| {
-                log::warn!("Failed to install window close handler: {:?}", error);
-            });
-
-        install_shutdown_signal_handlers();
-
-        #[cfg(unix)]
-        {
-            let app_state_for_signal = app_state.clone();
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor().timer(SIGNAL_POLL_INTERVAL).await;
-
-                    if !SHUTDOWN_SIGNAL_RECEIVED.load(Ordering::SeqCst) {
-                        continue;
-                    }
-
-                    info!("Received shutdown signal from terminal");
-
-                    cx.update(|cx| {
-                        initiate_graceful_shutdown(&app_state_for_signal, cx);
-                    });
-
-                    break;
-                }
-            })
-            .detach();
-        }
+        cx.spawn(async move |cx| {
+            let window_result = window_task.await;
+            cx.update(|cx| finish_main_window_open(window_result, &app_state_for_open, cx));
+        })
+        .detach();
     });
+}
+
+/// Completes startup once the main window exists: publishes its handle for
+/// shutdown, installs the close handler and starts the signal poller. A window
+/// that failed to open ends the process.
+fn finish_main_window_open(
+    window_result: gpui::Result<WindowHandle<Root>>,
+    app_state: &Entity<AppStateEntity>,
+    cx: &mut App,
+) {
+    let window_handle = match window_result {
+        Ok(handle) => handle,
+        Err(error) => {
+            log::error!("Failed to open main window: {error:#}");
+            eprintln!(
+                "DBFlux: failed to open the main window: {error:#}\n\
+                 If this mentions GPU adapters, check that a Vulkan driver works on this \
+                 system, for example with `vulkaninfo --summary`."
+            );
+            shutdown_all_managed_hosts();
+            cx.quit();
+            return;
+        }
+    };
+
+    *MAIN_WINDOW_FOR_SHUTDOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(window_handle);
+
+    let app_state_for_close = app_state.clone();
+    window_handle
+        .update(cx, |_root, window, cx| {
+            window.on_window_should_close(cx, move |window, cx| {
+                // The window is in hand here and out of `App` until this
+                // callback returns, so this is the one place the geometry
+                // can be read on the way out.
+                record_main_window_geometry(window);
+
+                let already_shutting_down = app_state_for_close.read(cx).is_shutting_down();
+                if already_shutting_down {
+                    let phase = app_state_for_close.read(cx).shutdown_phase();
+                    if matches!(phase, ShutdownPhase::Complete | ShutdownPhase::Failed) {
+                        return true;
+                    }
+                    return false;
+                }
+
+                // A running query, then unsaved changes the quit cannot
+                // save on its own, ask first; the shutdown then starts
+                // from the answer that quits instead of from here.
+                let workspace = WORKSPACE_FOR_SHUTDOWN
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .and_then(|weak| weak.upgrade());
+
+                if let Some(workspace) = workspace
+                    && !workspace.update(cx, |workspace, cx| workspace.request_quit(window, cx))
+                {
+                    return false;
+                }
+
+                initiate_graceful_shutdown(&app_state_for_close, cx);
+
+                false
+            });
+        })
+        .unwrap_or_else(|error| {
+            log::warn!("Failed to install window close handler: {:?}", error);
+        });
+
+    install_shutdown_signal_handlers();
+
+    #[cfg(unix)]
+    {
+        let app_state_for_signal = app_state.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(SIGNAL_POLL_INTERVAL).await;
+
+                if !SHUTDOWN_SIGNAL_RECEIVED.load(Ordering::SeqCst) {
+                    continue;
+                }
+
+                info!("Received shutdown signal from terminal");
+
+                cx.update(|cx| {
+                    initiate_graceful_shutdown(&app_state_for_signal, cx);
+                });
+
+                break;
+            }
+        })
+        .detach();
+    }
 }
 
 /// Records the geometry of the main window, to be written when it shuts down.

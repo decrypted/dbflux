@@ -144,7 +144,7 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 
 当驱动使 `select_data`、`count_records`、`aggregate_data` 或 `describe_object` 调用失败，且所查询的数据库或 schema 的元数据中没有列出该表或集合时，错误信息会说明在哪里查找了这个名称，并列出最接近的已列出名称。错误信息的措辞是 "is not listed"（未列出），因为该表可能不存在，也可能是该连接无权访问它。如果调用没有传入 `database`，而服务器列出了多个数据库，错误信息还会提示该表可能位于另一个数据库中。对于表（不包括集合），`count_records`、`aggregate_data`，以及在执行前不做检查的引擎上的 `select_data`（见下文），对 `where` 或 `order_by` 中引用的列做同样的处理。提示只包含客户端有权列出的名称：表名需要 `list_tables`，列名需要 `describe_object`，数据库信息需要 `list_databases`。驱动自身的错误文本保留在末尾。只有在驱动使调用失败之后才会执行这项查找，不提供这些元数据的驱动会返回原始错误。
 
-`select_data` 则在会把未知的带引号标识符读成字符串的引擎上，在执行之前检查列：SQLite 和 Turso 就是这样的引擎，拼错的列不会报错，而是返回零行。对于关系型表，以及所有带 `joins` 的调用，`columns`、`where` 或 `order_by` 中未加限定或以所属表限定的每个名称，无论包含什么字符，都会与该表的列元数据进行比较，并且像 SQLite 一样只对 ASCII 字母不区分大小写。未列出的列会被拒绝，错误信息包含同样的提示，并附上 "The query was not run."，查询不会执行。表名和视图名按 ASCII 不区分大小写解析，生成列、虚拟表的隐藏列，以及引擎接受的 `rowid`、`oid` 和 `_rowid_` 都视为已列出。没有 `describe_object` 权限时，拒绝信息不会列出任何其他列名。当驱动没有该表的列元数据时，会跳过检查，调用照常执行；嵌套路径和以其他表限定的名称不做检查，因为引擎会拒绝它们。调用中每个被引用了列的表需要一次列元数据查询。PostgreSQL、MySQL、MariaDB、SQL Server、ClickHouse 和 Redshift 遇到未知列会报错，因此它们的调用不做检查直接执行，失败时附上上文所述的提示。
+`select_data` 则在会把未知的带引号标识符读成字符串的引擎上，在执行之前检查列：SQLite 和 Turso 就是这样的引擎，拼错的列不会报错，而是返回零行。对于关系型表，以及所有带 `joins` 的调用，`columns`、`where` 或 `order_by` 中未加限定或以所属表限定的每个名称，无论包含什么字符，都会与该表的列元数据进行比较，并且像 SQLite 一样只对 ASCII 字母不区分大小写。未列出的列会被拒绝，错误信息包含同样的提示，并附上 "The query was not run."，查询不会执行。表名和视图名按 ASCII 不区分大小写解析，生成列、虚拟表的隐藏列，以及引擎接受的 `rowid`、`oid` 和 `_rowid_` 都视为已列出。没有 `describe_object` 权限时，拒绝信息不会列出任何其他列名。当驱动没有该表的列元数据时，会跳过检查，调用照常执行；嵌套路径和以其他表限定的名称不做检查，因为引擎会拒绝它们。调用中每个被引用了列的表需要一次列元数据查询。PostgreSQL、MySQL、MariaDB、SQL Server、ClickHouse、Trino、Presto 和 Redshift 遇到未知列会报错，因此它们的调用不做检查直接执行，失败时附上上文所述的提示。
 
 驱动为该表声明的伪列（例如 SQLite 的 `rowid`、MySQL 的 `_rowid`，或 PostgreSQL 的 `ctid` 和 `xmin`）视为已列出，且不会出现在建议中。不带 `joins` 的调用若在 `columns` 中引用伪列，会像 join 一样以生成的 SELECT 执行，从而返回该值：PostgreSQL 将 `ctid` 返回为 `(0,1)` 这样的文本，其他系统列返回为整数。这个 SELECT 接受的输入比普通调用少：`where` 只接受 join 所接受的运算符，名称只能是简单的 ASCII 标识符，每列只能出现一次，排序方向只能是 `asc` 或 `desc`。在执行前不做检查的引擎上，只有当 `columns` 中的某项不在调用读取的行中时，才会用一次列元数据查询来确认它是否为伪列。
 
@@ -213,7 +213,7 @@ MCP 客户端永远不能批准或驳回：无论策略如何设置，`approve_e
 | MongoDB | MongoDB 没有只读会话，因此由 DBFlux 按操作强制：每个操作在发送前分类，高于脚本类别（`read` 或 `metadata`）的会被拒绝，包括 `runCommand`、`adminCommand` 以及包含 `$out` 或 `$merge` 阶段的 `aggregate`。变更流和 DBFlux 无法识别的操作也会被拒绝 |
 | Redis | Redis 没有只读会话，因此 DBFlux 在发送脚本的那一条命令之前，用服务器在 `COMMAND INFO` 中为它报告的标志进行检查。只有当服务器将其标记为 `readonly`（或命令为 `PING`、`ECHO`、`TIME`、`INFO`），且没有报告任何表示副作用的标志（如 `write`、`admin`、`blocking`、`pubsub` 或 `may_replicate`）时，命令才会运行。带子命令的命令（如 `CONFIG` 或 `OBJECT`）按子命令判断，这需要 Redis 7 或更高版本。事务、`SELECT`、订阅、所有脚本命令（`EVAL`、`EVALSHA`、`FCALL` 及其 `_RO` 形式）、`PFCOUNT`、模块命令、服务器无法描述的命令，以及计数为负的 `SRANDMEMBER`、`HRANDFIELD` 或 `ZRANDMEMBER` 都会被拒绝。这保护的是数据，而不是可用性：`KEYS *` 等开销较大的读取仍会运行，并且 DBFlux 不设置 Redis 读取超时 |
 
-SQL Server、Turso、外部 IPC 驱动程序、DynamoDB、CloudWatch 和 InfluxDB 无法强制只读，Redis Cluster 连接以及无法响应 `COMMAND INFO` 的 Redis 服务器也不能。在这些连接上，以及在会话中已有未结束事务的任何连接上，脚本按 `write` 进行治理：适用策略对 `write` 的决定（Allow、Ask 或 Deny），审计记录为 `write`。
+SQL Server、Turso、Trino、Presto、外部 IPC 驱动程序、DynamoDB、CloudWatch 和 InfluxDB 无法强制只读，Redis Cluster 连接以及无法响应 `COMMAND INFO` 的 Redis 服务器也不能。在这些连接上，以及在会话中已有未结束事务的任何连接上，脚本按 `write` 进行治理：适用策略对 `write` 的决定（Allow、Ask 或 Deny），审计记录为 `write`。
 
 在 SQL Server 和 InfluxDB 上，类别来自对文本的词法读取，无法判断时一律拒绝。在 SQL Server 上，批处理只有在是单条 `SELECT` 或 `WITH` 语句、且在注释、字符串和带引号的名称之外没有其他语句关键字、`INTO` 子句或带副作用的函数时才是 `read`，因为 T-SQL 的语句之间不需要 `;`，并且在未知的首个单词失败后会继续执行批处理的其余部分：`EXPLAIN`、`DESC`、`DESCRIBE` 和 `SHOW` 不是 T-SQL，会被评为高于 `read`。在 InfluxDB 上，`SELECT ... INTO`、`;` 之后的写入或破坏性语句（之后的读取仍是读取；由最危险的一条决定）、任何写法的 Flux `to()`、`host:` 参数，以及不在纯包短名单内的 Flux import，都会被评为高于 `read`。该检查不是解析器：它看不到被调用的过程做了什么，也会拒绝无害的文本，例如与语句关键字同名的列。数据库角色仍然是边界。
 
@@ -236,6 +236,19 @@ SQL Server、Turso、外部 IPC 驱动程序、DynamoDB、CloudWatch 和 InfluxD
 如上文所述，在无法强制只读的驱动上，`execute_script` 会把读取脚本按 `write` 处理，因此在使用这类驱动的只读连接上它也会被拒绝。`select_data`、`count_records` 和其他读取工具仍会执行。
 
 MCP 服务器在每次调用时都会从 `dbflux.db` 读取该设置，因此在 GUI 中所做的更改无需重启服务器即可在下一次调用时生效。如果服务器无法读取该文件，则会将该连接视为只读。
+
+### 环境安全规则
+
+连接的环境可以带有安全规则，连接也可以添加更严格的自有规则（参见[环境与安全规则](ENVIRONMENTS.md)）。服务器在每次调用时检查它，位置紧接在只读检查之后、策略之前。读取和元数据调用不受影响。对于高于 `read` 类别的调用：
+
+| 规则 | 调用的结果 |
+|------|------------|
+| **只读**，或针对 `destructive`、`admin`、`admin_destructive` 调用的 **阻止破坏性操作** | 以错误码 `environment_rule_refused` 被拒绝。 |
+| **要求输入确认** | 以错误码 `environment_requires_typed_confirmation` 被拒绝：MCP 客户端无法输入确认。 |
+| **要求审批** | 即使策略允许该调用，也会被强制进入上文的审批流程。只有在有人批准、且智能体重复同一调用后才会执行。 |
+| **仅警告** | 允许。警告会记录在审计事件中。 |
+
+环境规则从不放宽角色或策略：被策略拒绝的调用仍然被拒绝。每次拒绝都是结果为 `failure` 的 `mcp_authorize` 审计事件；被强制的审批和警告会在 `details_json` 中连同环境一起记录 `environment_decision`（`require_approval` 或 `warn`）。与 **只读** 一样，该规则在每次调用时从 `dbflux.db` 读取，因此更改会在下一次调用时生效。审批只对该调用及其参数有效。审批保存在 `dbflux.db` 中，重启后仍然有效；审批在调用进入队列 24 小时后过期，而当 `dbflux.db` 无法打开时，队列会退回到内存，其中的审批会随进程关闭而丢失。
 
 ### 取消工具调用
 
@@ -439,6 +452,11 @@ if !outcome.allowed {
 
 - 该连接的配置文件开启了 **只读**（连接管理器 → 主选项卡 → 安全）。无论策略如何，该连接上只执行 `metadata` 和 `read` 调用。
 - 关闭该设置即可重新允许写入。下一次调用就会看到该更改。
+
+### 请求因环境规则被拒绝
+
+- 错误码为 `environment_rule_refused` 或 `environment_requires_typed_confirmation`。连接的环境（或连接自身的安全规则）是 **只读**、阻止破坏性操作，或要求输入确认。
+- 在 **设置 → 环境** 或连接管理器中更改规则。下一次调用就会看到该更改。参见上文的环境安全规则。
 
 ### 被策略拒绝
 

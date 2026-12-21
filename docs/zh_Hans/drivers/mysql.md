@@ -17,15 +17,21 @@
 - 以 MySQL 存储的精确小数展示 `DECIMAL` 取值。
 - 支持身份认证、SSH 隧道，以及 URI/手动两种连接模式。
 - TLS 支持五种原生 SSL 模式（`DISABLED`、`PREFERRED`、`REQUIRED`、`VERIFY_CA`、`VERIFY_IDENTITY`）：`VERIFY_CA` 会校验证书链但跳过主机名校验，`VERIFY_IDENTITY` 则两者都校验。自定义根 CA 会在校验模式下取代系统信任库；客户端证书 + 私钥可启用双向 TLS。使用 `rustls`/`aws-lc-rs` 后端。
+- SSL 模式在读取配置文件时只规范化一次：去掉首尾空白并转为大写，因此手工编辑的 `preferred`、`verify_ca` 或 `Verify_Identity` 会被读作规范模式。这改变了手工编辑的非规范写法在桌面端的行为。以前只识别完全大写的写法，其他写法都会落入未知模式分支，该分支使用 TLS 连接、接受无效证书且从不回退到明文。现在小写的 `preferred` 在服务器不提供 TLS 时会回退到明文，而以前它会失败而不是不使用 TLS 连接；小写的 `disabled` 不使用 TLS 连接，而以前会使用 TLS；小写的 `verify_ca` 和 `verify_identity` 会校验证书链（`verify_identity` 还校验主机名），而以前会接受无效证书；小写的 `required` 不变。保留规范化是因为它对校验模式而言是更安全的解读，而 Connection Manager 写入的是大写写法，所以只有手工编辑的配置文件受影响。
+- 严格出站 TLS（C1'，无头/守护进程）：连接设置中带有 `egress_tls = "true"` 的配置文件只能以 `VERIFY_IDENTITY` 连接；其他所有模式 —— 包括接受无效证书的模式（`PREFERRED`、`REQUIRED`、未知值）、`DISABLED` 和 `VERIFY_CA` —— 都会在任何连接尝试之前被拒绝，错误信息会指明模式和主机，表单路径和隧道路径均如此。通过基于监听器的 SSH 隧道（桌面端的隧道）时，即使是 `VERIFY_IDENTITY` 也会被拒绝，并返回指明数据库主机的类型化错误，因为客户端校验的会是隧道的回环监听器而不是数据库主机（见“限制”）；在那里只有堡垒机回环例外可以连接。在提供的流之上（下一条），`VERIFY_IDENTITY` 会被接受，因为它校验的是真实主机。URI 配置文件被直接拒绝，因为在此驱动程序中 mysql URI 无法携带 TLS 设置。唯一的例外是堡垒机回环：设置了 `egress_tunnel_loopback = "true"` 且数据库目标是堡垒机自身回环（`127.0.0.1`、`::1` 或 `localhost`）的 SSH 隧道配置文件会沿用其配置的模式，因为 SSH 通道之后不再有未加密的网络跳。这些标志是布尔值：`true` 或 `false`（不区分大小写），任何其他值都会拒绝连接，错误信息会指明键和值（以前手工编辑成其他写法的配置文件会悄悄保持非严格模式，现在在桌面端同样会被拒绝）。`ssh_host_key_pin = "SHA256:<指纹>"` 可选地固定堡垒机的主机密钥：SSH 隧道只连接出示完全相同密钥的堡垒机（带有匹配指纹的未知主机会作为显式决定被记录，其他任何密钥都会被拒绝），格式错误的指纹会拒绝连接并指明键名，未设置时由已记录的主机密钥决定，与桌面端一致。这些键以 `STRICT_EGRESS_TLS_SETTING`、`TUNNEL_LOOPBACK_EXCEPTION_SETTING` 和 `SSH_HOST_KEY_PIN_SETTING` 重新导出；桌面连接表单从不设置它们，因此不带这些键的配置文件保持桌面默认值。
+- 提供流传输（`DriverCapabilities::PROVIDED_STREAM`、`DbDriver::connect_with_transport`）：驱动持有的每个会话（目录会话、查询会话，以及发送 `KILL QUERY` 的会话）都会向连接的 `StreamDialer` 请求一个连到真实主机和端口的流，因此无头守护进程无需任何本地监听器即可通过代理或 SSH 隧道访问数据库。会话选项仍然指明真实主机，所以 `VERIFY_IDENTITY` 针对数据库而不是中间一跳校验证书，严格出站也因此在这里接受它。`PREFERRED` 仍然只在 TLS 协商本身失败时才回退到明文。无头守护进程会从 MySQL 和 MariaDB 配置文件中移除 `egress_tunnel_loopback`，因此堡垒机回环例外在那里永远不会生效。MySQL 与 MariaDB 共用这一支持。
 - 通过专用的取消路径（`KILL QUERY` 流程）支持查询取消。
 - 包含面向 CRUD、索引、外键与表 DDL 操作的 SQL/代码生成。
 - 例程发现：从 `information_schema.ROUTINES` 列出存储过程与用户自定义函数，包含参数类型与返回类型提示（仅函数）。
 - 例程定义：通过 `SHOW CREATE FUNCTION`/`SHOW CREATE PROCEDURE` 获取完整的 `CREATE FUNCTION` 或 `CREATE PROCEDURE` 主体（只读；在查看器中定义不可编辑，也不可执行）。
 - 多语句脚本（若干以 `;` 分隔的语句）会被切分并逐条执行，每条都走预编译路径，每个语句返回一个结果集。服务端拒绝预编译的语句（例如 MySQL 上的 `START TRANSACTION` 或 `BEGIN`）会改走文本协议执行。显式行数限制在脚本及服务端结果集之间总共最多保留 N 行；即使 N 为零，也会标记实际被省略的行。后续写入操作仍会执行完成，错误会继续传递。
 - 数据传输引擎：原生的多行 `INSERT` 批量装载（`BULK_INSERT`）、依据源表列生成的驱动程序原生 `CREATE TABLE` DDL、`TRUNCATE TABLE` 支持，以及用于外键安全迁移的参照完整性开关（`SET FOREIGN_KEY_CHECKS`）。MySQL 与 MariaDB 共享这套能力。
+- 声明的表：当表编辑器提供完整的创建元数据（自增列、主键顺序、无阻碍项）时，由于该表尚不存在，`CREATE TABLE` 将依据声明的列生成（`AUTO_INCREMENT`，类型与默认值校验并指明列名），而不是使用 `SHOW CREATE TABLE`。没有元数据时，“Generate SQL”、架构比较和传输仍然通过 `SHOW CREATE TABLE` 复制实际定义。
 - 行插入和更新接受单元格中的 SQL 表达式（`NOW()`、`UUID()`、`DEFAULT`），按原样写入，而不是作为带引号的字面量。
 - 以 `dbflux/<version>` 发送 `program_name` 连接属性，可在 `performance_schema.session_connect_attrs` 中看到。
 - 写入权限探测：连接后，会检查 `@@read_only`/`@@super_read_only` 以及 `SHOW GRANTS` 中当前用户，以识别只读副本，或缺少 `INSERT`/`UPDATE`/`DELETE` 授权的角色；当服务器本来就会拒绝写入时，会把解析出的变更策略收紧为只读（无副作用；MariaDB 没有 `@@super_read_only`，此时回退为只检查 `@@read_only`）。
+- 通过 schema diff 重命名列：`ALTER TABLE ... RENAME COLUMN ... TO ...`（`CodeGenerator::generate_rename_column`），归类为 `Admin`。需要 MySQL 8.0+ 或 MariaDB 10.5.2+。
+- 通过 schema diff 变更约束：添加或删除主键、唯一约束和检查约束（`CodeGenerator::generate_add_primary_key`、`generate_drop_primary_key`、`generate_add_unique`、`generate_drop_unique`、`generate_add_check`、`generate_drop_check`），并与外键的添加和删除并列。被修改的外键或约束会以先 drop 再 add 的方式应用。`DROP PRIMARY KEY` 不带名称；唯一约束使用 `DROP INDEX` 删除。检查约束在添加时需要 MySQL 8.0.16+，删除时（`DROP CONSTRAINT`）需要 8.0.19+，或使用 MariaDB 10.2.1+；更旧的服务器会返回其自身的错误。唯一约束的底层索引只会作为约束上报一次。
 
 ### 实例指标
 
@@ -55,6 +61,13 @@
 
 ## 限制
 
+- 通过基于监听器的 SSH 隧道（桌面端的隧道，会把回环地址交给客户端）的严格出站 TLS 会被拒绝，而不是被削弱：MySQL 客户端从它拨打的地址推导 TLS 服务器名称，且 `mysql` crate 的 `SslOpts` 不提供服务器名称覆盖，因此在那里 `VERIFY_IDENTITY` 校验的会是隧道的回环监听器（`127.0.0.1`），而不是配置文件的数据库主机名。除非适用堡垒机回环例外，严格出站会在打开隧道之前以指明主机的类型化错误拒绝这一组合。这里没有服务器名称缝接；提供流传输通过让客户端连接到通往真实主机的流来避免这一需求，无头守护进程使用的正是这条路径（见“功能”）。早期构建接受监听器组合并校验回环监听器。
+- 在提供的流之上，URI 连接配置文件会被拒绝（在此驱动程序中 mysql URI 无法携带 TLS 设置；请把配置文件复制为主机、端口和 ssl 模式字段），仍然指明 SSH 隧道的配置文件也会被拒绝：调用方须先把这一跳从配置文件中去掉。HTTPS 代理以及要求 NTLM 或 Negotiate 认证的代理会被代理拨号器拒绝，因为驱动收到的流只是一个普通的已连接套接字。
+- 严格出站 TLS 仍然作用于经代理重定向的配置文件，但主机名身份会丢失：`redirect_to_tunnel`
+ （dbflux_core）在保留配置文件连接设置的同时，将其主机和端口覆盖为重定向目标，因此严格门禁仍会运行并拒绝
+ 较弱的模式 —— 但 `VERIFY_IDENTITY` 随后校验的是重定向所拨打的地址（`127.0.0.1`），而不是配置文件原来的
+ 数据库主机名，因此服务器证书必须覆盖该地址。严格出站 TLS 对直连、SSH 隧道和重定向连接一视同仁；只有
+ 原主机名的身份校验在重定向中丢失。
 - 携带表达式单元格的插入，或由服务器生成 `AUTO_INCREMENT` id 的插入，会成功但不返回已存储的行：驱动无法确定写入的是哪一行，因此在重新加载之前，网格不会显示服务器端的值。
 - 显式语句超时和有界实例指标/检查器请求会在执行前被拒绝；无界请求保持兼容。保留行数上限不限制字节数、服务端工作量、引擎内存分配或运行时间。未验证托管 MariaDB。
 - 仅支持 SQL 的驱动程序；不提供文档型或键值 API。

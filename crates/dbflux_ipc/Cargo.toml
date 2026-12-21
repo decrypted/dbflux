@@ -24,10 +24,31 @@ dbflux_storage.workspace = true
 uuid.workspace = true
 serde_json.workspace = true
 secrecy = "0.10"
+# The operator protocol's wire secrets are held in `Zeroizing` buffers from
+# the parse to the seal (C11); `secrecy`'s own serde support stays off so no
+# `SecretString` can serialize out by accident.
+zeroize = { version = "1.8", features = ["derive"] }
 async-trait = { workspace = true }
 log.workspace = true
+# `SO_TYPE`/`SO_ACCEPTCONN` of an adopted descriptor and the process uid have no
+# `std` API. The workspace's `libc` is already in this crate's dependency tree
+# through `dbflux_core`; declaring it here is the direct dependency the safety
+# comments name (advisory A1 of the T2 verify).
+libc = "0.2"
 
 [dev-dependencies]
+# The metadata of every built-in driver must survive the operator channel; the
+# round-trip test reads each driver's own constant.
+dbflux_driver_postgres.workspace = true
+dbflux_driver_mysql.workspace = true
+dbflux_driver_sqlite.workspace = true
+dbflux_driver_mongodb.workspace = true
+dbflux_driver_redis.workspace = true
+dbflux_driver_mssql.workspace = true
+dbflux_driver_clickhouse.workspace = true
+dbflux_driver_dynamodb.workspace = true
+dbflux_driver_s3.workspace = true
+chrono.workspace = true
 futures = "0.3"
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 

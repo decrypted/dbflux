@@ -159,6 +159,18 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
         ("key-hints-delay", KeyboardPath::Command(Command::Execute)),
         ("key-hints-order.*", KeyboardPath::Command(Command::Execute)),
         ("key-hints-scope.*", KeyboardPath::Command(Command::Execute)),
+        // Environments: Enter opens a rule or tone dropdown, Left and Right
+        // step the add form's tone, D deletes the custom environment under
+        // the cursor and Enter on Add environment adds it.
+        ("env-rule-*", KeyboardPath::Command(Command::Execute)),
+        ("env-tone-*", KeyboardPath::Command(Command::Execute)),
+        ("env-new-rule.*", KeyboardPath::Command(Command::Execute)),
+        (
+            "env-new-tone-*",
+            KeyboardPath::Command(Command::ColumnRight),
+        ),
+        ("env-delete-*", KeyboardPath::Command(Command::Delete)),
+        ("env-add", KeyboardPath::Command(Command::Execute)),
         // Drivers: the driver list moves with J and K.
         (
             "settings-driver-*",
@@ -265,6 +277,32 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
         ("browse-ssh-key", KeyboardPath::Command(Command::Execute)),
         ("ssh-save-secret", KeyboardPath::Command(Command::Execute)),
         ("test-ssh-tunnel", KeyboardPath::Command(Command::Execute)),
+        // The unknown-host banner's trust action: a stop of the SSH form
+        // ring, worked with Enter or Space.
+        (
+            "trust-ssh-host-key",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        // The recorded-host-keys rows: J and K walk the ring, D removes the
+        // key under the cursor (as the Environments page's D does).
+        (
+            "ssh-host-key-remove-*",
+            KeyboardPath::Command(Command::Delete),
+        ),
+        // Clearing the recorded-host-keys filter: Escape clears a query
+        // typed in the search field or left on a row, wherever the ring is.
+        (
+            "ssh-host-keys-clear-filter",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "ssh-host-keys-arrival-clear",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "ssh-host-keys-no-match-clear",
+            KeyboardPath::Command(Command::Cancel),
+        ),
         (
             "toggle-ssh-passphrase",
             KeyboardPath::Command(Command::Execute),
@@ -363,6 +401,8 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
             "cm-environment-*",
             KeyboardPath::Command(Command::FocusRight),
         ),
+        // The safety rule dropdown opens with Enter on its ring stop.
+        ("cm-safety-rule.*", KeyboardPath::Command(Command::Execute)),
         (
             "segmented-ssl-mode-*",
             KeyboardPath::Command(Command::FocusRight),
@@ -376,6 +416,7 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::Execute),
         ),
         ("cm-read-only", KeyboardPath::Command(Command::Execute)),
+        ("rds_iam", KeyboardPath::Command(Command::Execute)),
         (
             "segmented-enter-as-*",
             KeyboardPath::Command(Command::FocusRight),
@@ -388,6 +429,14 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
         ("save-password", KeyboardPath::Command(Command::Execute)),
         ("toggle-password", KeyboardPath::Command(Command::Execute)),
         ("test-connection", KeyboardPath::Command(Command::Execute)),
+        ("conn-diagnose", KeyboardPath::Command(Command::Execute)),
+        ("diag-stop", KeyboardPath::Command(Command::Execute)),
+        (
+            "diag-copy-markdown",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        ("diag-run-again", KeyboardPath::Command(Command::Execute)),
+        ("diag-go-to-auth", KeyboardPath::Command(Command::Execute)),
         (
             "access-method-dropdown.*",
             KeyboardPath::Command(Command::Execute),
@@ -450,6 +499,14 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
         ),
         ("save-ssh-password", KeyboardPath::Command(Command::Execute)),
         ("test-ssh", KeyboardPath::Command(Command::Execute)),
+        (
+            "trust-ssh-host-key",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "open-ssh-host-keys",
+            KeyboardPath::Command(Command::Execute),
+        ),
         ("clear-proxy", KeyboardPath::Command(Command::Execute)),
         (
             "proxy-edit-in-settings",

@@ -527,6 +527,7 @@ fn write_profile_rows(
         environment_rule_override: profile
             .environment_rule_override
             .map(|rule| rule.as_str().to_string()),
+        connect_on_startup: profile.connect_on_startup,
     };
 
     repo.upsert(&dto)?;
@@ -2193,6 +2194,7 @@ fn load_profile(
             .map(dbflux_core::EnvironmentRule::from_stored),
         navigator_view: dbflux_core::NavigatorView::from_storage_str(&dto.navigator_view),
         show_all_databases: dto.show_all_databases,
+        connect_on_startup: dto.connect_on_startup,
     }))
 }
 
@@ -3234,6 +3236,29 @@ mod tests {
             reloaded.value_refs.get("user"),
             Some(dbflux_core::ValueRef::Env { key }) if key == "DB_USER"
         ));
+    }
+
+    #[test]
+    fn profile_connect_on_startup_round_trips_and_defaults_to_off() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+
+        let mut eager = ConnectionProfile::new("eager", DbConfig::default_postgres());
+        eager.connect_on_startup = true;
+        let manual = ConnectionProfile::new("manual", DbConfig::default_postgres());
+
+        save_profiles(&runtime, &[eager.clone(), manual.clone()])
+            .expect("save profiles with connect-on-startup flag");
+
+        let loaded = load_config(&runtime).expect("load configuration").profiles;
+        let find = |id| {
+            loaded
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .expect("reloaded profile")
+        };
+
+        assert!(find(eager.id).connect_on_startup);
+        assert!(!find(manual.id).connect_on_startup);
     }
 
     #[test]

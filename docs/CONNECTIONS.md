@@ -40,7 +40,7 @@ the fields that driver actually needs. File-backed drivers such as SQLite use a
 file-path form. Most relational drivers also accept a single connection string;
 see [Form mode vs. direct URI](#form-mode-vs-direct-uri).
 
-The **Safety** section at the end of the Main tab holds the **Read-only**
+The **Safety** section near the end of the Main tab holds the **Read-only**
 toggle. When it is on, DBFlux blocks changes made from the data grid, the visual
 query builder and schema diff on that connection, refuses query editor
 statements that would change data or schema, and denies MCP calls above the
@@ -56,6 +56,23 @@ Production, **None** or a custom environment) and a **Safety rule** row that
 defaults to **Use environment rule**. The environment's rule decides what
 DBFlux does before a statement that changes data runs, and a connection rule
 only makes it stricter. See [Environments and safety rules](ENVIRONMENTS.md).
+
+The **Startup** section, the last one of the Main tab, holds the **Connect on
+startup** toggle. When it is on, DBFlux connects to that connection in the
+background each time it starts, the same way a click on the connection does:
+SSH tunnels, proxies, hooks and keyring secrets apply, and a failed connect
+shows its usual error. A connection whose password is not saved is not
+connected at startup; it is marked as failed instead, and **Retry** asks for the
+password. The same goes for a connection whose SSH tunnel needs a key passphrase
+that is not saved: **Retry** asks for the passphrase. One notice names every
+connection left out because its password is not saved. The connection's menu in the sidebar (right-click, or the `…` button
+on the row) has the same toggle, with a check mark while it is on.
+
+While **Reopen last connections** (Settings > General > Startup and session) is
+on, that setting alone decides which connections open at startup. The toggle is
+then shown greyed out in both places, with a note naming that setting, and has
+no effect; it keeps its value, which applies again once the setting is turned
+off.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/connections/driver-picker-dark.webp">

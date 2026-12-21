@@ -153,7 +153,8 @@ impl ConnectionProfileRepository {
                        auth_profile_id, proxy_profile_id,
                        ssh_tunnel_profile_id,
                        created_at, updated_at, environment, navigator_view,
-                       show_all_databases, read_only, custom_environment_id, environment_rule_override
+                       show_all_databases, read_only, custom_environment_id, environment_rule_override,
+                       connect_on_startup
                 FROM cfg_connection_profiles
                 ORDER BY name ASC
                 "#,
@@ -188,6 +189,7 @@ impl ConnectionProfileRepository {
                     read_only: row.get::<_, i32>(19)? != 0,
                     custom_environment_id: row.get(20)?,
                     environment_rule_override: row.get(21)?,
+                    connect_on_startup: row.get::<_, i32>(22)? != 0,
                 })
             })
             .map_err(|source| StorageError::Sqlite {
@@ -225,7 +227,8 @@ impl ConnectionProfileRepository {
                        auth_profile_id, proxy_profile_id,
                        ssh_tunnel_profile_id,
                        created_at, updated_at, environment, navigator_view,
-                       show_all_databases, read_only, custom_environment_id, environment_rule_override
+                       show_all_databases, read_only, custom_environment_id, environment_rule_override,
+                       connect_on_startup
                 FROM cfg_connection_profiles
                 WHERE id = ?1
                 "#,
@@ -259,6 +262,7 @@ impl ConnectionProfileRepository {
                 read_only: row.get::<_, i32>(19)? != 0,
                 custom_environment_id: row.get(20)?,
                 environment_rule_override: row.get(21)?,
+                connect_on_startup: row.get::<_, i32>(22)? != 0,
             })
         });
 
@@ -282,10 +286,10 @@ impl ConnectionProfileRepository {
                     save_password, kind, access_kind, access_provider,
                     auth_profile_id, proxy_profile_id,
                     ssh_tunnel_profile_id, environment, navigator_view, show_all_databases,
-                    read_only, custom_environment_id, environment_rule_override, created_at, updated_at
+                    read_only, custom_environment_id, environment_rule_override, connect_on_startup, created_at, updated_at
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                    ?19, ?20,
+                    ?19, ?20, ?21,
                     datetime('now'), datetime('now')
                 )
                 "#,
@@ -310,6 +314,7 @@ impl ConnectionProfileRepository {
                     profile.read_only as i32,
                     profile.custom_environment_id,
                     profile.environment_rule_override,
+                    profile.connect_on_startup as i32,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -347,6 +352,7 @@ impl ConnectionProfileRepository {
                     read_only = ?18,
                     custom_environment_id = ?19,
                     environment_rule_override = ?20,
+                    connect_on_startup = ?21,
                     updated_at = datetime('now')
                 WHERE id = ?1
                 "#,
@@ -371,6 +377,7 @@ impl ConnectionProfileRepository {
                     profile.read_only as i32,
                     profile.custom_environment_id,
                     profile.environment_rule_override,
+                    profile.connect_on_startup as i32,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -397,10 +404,10 @@ impl ConnectionProfileRepository {
                     save_password, kind, access_kind, access_provider,
                     auth_profile_id, proxy_profile_id,
                     ssh_tunnel_profile_id, environment, navigator_view, show_all_databases,
-                    read_only, custom_environment_id, environment_rule_override, created_at, updated_at
+                    read_only, custom_environment_id, environment_rule_override, connect_on_startup, created_at, updated_at
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                    ?19, ?20,
+                    ?19, ?20, ?21,
                     datetime('now'), datetime('now')
                 )
                 ON CONFLICT(id) DO UPDATE SET
@@ -423,6 +430,7 @@ impl ConnectionProfileRepository {
                     read_only = excluded.read_only,
                     custom_environment_id = excluded.custom_environment_id,
                     environment_rule_override = excluded.environment_rule_override,
+                    connect_on_startup = excluded.connect_on_startup,
                     updated_at = datetime('now')
                 "#,
                 params![
@@ -446,6 +454,7 @@ impl ConnectionProfileRepository {
                     profile.read_only as i32,
                     profile.custom_environment_id,
                     profile.environment_rule_override,
+                    profile.connect_on_startup as i32,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -521,6 +530,8 @@ pub struct ConnectionProfileDto {
     /// Profile safety rule id that tightens the environment's rule.
     #[serde(default)]
     pub environment_rule_override: Option<String>,
+    /// Whether the app connects this profile when it starts.
+    pub connect_on_startup: bool,
 }
 
 impl ConnectionProfileDto {
@@ -549,6 +560,7 @@ impl ConnectionProfileDto {
             read_only: false,
             custom_environment_id: None,
             environment_rule_override: None,
+            connect_on_startup: false,
         }
     }
 }
@@ -763,6 +775,48 @@ mod tests {
             Some(custom.as_str())
         );
         assert_eq!(upserted.environment_rule_override, None);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn connect_on_startup_round_trips_through_insert_update_and_upsert() {
+        let path = temp_db("connect_on_startup");
+        let _ = std::fs::remove_file(&path);
+
+        let conn = open_database(&path).expect("should open");
+        MigrationRegistry::new()
+            .run_all(&conn)
+            .expect("migration should run");
+
+        let id = Uuid::new_v4();
+        let mut dto = ConnectionProfileDto::new(id, "Startup".to_string());
+        assert!(
+            !dto.connect_on_startup,
+            "new profiles do not connect on startup"
+        );
+        dto.connect_on_startup = true;
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let repo = ConnectionProfileRepository::new(Arc::new(conn));
+        repo.insert(&dto).expect("should insert");
+
+        let fetched = repo
+            .get(&id.to_string())
+            .expect("should fetch")
+            .expect("should exist");
+        assert!(fetched.connect_on_startup);
+        assert!(!fetched.read_only, "the flag is stored in its own column");
+
+        dto.connect_on_startup = false;
+        repo.update(&dto).expect("should update");
+        assert!(!repo.all().expect("should fetch")[0].connect_on_startup);
+
+        dto.connect_on_startup = true;
+        repo.upsert(&dto).expect("should upsert");
+        assert!(repo.all().expect("should fetch")[0].connect_on_startup);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));

@@ -706,6 +706,10 @@ pub enum ContextMenuAction {
     /// menu was opened on. Gated on `DatabaseCategory::Relational` — never a
     /// driver id; non-relational nodes surface an explicit "unsupported" toast.
     CompareSchema,
+    /// Flip whether the profile connects when DBFlux starts. Carries the
+    /// state the menu showed, so the click sets the opposite of what the user
+    /// saw.
+    ToggleConnectOnStartup(bool),
     /// Run the driver-declared root section item action with this id.
     RootSectionAction(String),
 }
@@ -856,6 +860,7 @@ impl ContextMenuAction {
             Self::ImportTables => Some(AppIcon::Download),
             Self::MigrateTables => Some(AppIcon::ArrowUpDown),
             Self::CompareSchema => Some(AppIcon::Columns),
+            Self::ToggleConnectOnStartup(enabled) => enabled.then_some(AppIcon::Check),
             Self::RootSectionAction(_) => None,
         }
     }
@@ -1253,6 +1258,10 @@ pub struct Sidebar {
     /// Connection password of the attempt waiting for the SSH passphrase, so
     /// the retry does not ask for it again.
     pub(crate) pending_tunnel_auth_password: Option<dbflux_core::secrecy::SecretString>,
+    /// Profiles whose next connect was started by "Connect on startup".
+    /// Nobody asked for those connects, so a tunnel passphrase they turn out
+    /// to need is reported instead of opening the single-profile modal.
+    pub(crate) startup_connects: HashSet<Uuid>,
     /// In-flight metric catalog fetch tasks, keyed by profile_id.
     ///
     /// Dropping the task on collapse abandons the await; the underlying cache fetch
@@ -1664,6 +1673,7 @@ impl Sidebar {
             hovered_item_id: None,
             pending_tunnel_auth_profile_id: None,
             pending_tunnel_auth_password: None,
+            startup_connects: HashSet::new(),
             pending_metric_namespace_fetches: HashMap::new(),
             pending_metric_fetches: HashMap::new(),
             pending_remote_dashboard_fetches: HashMap::new(),

@@ -319,6 +319,7 @@ mod tests {
             read_only: false,
             custom_environment_id: None,
             environment_rule_override: None,
+            connect_on_startup: false,
         })
         .expect("insert connection");
     }

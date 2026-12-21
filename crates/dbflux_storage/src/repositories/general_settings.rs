@@ -59,7 +59,7 @@ impl GeneralSettingsRepository {
                        grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
                        accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
                        key_hints_enabled, key_hints_style, key_hints_delay_ms,
-                       key_hints_order, key_hints_scope, updated_at
+                       key_hints_order, key_hints_scope, grid_pk_sort_desc, updated_at
                 FROM cfg_general_settings WHERE id = 1
                 "#,
             )
@@ -114,7 +114,8 @@ impl GeneralSettingsRepository {
                 key_hints_delay_ms: row.get(41)?,
                 key_hints_order: row.get(42)?,
                 key_hints_scope: row.get(43)?,
-                updated_at: row.get(44)?,
+                grid_pk_sort_desc: row.get(44)?,
+                updated_at: row.get(45)?,
             })
         });
 
@@ -149,8 +150,8 @@ impl GeneralSettingsRepository {
                     grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
                     accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
                     key_hints_enabled, key_hints_style, key_hints_delay_ms,
-                    key_hints_order, key_hints_scope, updated_at
-                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, datetime('now'))
+                    key_hints_order, key_hints_scope, grid_pk_sort_desc, updated_at
+                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     theme = excluded.theme,
                     restore_session_on_startup = excluded.restore_session_on_startup,
@@ -195,6 +196,7 @@ impl GeneralSettingsRepository {
                     key_hints_delay_ms = excluded.key_hints_delay_ms,
                     key_hints_order = excluded.key_hints_order,
                     key_hints_scope = excluded.key_hints_scope,
+                    grid_pk_sort_desc = excluded.grid_pk_sort_desc,
                     updated_at = datetime('now')
                 "#,
                 params![
@@ -241,6 +243,7 @@ impl GeneralSettingsRepository {
                     settings.key_hints_delay_ms,
                     settings.key_hints_order,
                     settings.key_hints_scope,
+                    settings.grid_pk_sort_desc,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -366,6 +369,8 @@ pub struct GeneralSettingsDto {
     /// `"any_pending"`. Unknown values fall back to `"leader_only"` at the
     /// loader layer.
     pub key_hints_scope: String,
+    /// Whether tables open ordered by primary key descending: 1 on, 0 off.
+    pub grid_pk_sort_desc: i32,
     pub updated_at: String,
 }
 
@@ -470,6 +475,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_pk_sort_desc: 0,
             updated_at: String::new(),
         };
 
@@ -543,6 +549,7 @@ mod tests {
                 key_hints_delay_ms: 200,
                 key_hints_order: "keymap".to_string(),
                 key_hints_scope: "leader_only".to_string(),
+                grid_pk_sort_desc: 0,
                 updated_at: String::new(),
             };
 
@@ -636,6 +643,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_pk_sort_desc: 0,
             updated_at: String::new(),
         };
 
@@ -747,6 +755,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_pk_sort_desc: 0,
             updated_at: String::new(),
         };
 
@@ -814,6 +823,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_pk_sort_desc: 0,
             updated_at: String::new(),
         };
 
@@ -913,6 +923,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_pk_sort_desc: 0,
             updated_at: String::new(),
         };
 
@@ -1002,6 +1013,7 @@ mod tests {
             key_hints_delay_ms: 200,
             key_hints_order: "keymap".to_string(),
             key_hints_scope: "leader_only".to_string(),
+            grid_pk_sort_desc: 1,
             updated_at: String::new(),
         };
 
@@ -1009,6 +1021,7 @@ mod tests {
 
         let fetched = repo.get().expect("should get").expect("should exist");
         assert_eq!(fetched.grid_fk_labels, 1);
+        assert_eq!(fetched.grid_pk_sort_desc, 1);
         assert_eq!(fetched.scrollbar_visibility, "while_scrolling");
 
         repo.upsert(&GeneralSettingsDto {

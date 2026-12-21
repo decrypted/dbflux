@@ -490,7 +490,7 @@ fn the_listener_check_sees_the_desktop_tunnel_bind_a_port() {
     let (target_port, _target) = echo_target();
     let known_hosts = sshd.known_hosts();
     let session = crate::flatten_establish_error(crate::establish_session_verified(
-        &sshd.config(),
+        &crate::DialTarget::direct(&sshd.config()),
         crate::SshCredentials::default(),
         |session, host, port| {
             let (key, _) = session.host_key().unwrap();
@@ -589,6 +589,26 @@ fn a_key_the_server_does_not_know_is_refused_and_the_error_never_carries_it() {
         .find(|line| !line.starts_with("-----") && !line.is_empty())
         .unwrap();
     assert!(!message.contains(body), "the key leaked into the error");
+}
+
+#[test]
+fn a_proxy_command_is_refused_before_it_can_run() {
+    let mut target = crate::DialTarget {
+        host: "bastion.example.com".to_string(),
+        port: 22,
+        user: "deploy".to_string(),
+        auth_method: dbflux_core::SshAuthMethod::Password,
+        proxy_command: None,
+    };
+    assert_eq!(
+        super::refuse_proxy_command(target.clone()).unwrap(),
+        target,
+        "a direct target passes unchanged"
+    );
+
+    target.proxy_command = Some("nc bastion.example.com 22".to_string());
+    let message = super::refuse_proxy_command(target).unwrap_err().to_string();
+    assert!(message.contains("ProxyCommand"), "got: {message}");
 }
 
 #[test]

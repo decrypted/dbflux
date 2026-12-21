@@ -34,7 +34,7 @@ use dbflux_tunnel_core::adaptive_sleep;
 use ssh2::Session;
 
 use crate::{
-    SshCredentials, establish_session_verified, establish_session_with_expected_key,
+    DialTarget, SshCredentials, establish_session_verified, establish_session_with_expected_key,
     flatten_establish_error, host_key, resolve_for_dial,
 };
 use bridge::Bridge;
@@ -46,6 +46,17 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long dropping the dialer waits for the session thread before it lets
 /// the thread finish on its own.
 const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// The daemon never runs a `ProxyCommand`: it is a shell command, and this
+/// process holds other connections' credentials.
+fn refuse_proxy_command(target: DialTarget) -> Result<DialTarget, DbError> {
+    if target.proxy_command.is_some() {
+        return Err(DbError::connection_failed(
+            "this connection's SSH config entry uses ProxyCommand, which the DBFlux server does not run",
+        ));
+    }
+    Ok(target)
+}
 
 struct OpenRequest {
     host: String,
@@ -105,7 +116,7 @@ impl SshStreamDialer {
         credentials: SshCredentials<'_>,
         pinned_fingerprint: Option<&str>,
     ) -> Result<Self, DbError> {
-        let resolved = resolve_for_dial(config)?;
+        let resolved = refuse_proxy_command(resolve_for_dial(config)?)?;
         let session = flatten_establish_error(establish_session_with_expected_key(
             &resolved,
             credentials,
@@ -141,7 +152,7 @@ impl SshStreamDialer {
         pinned_fingerprint: Option<&str>,
         known_hosts: &Path,
     ) -> Result<Self, DbError> {
-        let resolved = resolve_for_dial(config)?;
+        let resolved = refuse_proxy_command(resolve_for_dial(config)?)?;
         let session = flatten_establish_error(establish_session_verified(
             &resolved,
             credentials,
@@ -155,7 +166,7 @@ impl SshStreamDialer {
         Self::from_session(session, &resolved)
     }
 
-    fn from_session(session: Session, resolved: &SshTunnelConfig) -> Result<Self, DbError> {
+    fn from_session(session: Session, resolved: &DialTarget) -> Result<Self, DbError> {
         let route = TransportRoute {
             kind: TransportKind::SshTunnel,
             via: format!(

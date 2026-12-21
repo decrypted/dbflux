@@ -270,7 +270,7 @@ pub(crate) fn decode_image(kind: ImageKind, bytes: &[u8]) -> Result<DecodedImage
 
     let mut pixels = image.into_rgba8();
     // gpui uploads sprites as BGRA.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 

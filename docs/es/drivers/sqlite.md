@@ -27,6 +27,7 @@ Base de datos embebida basada en archivos.
   empiece la primera sentencia igual termina la query.
 - Incluye generación de SQL/código para CRUD, índices, reindex, create table, y
   drop table.
+- Una tabla nueva creada mediante el schema diff declara sus foreign keys dentro de `CREATE TABLE` (`CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE`), porque SQLite no puede agregarlas después; las tablas se crean primero la referenciada y un ciclo entre tablas nuevas se rechaza. El texto simple de «Generar SQL → CREATE TABLE» no cambia y no incluye foreign keys.
 - Los scripts multi-sentencia (varias sentencias separadas por `;`) se dividen y
   ejecutan sentencia por sentencia, cada una a través del camino preparado
   tipado, devolviendo un result set por sentencia. (`rusqlite::prepare` solo
@@ -59,6 +60,18 @@ Base de datos embebida basada en archivos.
   relación, índice, condición de acceso). SQLite no reporta costos ni
   estimaciones de filas. Un query con varios statements, o uno vacío, se rechaza
   antes de enviar nada.
+- Renombrado de columna mediante el schema diff: `ALTER TABLE ... RENAME COLUMN
+  ... TO ...` nativo (`CodeGenerator::generate_rename_column`), sin reconstruir
+  la tabla, clasificado como `Admin`. Un renombrado o una columna añadida pueden
+  combinarse con una alteración o eliminación administrada en una misma
+  selección: primero se ejecuta la alteración o eliminación (una columna
+  renombrada se direcciona por su nombre anterior) y después los renombrados y
+  las altas en una transacción nativa. Esa solicitud no es atómica por tabla y
+  la vista previa lo indica: si fallan las altas o los renombrados, el cambio
+  previo de la tabla permanece aplicado. Las altas y los renombrados se validan
+  al planificar (nombres existentes, NOT NULL sin valor por defecto, valores por
+  defecto no constantes), de modo que una solicitud que no puede tener éxito se
+  rechaza completa antes de ejecutar nada.
 
 ## Limitaciones
 
@@ -86,6 +99,11 @@ Base de datos embebida basada en archivos.
 - Un statement timeout solicitado (`QueryRequest::statement_timeout`) no está
   soportado y se rechaza antes de la ejecución. Los queries normales sin tope
   siguen siendo cancelables por la vía de interrupción existente.
+- Las constraints de clave primaria, clave foránea, unique y check no pueden
+  agregarse, eliminarse ni modificarse mediante el schema diff: SQLite no tiene
+  una forma de `ALTER TABLE` para ellas y requerirían reconstruir la tabla. Todo
+  cambio de ese tipo se rechaza con un motivo que nombra a SQLite; las
+  alteraciones administradas de tablas nunca las incluyen.
 - Driver solo SQL; no expone APIs de documentos ni de key-value.
 - El modelo de schema de SQLite no tiene un equivalente de namespace
   multi-schema del lado del servidor.
@@ -120,7 +138,12 @@ nativa `DROP COLUMN` de SQLite cuando la versión de SQLite enlazada la soporta.
 Los drops nativos conservan las reglas de aceptación de SQLite; no están
 limitados por la gramática de reconstrucción. DBFlux sigue verificando
 previamente las dependencias conocidas y SQLite vuelve a validar la solicitud al
-ejecutarse.
+ejecutarse. Un drop se rechaza en la preparación, con el nombre del CHECK, cuando
+un CHECK conservado usa la columna eliminada («SQLite native DROP found known
+dependency: CHECK constraint on main.{table}.{owner} uses selected column
+{column}», o «table CHECK constraint {clause} on main.{table}» si es de tabla).
+Una tabla que la gramática de reconstrucción no puede analizar omite esta
+comprobación, y el CHECK propio de una columna nunca impide eliminarla.
 
 Para cambios seleccionados de tipo, nulabilidad o valor predeterminado, y para
 un drop aislado cuando la versión de SQLite enlazada no dispone de `DROP COLUMN`
@@ -132,7 +155,7 @@ La reconstrucción copia las filas retenidas sin casts, conversión ni backfill.
 Preserva exactamente la identidad de fila comprobada y los valores almacenados;
 un valor predeterminado modificado solo se aplica a inserciones futuras. Por ello,
 hacer una columna obligatoria puede fallar si las filas existentes son
-incompatibles.
+incompatibles. Las filas que ya incumplen una CHECK (posible si se escribieron bajo `PRAGMA ignore_check_constraints`) hacen fallar la copia; la reconstrucción se revierte con «SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}» y la sugerencia «Fix or remove the rows that violate the CHECK constraint, then retry».
 
 La preparación es de solo lectura. La vista previa expuesta mediante la UI
 genérica y MCP es una descripción inmutable e ilustrativa del ciclo de vida, no
@@ -149,10 +172,18 @@ atomicidad entre tablas.
 #### Alcance de la reconstrucción
 
 La ruta de reconstrucción solo acepta formas de tabla que puede demostrar seguras
-en el esquema `main`. Rechaza, por ejemplo, constraints CHECK, columnas
-generadas, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, vistas o triggers,
+en el esquema `main`. Conserva literalmente las constraints CHECK de columna y
+de tabla y las expresiones DEFAULT entre paréntesis, y rechaza un cambio cuando
+una CHECK conservada usa una columna eliminada o cambiada, o califica una
+columna con el nombre de la tabla. También conserva literalmente las columnas
+generadas (`GENERATED ALWAYS AS (expr)` o `AS (expr)`, `STORED` o `VIRTUAL`) y
+las excluye de la copia de filas, porque SQLite las recalcula. Los valores
+`STORED` conservados se comparan con las filas de origen, de modo que una
+reconstrucción que cambiaría alguno falla y se revierte. Una columna generada se puede eliminar pero no modificar, y no se
+puede eliminar ni modificar una columna que usa una columna generada
+conservada. Rechaza, por ejemplo, las columnas ocultas de tablas virtuales, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, vistas o triggers,
 índices de expresión o parciales, esquemas adjuntos y transacciones activas del
-llamador. Estos límites solo se aplican a las reconstrucciones: un drop nativo
+llamador. Un valor predeterminado se puede conservar, quitar o establecer como un único literal (número, cadena, blob, `NULL`, `TRUE`, `FALSE` o `CURRENT_*`); establecerlo como expresión se rechaza antes de ejecutar nada («SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}»). Estos límites solo se aplican a las reconstrucciones: un drop nativo
 aislado que sea aplicable no se rechaza solo por estar fuera de la gramática de
 reconstrucción.
 

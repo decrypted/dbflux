@@ -994,7 +994,7 @@ fn copy_as_csv_and_json_of_scattered_cells_and_a_column(cx: &mut TestAppContext)
             .clone()
             .expect("the grid has a table")
     });
-    let secondary = gpui::Modifiers::secondary_key();
+    let secondary = window.update(|_, cx| gpui::Modifiers::secondary_key(cx));
     window.update(|_, cx| {
         table_state.update(cx, |state, cx| {
             state.click_cell(CellCoord::new(0, 0), gpui::Modifiers::default(), cx);
@@ -1062,7 +1062,7 @@ fn copy_as_csv_and_json_take_only_the_selected_rows(cx: &mut TestAppContext) {
     let (_host, panel, window) = host_result_grid(cx, app_state);
     window.run_until_parked();
 
-    let secondary = gpui::Modifiers::secondary_key();
+    let secondary = window.update(|_, cx| gpui::Modifiers::secondary_key(cx));
     window.update(|_, cx| {
         let table_state = panel
             .read(cx)
@@ -1123,7 +1123,7 @@ fn copy_selection_as_json_command_matches_the_copy_as_json_menu_item(cx: &mut Te
     let (_host, panel, window) = host_result_grid(cx, app_state);
     window.run_until_parked();
 
-    let secondary = gpui::Modifiers::secondary_key();
+    let secondary = window.update(|_, cx| gpui::Modifiers::secondary_key(cx));
     window.update(|_, cx| {
         let table_state = panel
             .read(cx)

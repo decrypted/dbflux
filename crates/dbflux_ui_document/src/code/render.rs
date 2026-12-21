@@ -7,7 +7,7 @@ use dbflux_components::helpers::text_color_for_active;
 use dbflux_components::modals::modal::{Modal, ModalVariant};
 use dbflux_components::modals::{modal_code, modal_lead};
 use dbflux_components::primitives::{
-    Badge, BadgeTone, BannerBlock, BannerVariant, Icon, Kbd, Text,
+    Badge, BadgeTone, BannerBlock, BannerVariant, EnvTag, Icon, Kbd, Text,
 };
 use dbflux_components::tokens::{
     ChamferCut, ChromeColors, EditorMetrics, Fields, ModalMetrics, TableViewMetrics, ui,
@@ -615,16 +615,42 @@ impl CodeDocument {
         self.has_results_header() && self.layout != SqlQueryLayout::EditorOnly
     }
 
+    /// The error the results area shows in place of the active result: the
+    /// active execution's, unless the plan tab is on screen.
+    fn shown_error(&self) -> Option<String> {
+        self.execution
+            .active_execution_index
+            .and_then(|i| self.execution.execution_history.get(i))
+            .and_then(|r| r.error.clone())
+            .filter(|_| !self.plan_shown())
+    }
+
+    /// What each result tab says next to its title. The active tab holds the
+    /// previous run's grid while its panel shows the current run's error, so
+    /// it says the run failed rather than the old row count.
+    pub(super) fn result_tab_metas(&self, cx: &App) -> Vec<String> {
+        let failed = self.shown_error().is_some();
+        let active_index = self.result_tabs.active_result_index;
+
+        self.result_tabs
+            .result_tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                if failed && active_index == Some(index) {
+                    dbflux_i18n::t!("document.code.execution.result_tab_failed")
+                } else {
+                    crate::labels::row_count_label(tab.grid.read(cx).result().row_count())
+                }
+            })
+            .collect()
+    }
+
     fn render_results(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let is_executing = self.state == DocumentState::Executing;
 
-        let error = self
-            .execution
-            .active_execution_index
-            .and_then(|i| self.execution.execution_history.get(i))
-            .and_then(|r| r.error.clone())
-            .filter(|_| !self.plan_shown());
+        let error = self.shown_error();
 
         let has_error = error.is_some();
         let has_live_output = self.execution.live_output.is_some() && !has_error;
@@ -732,20 +758,21 @@ impl CodeDocument {
         let refresh = (!self.read_only && self.supports_connection_context())
             .then(|| self.render_results_refresh(window, cx));
 
+        let metas = self.result_tab_metas(cx);
         let tabs: Vec<AnyElement> = self
             .result_tabs
             .result_tabs
             .iter()
+            .zip(metas)
             .enumerate()
-            .map(|(i, tab)| {
+            .map(|(i, (tab, meta))| {
                 let is_active = active_index == Some(i);
                 let tab_id = tab.id;
-                let row_count = tab.grid.read(cx).result().row_count();
 
                 result_tab(
                     ElementId::Name(format!("result-tab-{}", tab.id).into()),
                     tab.title.clone(),
-                    Some(crate::labels::row_count_label(row_count).into()),
+                    Some(meta.into()),
                     is_active,
                     cx,
                 )
@@ -1082,7 +1109,45 @@ impl CodeDocument {
             })
     }
 
-    fn render_dangerous_query_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The environment of the connection a confirmation is about, with its
+    /// rule line. `None` for a connection without an environment.
+    pub(super) fn confirmation_environment(
+        &self,
+        cx: &App,
+    ) -> Option<dbflux_ui_base::environment_gate::EnvironmentNotice> {
+        dbflux_ui_base::environment_gate::environment_notice(
+            self.app_state.read(cx),
+            self.connection_id?,
+        )
+    }
+
+    /// The title of the dialog that confirms a statement only because its
+    /// environment asks for typing the connection name: a statement that
+    /// changes the schema says so instead of "data change".
+    pub(super) fn typed_dialog_title(
+        &self,
+        pending: &PendingDangerousQuery,
+        cx: &Context<Self>,
+    ) -> String {
+        use dbflux_core::ExecutionClassification::{Admin, AdminDestructive, AdminSafe};
+
+        let changes_schema = self
+            .connection_id
+            .and_then(|conn_id| self.environment_classification(conn_id, &pending.query, cx))
+            .is_some_and(|class| matches!(class, AdminSafe | Admin | AdminDestructive));
+
+        if changes_schema {
+            dbflux_i18n::t!("document.code.dangerous_query.typed_title_schema")
+        } else {
+            dbflux_i18n::t!("document.code.dangerous_query.typed_title")
+        }
+    }
+
+    fn render_dangerous_query_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let entity_run = cx.entity().clone();
         let entity_cancel = cx.entity().clone();
         let entity_toggle = cx.entity().clone();
@@ -1090,24 +1155,81 @@ impl CodeDocument {
         let entity_confirm = cx.entity().clone();
 
         let pending = self.pending.dangerous_query.as_ref();
-        let suppressible = pending
-            .is_some_and(|pending| pending.kind != dbflux_core::DangerousQueryKind::AdminScript);
+        let typed = pending.and_then(|pending| pending.typed.as_ref());
+        let suppressible = pending.is_some_and(|pending| {
+            pending.typed.is_none()
+                && pending.kind != Some(dbflux_core::DangerousQueryKind::AdminScript)
+        });
         let suppress = suppressible && pending.is_some_and(|pending| pending.suppress);
         let query = pending.map(|pending| pending.query.clone());
+        let matched = typed.is_none_or(|typed| typed.matches(cx));
+        let notice = self.confirmation_environment(cx);
 
-        let (title, message) = pending
-            .map(|p| {
-                (
-                    crate::labels::dangerous_query_title(p.kind),
-                    crate::labels::dangerous_query_body(p.kind),
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    dbflux_i18n::t!("document.code.dangerous_query.fallback.title"),
-                    dbflux_i18n::t!("document.code.dangerous_query.fallback.body"),
-                )
-            });
+        let (title, message) = match pending {
+            Some(PendingDangerousQuery {
+                kind: Some(kind), ..
+            }) => (
+                crate::labels::dangerous_query_title(*kind),
+                crate::labels::dangerous_query_body(*kind),
+            ),
+            Some(pending) => (
+                self.typed_dialog_title(pending, cx),
+                dbflux_i18n::t!(
+                    "document.code.dangerous_query.typed_body",
+                    connection = typed
+                        .map(|typed| typed.connection_name.clone())
+                        .unwrap_or_default()
+                ),
+            ),
+            None => (
+                dbflux_i18n::t!("document.code.dangerous_query.fallback.title"),
+                dbflux_i18n::t!("document.code.dangerous_query.fallback.body"),
+            ),
+        };
+
+        let rule_line = notice.as_ref().map(|notice| {
+            BannerBlock::new(BannerVariant::Warning, notice.rule_line.clone())
+                .id("dangerous-environment-rule")
+        });
+
+        let typed_field = typed.map(|typed| {
+            let expected = typed.connection_name.clone();
+            let mismatch = !matched && !typed.typed_text(cx).is_empty();
+            let theme = cx.theme();
+            let field = dbflux_components::modals::modal_field(
+                dbflux_components::modals::modal_emphasised(
+                    dbflux_i18n::t!(
+                        "document.code.dangerous_query.typed_label",
+                        name = expected.clone()
+                    ),
+                    &expected,
+                    true,
+                    window,
+                    cx,
+                ),
+                div()
+                    .id("dangerous-typed-input")
+                    .font_family(fonts::editor_family(cx))
+                    .child(dbflux_components::controls::Input::new(&typed.input).w_full()),
+                cx,
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap(ModalMetrics::BODY_GAP)
+                .child(field)
+                .when(mismatch, |column| {
+                    column.child(
+                        div()
+                            .id("dangerous-typed-mismatch")
+                            .text_size(Fields::TEXT)
+                            .text_color(theme.danger)
+                            .child(dbflux_i18n::t!(
+                                "document.code.dangerous_query.typed_mismatch"
+                            )),
+                    )
+                })
+        });
 
         let body = div()
             .flex()
@@ -1117,6 +1239,8 @@ impl CodeDocument {
             .when_some(query, |body, query| {
                 body.child(modal_code(query.trim().to_string(), cx))
             })
+            .when_some(rule_line, |body, line| body.child(line))
+            .when_some(typed_field, |body, field| body.child(field))
             .when(suppressible, |body| {
                 body.child(
                     Checkbox::new("dangerous-dont-ask-again")
@@ -1156,10 +1280,13 @@ impl CodeDocument {
         )
         .danger()
         .icon(AppIcon::Play)
-        .when_some(
-            dbflux_ui_base::keymap::shortcut_label(ContextId::ConfirmModal, Command::Execute),
-            Button::kbd,
-        )
+        .disabled(!matched)
+        .when(matched, |button| {
+            button.when_some(
+                dbflux_ui_base::keymap::shortcut_label(ContextId::ConfirmModal, Command::Execute),
+                Button::kbd,
+            )
+        })
         .on_click(move |_, window, cx| {
             entity_run.update(cx, |doc, cx| {
                 doc.confirm_dangerous_query(suppress, window, cx);
@@ -1174,12 +1301,22 @@ impl CodeDocument {
             .child(run_anyway_btn)
             .into_any_element();
 
-        Modal::new(title)
+        let mut modal = Modal::new(title)
             .body(body)
             .footer(footer)
             .icon(AppIcon::TriangleAlert)
             .width(ModalMetrics::WIDTH)
-            .variant(ModalVariant::Danger)
+            .variant(ModalVariant::Danger);
+        if let Some(notice) = notice {
+            modal = modal.header_extra(
+                div()
+                    .id("dangerous-environment-tag")
+                    .debug_selector(|| "dangerous-environment-tag".to_string())
+                    .child(EnvTag::for_definition(&notice.definition)),
+            );
+        }
+        modal
+            .confirm_enabled(matched)
             .focus_handle(self.dangerous_query_focus.handle())
             .on_close(move |window, cx| {
                 entity_close.update(cx, |doc, cx| {
@@ -1292,7 +1429,6 @@ impl Render for CodeDocument {
         }
 
         let context_bar = self.render_context_bar(cx).into_any_element();
-        let production_banner = self.render_production_banner(cx);
 
         let editor_view = if self.routine_definition_pending {
             self.render_awaiting_connection(cx).into_any_element()
@@ -1328,7 +1464,6 @@ impl Render for CodeDocument {
             .bg(bg)
             .track_focus(&self.focus_handle)
             .child(context_bar)
-            .when_some(production_banner, |el, banner| el.child(banner))
             .child(
                 div()
                     .flex_1()
@@ -1389,7 +1524,7 @@ impl Render for CodeDocument {
                 el.child(self.render_collapsed_results_bar(cx))
             })
             .when(self.pending.dangerous_query.is_some(), |el| {
-                el.child(self.render_dangerous_query_modal(cx))
+                el.child(self.render_dangerous_query_modal(window, cx))
             })
             .when(self.pending.script_confirm.is_some(), |el| {
                 el.child(self.render_script_confirm_modal(cx))

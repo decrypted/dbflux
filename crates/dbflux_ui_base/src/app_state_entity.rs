@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::auth_profile_writes::AuthWriteCompletions;
 use crate::dashboard_manager::DashboardManager;
+use crate::machine_approvals::{MachineApproval, MachineApprovals};
 use crate::notifications::NotificationCenter;
 use crate::object_tree::{ObjectTreeCoordinator, ObjectTreeEvent};
 use crate::profile_writes::ProfileWriteCompletions;
@@ -151,7 +152,7 @@ pub fn key_hint_settings_from_general(
         },
         // The hint must name the leader the keymap actually binds, which falls
         // back to the default when the stored setting is not one key.
-        leader: gpui::Keystroke::parse(&crate::keymap::gpui_keystroke(
+        leader: bolt::key_hints::parse_keystroke(&crate::keymap::gpui_keystroke(
             &crate::keymap::vim_leader_from_setting(&settings.vim_leader),
         ))
         .ok(),
@@ -298,6 +299,16 @@ pub struct UserErrorReported {
 #[derive(Clone, Copy)]
 pub struct OpenAuditRequested(pub Option<Uuid>);
 
+/// Requests that the workspace open the Connection Manager on the Diagnostics
+/// tab of `profile_id` and start a run.
+///
+/// Emitted by the sidebar's "Diagnose…" menu entry and by the "Diagnose" action
+/// on a connect-failure toast, so both entry points share one path.
+#[derive(Clone, Copy)]
+pub struct OpenDiagnosticsRequested {
+    pub profile_id: Uuid,
+}
+
 /// Emitted when an auth profile is created (used to update the sidebar).
 #[derive(Clone)]
 pub struct AuthProfileCreated {
@@ -373,6 +384,10 @@ pub struct AppStateEntity {
     /// Used to focus/reuse an existing settings window rather than opening multiple.
     pub settings_window: Option<WindowHandle<Root>>,
 
+    /// Whether a settings window is being opened and its handle is not stored
+    /// yet, so a second open in that gap does not open another window.
+    pub settings_window_opening: bool,
+
     /// Saved-chart manager — loaded from SQLite on startup; mutated via `upsert`/`remove`.
     pub saved_charts: SavedChartManager,
 
@@ -439,6 +454,16 @@ pub struct AppStateEntity {
     /// Pending MCP execution the approvals document should select the next
     /// time it refreshes, set when a notification's "Review" opens it.
     pub pending_approval_focus: Option<String>,
+
+    /// What linked machines have pending, kept current by whatever follows
+    /// their links, so the bell and the status bar count it without the
+    /// approvals tab being open.
+    pub machine_approvals: MachineApprovals,
+
+    /// The machine call (`machine id`, `pending id`) the approvals document
+    /// should select once it knows it, set when a machine notification's
+    /// "Review" opens it.
+    pub pending_machine_approval_focus: Option<(String, String)>,
 }
 
 impl AppStateEntity {
@@ -468,6 +493,7 @@ impl AppStateEntity {
             auth_write_completions: AuthWriteCompletions::default(),
             profile_write_completions: ProfileWriteCompletions::default(),
             settings_window: None,
+            settings_window_opening: false,
             saved_charts,
             dashboards,
             saved_queries,
@@ -485,6 +511,8 @@ impl AppStateEntity {
             notified_update_label: None,
             notifications: NotificationCenter::new(),
             pending_approval_focus: None,
+            machine_approvals: MachineApprovals::new(),
+            pending_machine_approval_focus: None,
         })
     }
 
@@ -516,6 +544,7 @@ impl AppStateEntity {
             auth_write_completions: AuthWriteCompletions::default(),
             profile_write_completions: ProfileWriteCompletions::default(),
             settings_window: None,
+            settings_window_opening: false,
             saved_charts,
             dashboards,
             saved_queries,
@@ -533,7 +562,37 @@ impl AppStateEntity {
             notified_update_label: None,
             notifications: NotificationCenter::new(),
             pending_approval_focus: None,
+            machine_approvals: MachineApprovals::new(),
+            pending_machine_approval_focus: None,
         })
+    }
+
+    /// Publishes what one machine has pending and redraws what counts it
+    /// when that changed. `stale` marks the list as the last known one of an
+    /// unreachable machine.
+    pub fn publish_machine_approvals(
+        &mut self,
+        machine_id: &str,
+        machine_name: &str,
+        stale: bool,
+        approvals: Vec<MachineApproval>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self
+            .machine_approvals
+            .publish(machine_id, machine_name, stale, approvals)
+        {
+            cx.emit(AppStateChanged);
+            cx.notify();
+        }
+    }
+
+    /// Stops counting a machine that is no longer followed.
+    pub fn forget_machine_approvals(&mut self, machine_id: &str, cx: &mut gpui::Context<Self>) {
+        if self.machine_approvals.forget(machine_id) {
+            cx.emit(AppStateChanged);
+            cx.notify();
+        }
     }
 
     /// Returns the per-entity Save As override, if one was installed for tests
@@ -576,6 +635,12 @@ impl AppStateEntity {
         cx: &mut gpui::Context<Self>,
     ) {
         cx.emit(OpenAuditRequested(correlation_id));
+    }
+
+    /// Emits an `OpenDiagnosticsRequested` event so the workspace opens the
+    /// connection manager on the Diagnostics tab for `profile_id`.
+    pub fn request_open_diagnostics(&mut self, profile_id: Uuid, cx: &mut gpui::Context<Self>) {
+        cx.emit(OpenDiagnosticsRequested { profile_id });
     }
 
     /// Resets the unread-error counter to zero.
@@ -671,6 +736,7 @@ impl EventEmitter<AuthProfileCreated> for AppStateEntity {}
 impl EventEmitter<ObjectTreeEvent> for AppStateEntity {}
 impl EventEmitter<UserErrorReported> for AppStateEntity {}
 impl EventEmitter<OpenAuditRequested> for AppStateEntity {}
+impl EventEmitter<OpenDiagnosticsRequested> for AppStateEntity {}
 impl EventEmitter<crate::updates::UpdateDialogRequested> for AppStateEntity {}
 
 #[cfg(feature = "mcp")]
@@ -1338,7 +1404,7 @@ mod accent_setting_tests {
 
             assert_eq!(
                 key_hint_settings_from_general(&settings).leader,
-                gpui::Keystroke::parse(leader).ok(),
+                bolt::key_hints::parse_keystroke(leader).ok(),
                 "`{leader}` must parse into the leader keystroke"
             );
         }

@@ -1234,13 +1234,18 @@ impl EditBuffer {
             .collect()
     }
 
-    /// Get all changes for a specific row as (col_idx, CellValue) pairs.
+    /// Get all changes for a specific row as (col_idx, CellValue) pairs, in
+    /// column order, so the statement a review shows and the one Save runs
+    /// list their assignments the same way every time.
     pub fn row_changes(&self, row: usize) -> Vec<(usize, &CellValue)> {
-        self.overrides
+        let mut changes: Vec<(usize, &CellValue)> = self
+            .overrides
             .iter()
             .filter(|&(&(r, _), _)| r == row)
             .map(|(&(_, col), val)| (col, val))
-            .collect()
+            .collect();
+        changes.sort_unstable_by_key(|&(col, _)| col);
+        changes
     }
 
     // === Pending Insert/Delete Operations ===

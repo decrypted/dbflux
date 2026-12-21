@@ -85,6 +85,8 @@ impl SettingsCoordinator {
             active_section_entity,
             active_section_view,
             pending_section_confirm: None,
+            pending_reveal_ssh_host_keys: false,
+            pending_ssh_host_key_filter: None,
             pending_section_confirm_resolution: None,
             section_confirm,
             pending_focus_return: false,
@@ -291,6 +293,19 @@ impl SettingsCoordinator {
                     vec![subscription, focus_sub],
                 )
             }
+            SettingsSectionId::Environments => {
+                let section = cx.new(|cx| EnvironmentsSection::new(app_state, window, cx));
+                let focus_sub = cx.subscribe(&section, |this, _, event: &SectionFocusEvent, cx| {
+                    if matches!(event, SectionFocusEvent::RequestFocusReturn) {
+                        this.pending_focus_return = true;
+                        cx.notify();
+                    }
+                });
+                (
+                    ActiveSettingsSection::Environments(section),
+                    vec![focus_sub],
+                )
+            }
             SettingsSectionId::Snippets => {
                 let section = cx.new(|cx| SnippetsSection::new(app_state, window, cx));
                 let focus_sub = cx.subscribe(&section, |this, _, event: &SectionFocusEvent, cx| {
@@ -353,6 +368,7 @@ impl SettingsCoordinator {
         self.sidebar_tree
             .select_by_id(Self::tree_id_for_section(section));
         self.pending_section_confirm = None;
+        self.reveal_pending_ssh_host_keys(cx);
 
         #[cfg(feature = "mcp")]
         self.app_state.update(cx, |state, cx| {
@@ -369,6 +385,35 @@ impl SettingsCoordinator {
                 event: dbflux_mcp::McpRuntimeEvent::TrustedClientsUpdated,
             });
         });
+    }
+
+    /// Opens the SSH tunnels page scrolled to its recorded host keys. A page
+    /// with unsaved changes asks before it is left, as any section switch
+    /// does; the scroll then happens once the SSH tunnels page is shown.
+    pub(super) fn reveal_ssh_host_keys(
+        &mut self,
+        filter: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_reveal_ssh_host_keys = true;
+        self.pending_ssh_host_key_filter = filter;
+        self.request_section_transition(SettingsSectionId::SshTunnels, window, cx);
+        self.reveal_pending_ssh_host_keys(cx);
+    }
+
+    /// Scrolls the SSH tunnels page to its recorded host keys when a reveal
+    /// is pending and that page is the active one.
+    pub(super) fn reveal_pending_ssh_host_keys(&mut self, cx: &mut Context<Self>) {
+        if !self.pending_reveal_ssh_host_keys {
+            return;
+        }
+
+        if let ActiveSettingsSection::SshTunnels(section) = &self.active_section_entity {
+            self.pending_reveal_ssh_host_keys = false;
+            let filter = self.pending_ssh_host_key_filter.take();
+            section.update(cx, |section, cx| section.reveal_host_keys(filter, cx));
+        }
     }
 
     pub(super) fn request_section_transition(
@@ -411,6 +456,8 @@ impl SettingsCoordinator {
 
     pub(super) fn cancel_section_transition(&mut self, cx: &mut Context<Self>) {
         self.pending_section_confirm = None;
+        self.pending_reveal_ssh_host_keys = false;
+        self.pending_ssh_host_key_filter = None;
         self.sidebar_tree
             .select_by_id(Self::tree_id_for_section(self.active_section));
         cx.notify();
@@ -734,7 +781,7 @@ fn section_key(command: Command) -> Option<gpui::Keystroke> {
         _ => return None,
     };
 
-    gpui::Keystroke::parse(key).ok()
+    dbflux_components::key_hints::parse_keystroke(key).ok()
 }
 
 /// Whether `chord` is one of the keys the FormNavigation or Settings context

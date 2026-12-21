@@ -118,11 +118,9 @@ impl DataGridPanel {
             return None;
         }
 
-        let executed = dbflux_i18n::t!("document.data.grid.status.executed");
-        Some(match self.result.affected_rows {
-            Some(count) => format!("{executed} · {}", crate::labels::affected_rows_label(count)),
-            None => executed,
-        })
+        Some(crate::labels::statement_outcome_label(
+            self.result.affected_rows,
+        ))
     }
 
     /// The footer's row figure: the rows a statement without columns
@@ -168,8 +166,7 @@ impl DataGridPanel {
     /// `UPDATE` or `COMMIT` that returned no result set.
     fn is_statement_without_result_set(&self) -> bool {
         matches!(self.source, DataSource::QueryResult { .. })
-            && self.result.shape == dbflux_core::QueryResultShape::Table
-            && self.result.columns.is_empty()
+            && self.result.is_statement_without_result_set()
     }
 
     /// The footer's row count. A result the row limit cut short says it holds
@@ -490,10 +487,11 @@ impl DataGridPanel {
                         });
                 }
                 PendingMutationModal::Hard(req) => {
+                    let environment = self.typed_confirmation_environment(cx);
                     self.mutation_confirm
                         .mutation_confirm_hard
                         .update(cx, |modal, cx| {
-                            modal.open(req, window, cx);
+                            modal.open_in_environment(req, environment, window, cx);
                         });
                 }
             }
@@ -561,8 +559,8 @@ impl DataGridPanel {
                 let buffer = state.edit_buffer();
 
                 let edit_count = buffer.dirty_row_count();
-                let insert_count = buffer.pending_insert_rows().len();
-                let delete_count = buffer.pending_delete_rows().len();
+                let insert_count = buffer.pending_inserts().len();
+                let delete_count = buffer.pending_delete_count();
                 let total_count = edit_count + insert_count + delete_count;
 
                 (
@@ -942,11 +940,25 @@ impl DataGridPanel {
             d.child(self.render_document_view(&theme, cx))
         });
 
-        content.when(matches!(content_mode, DataGridContentMode::Table), |d| {
+        let loading_rows = self.render_remote_loading_rows(cx);
+        let content = content.when(matches!(content_mode, DataGridContentMode::Table), |d| {
             d.when_some(self.grid_table.data_table.clone(), |d, data_table| {
                 d.child(data_table)
             })
-        })
+        });
+
+        match loading_rows {
+            Some(rows) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(content)
+                .child(rows)
+                .into_any_element(),
+            None => content.into_any_element(),
+        }
     }
 }
 
@@ -3746,9 +3758,10 @@ impl DataGridPanel {
                     self.rows_footer(row_count)
                 },
             ))
-            .when(self.limited_rows.loading_next, |d| {
-                d.child(Text::caption(crate::labels::loading_next_rows_label()))
-            })
+            .when(
+                self.limited_rows.loading_next && self.result_machine().is_none(),
+                |d| d.child(Text::caption(crate::labels::loading_next_rows_label())),
+            )
             // A result with rows has no room for the notices in its body, so
             // the footer carries them, cut to the space it has.
             .when(!self.is_statement_without_result_set(), |d| {
@@ -3871,6 +3884,12 @@ impl DataGridPanel {
             .text_color(muted)
             .child(left_group)
             .when_some(pager, |d, pager| d.child(pager.flex_shrink_0()))
+            .when_some(self.remote_next_rows_label(cx), |d, label| {
+                d.child(self.render_remote_next_rows(label, cx))
+            })
+            .when_some(self.render_remote_result_notice(), |d, notice| {
+                d.child(notice)
+            })
             .child(right_group)
     }
 
@@ -4051,7 +4070,7 @@ impl DataGridPanel {
                     MouseButton::Right,
                     cx.listener(move |this, _, window, cx| close(this, window, cx)),
                 )
-                .on_scroll_wheel(cx.listener(move |this, _, window, cx| close(this, window, cx))),
+                .on_scroll(cx.listener(move |this, _, window, cx| close(this, window, cx))),
         )
         .with_priority(1)
     }

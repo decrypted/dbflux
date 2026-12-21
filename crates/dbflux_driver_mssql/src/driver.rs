@@ -8,28 +8,31 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use dbflux_core::QueryGenerator;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
-    AddColumnRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator, ColumnAssignment,
+    AddCheckRequest, AddColumnRequest, AddForeignKeyRequest, AddPrimaryKeyRequest,
+    AddUniqueRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator, ColumnAssignment,
     ColumnInfo, ColumnMeta, Connection, ConnectionErrorFormatter, ConnectionExt, ConnectionProfile,
     ConstraintInfo, ConstraintKind, CreationBlocker, CrudResult, CustomTypeInfo, CustomTypeKind,
     DatabaseCategory, DatabaseInfo, DbConfig, DbDriver, DbError, DbKind, DbSchemaInfo,
     DdlCapabilities, DdlRejection, DeploymentClass, DescribeRequest, DocumentConnection,
     DriverCapabilities, DriverFormDef, DriverLimits, DriverMetadata, DropColumnRequest,
+    DropForeignKeyRequest, DropNamedConstraintRequest, DropPrimaryKeyRequest,
     ExecutionSourceContext, ExplainRequest, ForeignKeyBuilder, ForeignKeyInfo, FormFieldKind,
     FormSection, FormTab, FormValues, FormattedError, Icon, IdentitySpec, IndexData, IndexInfo,
     InstanceCatalog, IsolationLevel, KeyValueConnection, MetadataCompleteness,
     MissingCreationMetadata, MutationCapabilities, PaginationStyle, PlaceholderStyle,
     PrimaryKeySpec, QueryCancelHandle, QueryCapabilities, QueryErrorFormatter, QueryHandle,
     QueryLanguage, QueryRequest, QueryResult, RecordIdentity, RelationalConnection,
-    RelationalSchema, RoutineInfo, RoutineKind, Row, RowDelete, RowInsert, RowPatch,
-    SchemaFeatures, SchemaForeignKeyBuilder, SchemaForeignKeyInfo, SchemaIndexBuilder,
+    RelationalSchema, RenameColumnRequest, RoutineInfo, RoutineKind, Row, RowDelete, RowInsert,
+    RowPatch, SchemaFeatures, SchemaForeignKeyBuilder, SchemaForeignKeyInfo, SchemaIndexBuilder,
     SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SortDirection, SqlDialect,
     SqlMutationGenerator, SshTunnelConfig, SyntaxInfo, TableBrowseRequest, TableCountRequest,
     TableCreationMetadata, TableInfo, TransactionCapabilities, TransactionStateNote,
     TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
     field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
     generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_ddl_fragment, validate_dialect_column_type, when_checked,
-    when_unchecked, with_default,
+    sanitize_uri, ssh_tab, validate_check_condition, validate_constraint_columns,
+    validate_ddl_fragment, validate_dialect_column_type, validated_referential_action,
+    when_checked, when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
@@ -38,7 +41,21 @@ use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-type TiberiusClient = Client<Compat<TcpStream>>;
+use self::egress::{
+    EgressTlsPolicy, enforce_verified_form, enforce_verified_uri, host_key_pin_from_profile,
+};
+use self::transport::{SessionStream, StreamRoute};
+
+mod egress;
+mod transport;
+
+/// `connection_settings` keys the headless/daemon path sets to opt a profile
+/// into hardened egress TLS (C1') and to pin the SSH bastion's host key (C1).
+/// Re-exported so the daemon references the exact keys instead of restating
+/// them.
+pub use self::egress::{SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING};
+
+type TiberiusClient = Client<Compat<SessionStream>>;
 
 pub static SQLSERVER_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormDef {
     tabs: vec![
@@ -129,6 +146,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
             | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
             | DriverCapabilities::SCHEMAS.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::FOREIGN_KEYS.bits()
@@ -227,7 +245,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         transactional_ddl: true,
         supports_add_column: true,
         supports_drop_column: true,
-        supports_rename_column: false,
+        supports_rename_column: true,
         supports_alter_column: true,
         supports_add_constraint: true,
         supports_drop_constraint: true,
@@ -589,6 +607,20 @@ impl MssqlCodeGenerator {
     fn qualified(&self, schema: Option<&str>, name: &str) -> String {
         MSSQL_DIALECT.qualified_table(schema, name)
     }
+
+    fn quote_list(&self, columns: &[String]) -> String {
+        columns
+            .iter()
+            .map(|column| self.quote(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// T-SQL string literal for a procedure argument: `N'...'` with every
+    /// single quote doubled.
+    fn unicode_literal(value: &str) -> String {
+        format!("N'{}'", value.replace('\'', "''"))
+    }
 }
 
 impl CodeGenerator for MssqlCodeGenerator {
@@ -596,6 +628,41 @@ impl CodeGenerator for MssqlCodeGenerator {
         CodeGenCapabilities::ADD_COLUMN
             | CodeGenCapabilities::DROP_COLUMN
             | CodeGenCapabilities::ALTER_COLUMN
+            | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::FOREIGN_KEYS
+            | CodeGenCapabilities::CONSTRAINTS
+    }
+
+    fn generate_add_foreign_key(&self, req: &AddForeignKeyRequest) -> Option<String> {
+        let on_delete = validated_referential_action(req.on_delete, "ON DELETE").ok()?;
+        let on_update = validated_referential_action(req.on_update, "ON UPDATE").ok()?;
+
+        let mut sql = format!(
+            "ALTER TABLE {}\n    ADD CONSTRAINT {}\n    FOREIGN KEY ({})\n    REFERENCES {} ({})",
+            self.qualified(req.schema_name, req.table_name),
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns),
+            self.qualified(req.ref_schema, req.ref_table),
+            self.quote_list(req.ref_columns)
+        );
+
+        if let Some(action) = on_delete {
+            sql.push_str(&format!("\n    ON DELETE {action}"));
+        }
+        if let Some(action) = on_update {
+            sql.push_str(&format!("\n    ON UPDATE {action}"));
+        }
+        sql.push(';');
+
+        Some(sql)
+    }
+
+    fn generate_drop_foreign_key(&self, req: &DropForeignKeyRequest) -> Option<String> {
+        Some(format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            self.qualified(req.schema_name, req.table_name),
+            self.quote(req.constraint_name)
+        ))
     }
 
     /// T-SQL's `ALTER TABLE ... ADD` grammar has no `COLUMN` keyword (unlike
@@ -631,6 +698,100 @@ impl CodeGenerator for MssqlCodeGenerator {
             "ALTER TABLE {} DROP COLUMN {};",
             table,
             self.quote(req.column_name)
+        )])
+    }
+
+    /// `sp_rename` takes the object as a single multipart string literal, so
+    /// each part is bracket-quoted (doubling `]`) before the whole name is
+    /// escaped as an `N'...'` literal. The new name is a bare literal.
+    fn generate_rename_column(
+        &self,
+        req: &RenameColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let object = format!(
+            "{}.{}",
+            self.qualified(req.schema_name, req.table_name),
+            self.quote(req.from_column)
+        );
+        Ok(vec![format!(
+            "EXEC sp_rename {}, {}, N'COLUMN';",
+            Self::unicode_literal(&object),
+            Self::unicode_literal(req.to_column)
+        )])
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "primary key")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});",
+            table,
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_primary_key(
+        &self,
+        req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let name = req.constraint_name.ok_or_else(|| DdlRejection {
+            reason: "cannot drop the primary key: its constraint name was not introspected, and this driver must name the constraint to drop it".to_string(),
+            followup: None,
+        })?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(name)
+        )])
+    }
+
+    fn generate_add_unique(&self, req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "unique constraint")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+            table,
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_unique(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
+    fn generate_add_check(&self, req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_check_condition(req.expression, "check condition", true)?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+            table,
+            self.quote(req.constraint_name),
+            req.expression
+        )])
+    }
+
+    fn generate_drop_check(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
         )])
     }
 
@@ -724,20 +885,43 @@ impl DbDriver for MssqlDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = host_key_pin_from_profile(profile)?;
         let config = extract_mssql_config(&profile.config)?;
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            return self.connect_with_uri(
+                config.uri.as_deref().unwrap_or(""),
+                password,
+                &egress_policy,
+            );
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
-            self.connect_via_ssh_tunnel(tunnel_config, ssh_secret, &config, password)
+            self.connect_via_ssh_tunnel(
+                tunnel_config,
+                ssh_secret,
+                &config,
+                password,
+                &egress_policy,
+                host_key_pin.as_deref(),
+            )
         } else {
-            self.connect_direct(&config, password)
+            self.connect_direct(&config, password, &egress_policy)
         }
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        transport::connect(profile, password, transport)
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -1063,7 +1247,7 @@ fn encryption_for(ssl_mode: &str) -> EncryptionLevel {
     }
 }
 
-fn build_tiberius_config(params: &MssqlConnectParams) -> Config {
+pub(crate) fn build_tiberius_config(params: &MssqlConnectParams) -> Config {
     let mut config = Config::new();
     config.host(params.host);
 
@@ -1109,16 +1293,16 @@ fn manual_mode_application_name() -> &'static str {
     dbflux_core::client_identity()
 }
 
-struct MssqlConnectParams<'a> {
-    host: &'a str,
-    port: u16,
-    user: &'a str,
-    password: &'a str,
-    database: Option<&'a str>,
-    instance: Option<&'a str>,
-    ssl_mode: &'a str,
-    trust_server_certificate: bool,
-    ssl_root_cert_path: Option<&'a str>,
+pub(crate) struct MssqlConnectParams<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    pub(crate) user: &'a str,
+    pub(crate) password: &'a str,
+    pub(crate) database: Option<&'a str>,
+    pub(crate) instance: Option<&'a str>,
+    pub(crate) ssl_mode: &'a str,
+    pub(crate) trust_server_certificate: bool,
+    pub(crate) ssl_root_cert_path: Option<&'a str>,
 }
 
 fn build_runtime() -> Result<Runtime, DbError> {
@@ -1139,14 +1323,32 @@ fn without_command_timeout(mut config: Config) -> Config {
 }
 
 async fn establish_tiberius(config: Config) -> Result<TiberiusClient, tiberius::error::Error> {
+    establish_tiberius_via(config, None).await
+}
+
+/// Opens a session, over the stream `route` provides when there is one and
+/// over a socket of its own otherwise. The session, a reconnect and the
+/// `KILL` connection all come through here, so a session made over a hop is
+/// never reopened outside it.
+async fn establish_tiberius_via(
+    config: Config,
+    route: Option<&StreamRoute>,
+) -> Result<TiberiusClient, tiberius::error::Error> {
     let config = without_command_timeout(config);
-    // `connect_named` falls back to a direct `host:port` connect when no
-    // instance is set, and performs a SQL Browser (UDP 1434) lookup when
-    // one is. Using it unconditionally keeps the two paths in one place.
-    let tcp = TcpStream::connect_named(&config).await?;
-    tcp.set_nodelay(true)?;
-    enable_tcp_keepalive(&tcp)?;
-    Client::connect(config, tcp.compat_write()).await
+    let stream = match route {
+        Some(route) => route.open_session_stream()?,
+        None => {
+            // `connect_named` falls back to a direct `host:port` connect when
+            // no instance is set, and performs a SQL Browser (UDP 1434) lookup
+            // when one is. Using it unconditionally keeps the two paths in one
+            // place.
+            let tcp = TcpStream::connect_named(&config).await?;
+            tcp.set_nodelay(true)?;
+            enable_tcp_keepalive(&tcp)?;
+            SessionStream::Tcp(tcp)
+        }
+    };
+    Client::connect(config, stream.compat_write()).await
 }
 
 /// How long a session may sit idle before the OS starts probing the peer.
@@ -1157,7 +1359,10 @@ async fn establish_tiberius(config: Config) -> Result<TiberiusClient, tiberius::
 /// keeps the flow alive.
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 
-fn enable_tcp_keepalive(tcp: &TcpStream) -> std::io::Result<()> {
+fn enable_tcp_keepalive<S>(tcp: &S) -> std::io::Result<()>
+where
+    for<'a> socket2::SockRef<'a>: From<&'a S>,
+{
     let keepalive = socket2::TcpKeepalive::new().with_time(TCP_KEEPALIVE_IDLE);
     socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive)
 }
@@ -1244,8 +1449,10 @@ impl MssqlDriver {
         &self,
         base_uri: &str,
         password: Option<&str>,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
         let uri = inject_password_into_mssql_uri(base_uri, password);
+        enforce_verified_uri(egress_policy, &uri).map_err(DbError::from)?;
         log::info!("Connecting to SQL Server via URI {}", sanitize_uri(&uri));
 
         // Prefer our own URL parser when the URI looks like one
@@ -1307,6 +1514,7 @@ impl MssqlDriver {
             })),
             current_database: Mutex::new(database),
             ssh_tunnel: None,
+            route: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             spid: Arc::new(AtomicI32::new(spid)),
             reconnect_config: Arc::new(reconnect_config),
@@ -1319,7 +1527,15 @@ impl MssqlDriver {
         &self,
         config: &ExtractedMssqlConfig,
         password: Option<&str>,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        enforce_verified_form(
+            egress_policy,
+            &config.ssl_mode,
+            config.trust_server_certificate,
+            &config.host,
+        )
+        .map_err(DbError::from)?;
         log::info!(
             "Connecting directly to SQL Server at {}:{} as {} (database: {:?}, instance: {:?}, ssl_mode: {})",
             config.host,
@@ -1344,7 +1560,8 @@ impl MssqlDriver {
             ssl_root_cert_path: config.ssl_root_cert_path.as_deref(),
         });
 
-        let established = establish_mssql_session(tiberius_config, &config.host, config.port)?;
+        let established =
+            establish_mssql_session(tiberius_config, &config.host, config.port, None)?;
 
         log::info!(
             "Successfully connected to {}:{} (spid: {}, database: {:?})",
@@ -1370,11 +1587,26 @@ impl MssqlDriver {
         ssh_secret: Option<&str>,
         config: &ExtractedMssqlConfig,
         password: Option<&str>,
+        egress_policy: &EgressTlsPolicy,
+        host_key_pin: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
         let total_start = Instant::now();
 
-        let OpenedSshTunnel { tunnel, ssh_host } =
-            dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, &config.host, config.port)?;
+        enforce_verified_form(
+            egress_policy,
+            &config.ssl_mode,
+            config.trust_server_certificate,
+            &config.host,
+        )
+        .map_err(DbError::from)?;
+
+        let OpenedSshTunnel { tunnel, ssh_host } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            &config.host,
+            config.port,
+            host_key_pin,
+        )?;
         let local_port = tunnel.local_port();
 
         let tiberius_config = build_tiberius_config(&MssqlConnectParams {
@@ -1395,7 +1627,8 @@ impl MssqlDriver {
         // the SSH tunnel owns. As long as the `SshTunnel` value lives on
         // `MssqlConnection`, the tunnel stays open and a fresh connection
         // (for KILL or for reconnect) can reuse it.
-        let established = establish_mssql_session(tiberius_config, &config.host, config.port)?;
+        let established =
+            establish_mssql_session(tiberius_config, &config.host, config.port, None)?;
 
         log::info!(
             "[CONNECT] Total connection time: {:.2}ms ({}:{} via SSH {}, spid: {})",
@@ -1418,12 +1651,14 @@ impl MssqlDriver {
 }
 
 /// Bundle of pieces produced by `establish_mssql_session`.
-struct EstablishedMssqlSession {
+pub(crate) struct EstablishedMssqlSession {
     client: TiberiusClient,
     runtime: Runtime,
     spid: i32,
     database: Option<String>,
     reconnect_config: tiberius::Config,
+    /// The provided stream route the session was made over, when it was.
+    route: Option<StreamRoute>,
 }
 
 /// Resolve the connection's effective database: the session's actual
@@ -1441,30 +1676,44 @@ fn resolve_session_database(session: Option<String>, configured: Option<String>)
 /// Shared by `connect_direct` and `connect_via_ssh_tunnel` so the
 /// runtime/client/session plumbing lives in one place. `host`/`port` are
 /// only used to format a meaningful error if the dial fails.
-fn establish_mssql_session(
+pub(crate) fn establish_mssql_session(
     tiberius_config: Config,
     host: &str,
     port: u16,
+    route: Option<StreamRoute>,
+) -> Result<EstablishedMssqlSession, DbError> {
+    establish_session_mapping(tiberius_config, route, |error| {
+        format_mssql_connect_error(error, host, port)
+    })
+}
+
+/// Like [`establish_mssql_session`], with the caller's own mapping of a
+/// failure, so the URI form can name its sanitized URI.
+pub(crate) fn establish_session_mapping(
+    tiberius_config: Config,
+    route: Option<StreamRoute>,
+    map_error: impl Fn(&tiberius::error::Error) -> DbError,
 ) -> Result<EstablishedMssqlSession, DbError> {
     let reconnect_config = tiberius_config.clone();
     let runtime = build_runtime()?;
     let (client, spid, database) = runtime
-        .block_on(async move {
-            let mut client = establish_tiberius(tiberius_config).await?;
+        .block_on(async {
+            let mut client = establish_tiberius_via(tiberius_config, route.as_ref()).await?;
             let (spid, database) = capture_session_info(&mut client).await?;
             Ok::<_, tiberius::error::Error>((client, spid, database))
         })
-        .map_err(|e| format_mssql_connect_error(&e, host, port))?;
+        .map_err(|e| map_error(&e))?;
     Ok(EstablishedMssqlSession {
         client,
         runtime,
         spid,
         database,
         reconnect_config,
+        route,
     })
 }
 
-fn build_mssql_connection(
+pub(crate) fn build_mssql_connection(
     session: EstablishedMssqlSession,
     current_database: Option<String>,
     ssh_tunnel: Option<SshTunnel>,
@@ -1476,6 +1725,7 @@ fn build_mssql_connection(
         })),
         current_database: Mutex::new(current_database),
         ssh_tunnel,
+        route: session.route,
         cancelled: Arc::new(AtomicBool::new(false)),
         spid: Arc::new(AtomicI32::new(session.spid)),
         reconnect_config: Arc::new(session.reconnect_config),
@@ -1498,6 +1748,10 @@ pub struct MssqlConnection {
     current_database: Mutex<Option<String>>,
     #[allow(dead_code)]
     ssh_tunnel: Option<SshTunnel>,
+    /// The provided stream route the session was made over, when it was: a
+    /// reconnect and the `KILL` connection open their streams through it, and
+    /// it keeps the hop alive.
+    route: Option<StreamRoute>,
     cancelled: Arc<AtomicBool>,
 
     // Cancellation state. `spid` is the server-side session id captured at
@@ -1520,6 +1774,7 @@ pub struct MssqlConnection {
 struct MssqlCancelHandle {
     cancelled: Arc<AtomicBool>,
     spid: Arc<AtomicI32>,
+    route: Option<StreamRoute>,
     reconnect_config: Arc<tiberius::Config>,
     poisoned: Arc<AtomicBool>,
 }
@@ -1551,10 +1806,9 @@ impl QueryCancelHandle for MssqlCancelHandle {
             .map_err(|e| DbError::query_failed(format!("Failed to start KILL runtime: {}", e)))?;
 
         let config = (*self.reconnect_config).clone();
+        let route = self.route.clone();
         let result: Result<(), tiberius::error::Error> = rt.block_on(async move {
-            let tcp = TcpStream::connect_named(&config).await?;
-            tcp.set_nodelay(true)?;
-            let mut killer = Client::connect(config, tcp.compat_write()).await?;
+            let mut killer = establish_tiberius_via(config, route.as_ref()).await?;
             killer
                 .simple_query(format!("KILL {}", spid))
                 .await?
@@ -2360,6 +2614,7 @@ impl Connection for MssqlConnection {
         Arc::new(MssqlCancelHandle {
             cancelled: self.cancelled.clone(),
             spid: self.spid.clone(),
+            route: self.route.clone(),
             reconnect_config: self.reconnect_config.clone(),
             poisoned: self.poisoned.clone(),
         })
@@ -2384,6 +2639,7 @@ impl Connection for MssqlConnection {
         log::info!("[CLEANUP] Reconnecting SQL Server connection after KILL or lost transport");
 
         let config = (*self.reconnect_config).clone();
+        let route = self.route.clone();
         let active_database = self
             .current_database
             .lock()
@@ -2411,13 +2667,15 @@ impl Connection for MssqlConnection {
             guard.client = None;
 
             let session = guard.runtime.block_on(async move {
-                let mut client = establish_tiberius(config).await.map_err(|e| {
-                    log::error!("[CLEANUP] Reconnect failed: {}", e);
-                    // Address fields aren't worth reconstructing here — the
-                    // message from tiberius is already host-aware via
-                    // Config::get_addr().
-                    format_mssql_connect_error(&e, "?", 0)
-                })?;
+                let mut client = establish_tiberius_via(config, route.as_ref())
+                    .await
+                    .map_err(|e| {
+                        log::error!("[CLEANUP] Reconnect failed: {}", e);
+                        // Address fields aren't worth reconstructing here — the
+                        // message from tiberius is already host-aware via
+                        // Config::get_addr().
+                        format_mssql_connect_error(&e, "?", 0)
+                    })?;
                 let (spid, database) = capture_session_info(&mut client)
                     .await
                     .map_err(|e| format_mssql_connect_error(&e, "?", 0))?;
@@ -3158,7 +3416,7 @@ impl Connection for MssqlConnection {
     /// which is what lets a table in another database be read without a `USE`
     /// and without depending on where the session happens to be.
     fn browse_table(&self, request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
-        self.execute(&QueryRequest::new(browse_sql(request)?))
+        self.execute(&QueryRequest::new(browse_sql(request)?).with_read_only(request.read_only))
     }
 
     /// SQL Server-specific count implementation.
@@ -3168,7 +3426,8 @@ impl Connection for MssqlConnection {
     /// database when it has one, are part of the `FROM` clause — never the
     /// active database.
     fn count_table(&self, request: &TableCountRequest) -> Result<u64, DbError> {
-        let result = self.execute(&QueryRequest::new(count_sql(request)?))?;
+        let result = self
+            .execute(&QueryRequest::new(count_sql(request)?).with_read_only(request.read_only))?;
         Ok(result
             .rows
             .first()
@@ -3425,6 +3684,8 @@ impl Connection for MssqlConnection {
     }
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
+        request.read_only.refuse_unsupported("SQL Server")?;
+
         // SQL Server requires SET SHOWPLAN_XML to be the only statement in
         // its batch. `run_showplan` issues ON, the query (which compiles but
         // does not execute, returning the plan as one nvarchar(max) row) and
@@ -5510,6 +5771,21 @@ pub(crate) fn mssql_create_table_ddl(
             "CREATE TABLE generation requires loaded column metadata".to_string(),
         ));
     };
+
+    // Types and defaults are interpolated verbatim, so a table declared by a
+    // caller (the table editor) must not smuggle a second statement in them.
+    for column in columns {
+        validate_dialect_column_type(
+            &column.type_name,
+            &format!("type of column '{}'", column.name),
+            &MSSQL_DIALECT,
+        )
+        .map_err(|rejection| DbError::NotSupported(rejection.reason))?;
+        if let Some(default) = column.default_value.as_deref() {
+            validate_ddl_fragment(default, &format!("default of column '{}'", column.name))
+                .map_err(|rejection| DbError::NotSupported(rejection.reason))?;
+        }
+    }
 
     let mut lines: Vec<String> = Vec::with_capacity(columns.len() + 1);
     for column in columns {
@@ -7899,6 +8175,91 @@ mod tests {
         assert!(!ddl.contains("PRIMARY KEY"), "got: {ddl}");
     }
 
+    // ── Declared tables (metadata built by the table editor) ─────────────
+
+    fn declared_metadata(identity: Option<IdentitySpec>) -> TableCreationMetadata {
+        TableCreationMetadata {
+            schema: Some("dbo".to_string()),
+            table: "gen_users".to_string(),
+            completeness: MetadataCompleteness::Complete,
+            identity,
+            primary_key: Some(PrimaryKeySpec {
+                columns: vec!["Name".to_string(), "ID".to_string()],
+            }),
+            blockers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mssql_create_table_renders_declared_table_without_identity() {
+        let mut table = creation_table();
+        table.columns.as_mut().expect("columns")[3].default_value = Some("((0))".to_string());
+
+        let ddl = mssql_create_table_ddl(&table, Some(&declared_metadata(None))).expect("render");
+
+        assert_eq!(
+            ddl,
+            "CREATE TABLE [dbo].[gen_users] (\n\
+             \x20   [ID] DECIMAL(38,0) NOT NULL,\n\
+             \x20   [Name] NVARCHAR(50) NOT NULL,\n\
+             \x20   [Bio] NVARCHAR(MAX) NULL,\n\
+             \x20   [Balance] DECIMAL(12,4) NOT NULL DEFAULT ((0)),\n\
+             \x20   [Stamp] DATETIME2(3) NULL,\n\
+             \x20   PRIMARY KEY ([Name], [ID])\n\
+             )"
+        );
+    }
+
+    #[test]
+    fn mssql_create_table_renders_declared_identity_column() {
+        let identity = IdentitySpec {
+            column: "ID".to_string(),
+            seed: "1".to_string(),
+            increment: "1".to_string(),
+        };
+
+        let ddl =
+            mssql_create_table_ddl(&creation_table(), Some(&declared_metadata(Some(identity))))
+                .expect("render");
+
+        assert!(
+            ddl.contains("[ID] DECIMAL(38,0) IDENTITY(1, 1) NOT NULL,"),
+            "got: {ddl}"
+        );
+        assert!(ddl.contains("PRIMARY KEY ([Name], [ID])"), "got: {ddl}");
+    }
+
+    #[test]
+    fn mssql_create_table_refuses_default_with_statement_terminator_naming_the_column() {
+        let mut table = creation_table();
+        table.columns.as_mut().expect("columns")[3].default_value =
+            Some("0; DROP TABLE x".to_string());
+
+        let error = mssql_create_table_ddl(&table, Some(&declared_metadata(None)))
+            .expect_err("must refuse");
+
+        assert!(matches!(error, DbError::NotSupported(_)), "got: {error:?}");
+        assert!(
+            error.to_string().contains("default of column 'Balance'"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn mssql_create_table_refuses_type_with_statement_terminator_naming_the_column() {
+        let mut table = creation_table();
+        table.columns.as_mut().expect("columns")[1].type_name = "INT; DROP TABLE x".to_string();
+
+        let error = mssql_create_table_ddl(&table, Some(&declared_metadata(None)))
+            .expect_err("must refuse");
+
+        assert!(matches!(error, DbError::NotSupported(_)), "got: {error:?}");
+        assert!(
+            error.to_string().contains("type of column 'Name'"),
+            "got: {error}"
+        );
+    }
+
     // ── Fail-closed refusals ───────────────────────────────────────────
 
     #[test]
@@ -8155,6 +8516,24 @@ mod query_safety_tests {
         );
     }
 
+    #[test]
+    fn mssql_explain_refuses_a_required_read_only_enforcement_before_the_client_lock() {
+        let connection = lockless_connection();
+        connection
+            .poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let request = dbflux_core::ExplainRequest::new(dbflux_core::TableRef::new("orders"))
+            .with_query("SELECT 1")
+            .with_read_only(dbflux_core::ReadOnlyEnforcement::Required);
+
+        let outcome = connection.explain(&request);
+
+        assert!(
+            matches!(outcome, Err(DbError::NotSupported(_))),
+            "expected NotSupported, got {outcome:?}"
+        );
+    }
+
     /// The generated truncate, drop-index and version statements must stay
     /// byte-for-byte identical while the trait defaults move to `Result`.
     /// The lockless connection never opens a client, and these builders only
@@ -8205,6 +8584,7 @@ mod query_safety_tests {
             })),
             current_database: Mutex::new(None),
             ssh_tunnel: None,
+            route: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             spid: Arc::new(AtomicI32::new(0)),
             reconnect_config: Arc::new(tiberius::Config::new()),
@@ -8455,3 +8835,6 @@ mod query_safety_tests {
         })
     }
 }
+
+#[cfg(test)]
+mod constraint_codegen_tests;

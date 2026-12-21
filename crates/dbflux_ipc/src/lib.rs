@@ -3,6 +3,7 @@ pub mod audit;
 pub mod auth;
 pub mod auth_provider_client;
 pub mod auth_provider_protocol;
+pub mod daemon_socket;
 pub mod driver_protocol;
 pub mod envelope;
 pub mod framing;
@@ -10,7 +11,10 @@ pub mod protocol;
 pub mod secret_provider;
 pub mod socket;
 
-pub use app_control_client::{send_app_control_request, send_focus_request};
+pub use app_control_client::{
+    APP_CONTROL_STARTUP_TIMEOUT, APP_CONTROL_TIMEOUT, send_app_control_request,
+    send_app_control_request_within, send_focus_request,
+};
 
 pub use audit::{
     AuditEventEmitDto, EventCategoryDto, EventOutcomeDto, EventSeverityDto, ExternalAuditEmitter,
@@ -34,6 +38,7 @@ pub use auth_provider_protocol::{
     LoginUrlProgress, ResolveCredentialsRequest, ResolvedCredentialsDto, ValidateSessionRequest,
     parse_auth_profile,
 };
+pub use daemon_socket::{ConnectionCallOptions, call_connection, db_error_response};
 pub use driver_protocol::{
     DriverCapability, DriverHelloRequest, DriverHelloResponse, DriverRequestBody,
     DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope, DriverRpcError,

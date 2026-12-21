@@ -149,6 +149,26 @@ components:
     development: "개발"
     staging: "스테이징"
     production: "운영"
+  environment_rule:
+    none: "규칙 없음"
+    warn_only: "경고만"
+    typed_confirmation: "입력 확인 필요"
+    require_approval: "승인 필요"
+    block_destructive: "파괴적 작업 차단"
+    read_only: "읽기 전용"
+  environment_rule_hint:
+    none: "추가 제어 없음"
+    warn_only: "경고 후 실행"
+    typed_confirmation: "연결 이름을 입력"
+    require_approval: "사람의 승인을 기다림"
+    block_destructive: "일반 쓰기는 실행됨"
+    read_only: "읽기만 가능"
+  environment_tone:
+    neutral: "중립"
+    info: "정보"
+    success: "성공"
+    warning: "경고"
+    danger: "위험"
   value_panel:
     empty: 선택된 셀이 없습니다
     error:
@@ -330,6 +350,12 @@ connection_manager:
     none: "없음"
     help: "이 연결이 가리키는 환경을 표시합니다."
     label: "환경"
+  safety_rule:
+    label: "안전 규칙"
+    inherit: "환경 규칙 사용"
+    help: "%{environment} 환경은 %{rule}을(를) 사용합니다. 연결 규칙은 여기에 더해집니다. 각 문장에는 두 규칙 중 더 엄격한 쪽이 적용됩니다."
+    help_no_rule: "%{environment} 환경에는 규칙이 없으므로 연결 규칙만 적용됩니다."
+    help_no_environment: "이 연결에는 환경이 없으므로 연결 규칙만 적용됩니다."
   enter_as:
     uri: "연결 URI"
     fields: "필드"
@@ -1543,6 +1569,12 @@ document:
       dont_ask_again: "다시 묻지 않기"
       cancel: 취소
       run_anyway: 그래도 실행
+      typed_title: "데이터 변경 확인"
+      typed_title_schema: "스키마 변경 확인"
+      typed_body: "이 문은 %{connection}의 데이터를 변경합니다."
+      typed_label: "확인하려면 %{name}을(를) 입력하세요"
+      typed_placeholder: "연결 이름"
+      typed_mismatch: "입력한 텍스트가 연결 이름과 일치하지 않습니다."
       kind:
         delete_no_where:
           title: WHERE 없는 DELETE
@@ -1631,6 +1663,7 @@ document:
         connecting: "데이터베이스 '%{database}'에 연결하는 중입니다. 잠시 기다려 주세요…"
         redis_flush_disabled: 설정에서 FLUSHALL / FLUSHDB가 비활성화되어 있습니다
         read_only_profile: "이 연결의 프로필이 읽기 전용으로 설정되어 있습니다. 여기서는 데이터를 읽는 문만 실행됩니다."
+      result_tab_failed: 실패
       result_title:
         query_failed: 쿼리 실패
         script_failed: 스크립트 실패
@@ -2630,6 +2663,66 @@ document:
       no_columns_selected: "읽을 열이 선택되지 않았습니다."
       column_out_of_range: "%{index}번 열이 없습니다. 파일의 열은 %{count}개입니다."
   governance:
+    machine:
+      status_pending: "대기 중 %{count}"
+      subtitle: "사람의 확인을 기다리며 보류된 호출 — 이 컴퓨터와 연결된 머신의 것"
+      live_one: "이 컴퓨터와 머신 1대에서 실시간"
+      live_other: "이 컴퓨터와 머신 %{count}대에서 실시간"
+      this_computer: "이 컴퓨터"
+      filter_local: "이 컴퓨터만 표시"
+      filter_machine: "%{machine}만 표시"
+      chip_unreachable: "%{machine} · 연결 불가"
+      pending_one_down: "대기 중 · %{count} · %{machine}에 연결할 수 없음"
+      pending_many_down: "대기 중 · %{count} · 머신 %{machines}대에 연결할 수 없음"
+      new: "새 항목"
+      arrived: "%{ago} 전 도착"
+      last_seen: "마지막 확인 %{ago} 전"
+      approve: "승인"
+      approve_hint: "에이전트의 호출은 다시 시도할 때 한 번 실행됩니다."
+      client: "클라이언트"
+      client_id: "클라이언트 ID %{id}"
+      machine: "머신"
+      connected_line: "연결됨 · v%{version}"
+      down_line: "연결할 수 없음"
+      policy: "정책"
+      rows_affected: "영향받는 행"
+      rows_estimated: "%{rows} (추정)"
+      rows_source: "%{machine}이(가) 읽기 전용으로 추정"
+      rows_unavailable: "사용할 수 없음"
+      runs_as: "실행 사용자"
+      runs_as_value: "%{connection}의 %{user}"
+      runs_as_hint: "머신의 데이터베이스 사용자"
+      runs_as_unknown: "알 수 없음"
+      transaction: "트랜잭션"
+      tx_single: "단일 트랜잭션"
+      tx_unknown: "알 수 없음"
+      plan_title: "실행될 내용"
+      plan_hint: "%{machine}이(가) 보유한 그대로, 시크릿은 가려짐"
+      plan_arguments_hint: "%{machine}이(가) 문장을 만들지 못했습니다. 보유 중인 인수이며 시크릿은 가려졌습니다"
+      sample_title: "영향받는 행 샘플"
+      sample_hint: "%{total} 중 %{shown}, %{machine}에서 읽기 전용 트랜잭션으로 읽음"
+      sample_hint_all: "%{shown}행, %{machine}에서 읽기 전용 트랜잭션으로 읽음"
+      sample_unavailable: "샘플 없음: %{reason}"
+      status_approved: "승인됨"
+      status_rejected: "거부됨"
+      status_elsewhere: "다른 곳에서 결정됨"
+      not_audited_title: "결정은 적용되었지만 감사 기록이 쓰이지 않음"
+      not_audited_approve: "%{machine}이(가) %{tool}을(를) 승인했지만 감사 행을 쓰지 못했습니다(audit_unavailable). 결정은 유지됩니다: 에이전트의 다음 동일한 호출이 한 번 실행됩니다. 다시 승인하지 마세요."
+      not_audited_reject: "%{machine}이(가) %{tool}을(를) 거부했지만 감사 행을 쓰지 못했습니다(audit_unavailable). 결정은 유지됩니다: 호출은 거부됩니다. 다시 거부하지 마세요."
+      not_audited_note: "이 결정은 감사 로그에 없습니다. 머신의 감사 데이터베이스를 확인하세요. %{machine}이(가) 제시간에 응답하지 않았다면, 머신이 적용한 내용을 보고할 때 항목이 갱신됩니다."
+      gone_title: "이미 결정됨"
+      gone_body: "%{tool}은(는) 더 이상 %{machine}에서 대기 중이 아닙니다. 당신의 결정이 도착하기 전에 다른 데스크톱에서 누군가 결정했거나 만료되었습니다(pending_not_found). 클릭은 아무것도 바꾸지 않았고, 항목은 목록에서 사라집니다."
+      unreachable_title: "%{machine}에 연결할 수 없음"
+      unreachable_body: "%{detail}. 결정은 머신으로 전달되므로 링크가 복구될 때까지 승인과 거부는 꺼져 있습니다. 호출은 %{machine}에 보류된 채 남고, 다시 연결되면 목록이 갱신됩니다."
+      detail_loading: "%{machine}에서 호출을 읽는 중…"
+      detail_failed: "%{machine}에서 호출을 읽을 수 없습니다"
+      decision_failed: "%{machine}에 결정이 적용되지 않았습니다"
+      arrival_title: "%{machine}의 새 승인 요청"
+      arrival_body: "%{connection}의 %{tool}, 요청자 %{actor}. 이미 목록에 있으며 선택은 움직이지 않았습니다."
+      rejected_title: "%{tool}을(를) 거부했습니다"
+      rejected_body: "%{machine}이(가) 사유를 기록하고 %{actor}에게 보냈습니다. 결정은 감사 로그에 있습니다."
+      approved_title: "%{tool}을(를) 승인했습니다"
+      approved_body: "%{machine}이(가) 결정을 기록했습니다. %{actor}의 호출은 다시 시도할 때 한 번 실행됩니다. 결정은 감사 로그에 있습니다."
     refresh: "새로 고침"
     no_pending: "대기 중인 실행이 없습니다"
     execution_plan: "실행할 내용"
@@ -3747,6 +3840,8 @@ document:
         one: "불완전한 집계 행 %{count}개가 있어 쿼리에서 제외됩니다"
         many: "불완전한 집계 행 %{count}개가 있어 쿼리에서 제외됩니다"
   schema_diff:
+    refusal:
+      table_alter: "%{table}을(를) 요청한 대로 변경할 수 없습니다: %{cause}"
     action:
       apply: "적용…"
       compute_diff: 차이 계산
@@ -3758,9 +3853,18 @@ document:
     change:
       column_added: "열 추가: %{name} %{type_name}"
       column_removed: "열 삭제: %{name}"
+      column_renamed: "열 이름 변경: %{from} → %{to}"
       default_dropped: "%{column}의 기본값 삭제"
       default_set: "%{column}의 기본값을 %{value}(으)로 설정"
-      foreign_key_changed: 외래 키 변경
+      check_added: "CHECK 제약 조건 %{name} 추가"
+      check_modified: "CHECK 제약 조건 %{name} 변경"
+      check_removed: "CHECK 제약 조건 %{name} 삭제"
+      foreign_key_added: "외래 키 %{name} 추가"
+      foreign_key_modified: "외래 키 %{name} 변경"
+      foreign_key_removed: "외래 키 %{name} 삭제"
+      unique_added: "UNIQUE 제약 조건 %{name} 추가"
+      unique_modified: "UNIQUE 제약 조건 %{name} 변경"
+      unique_removed: "UNIQUE 제약 조건 %{name} 삭제"
       index_added: "인덱스 추가: %{name}"
       index_removed: "인덱스 삭제: %{name}"
       not_null: "%{column}을(를) NOT NULL로 설정"
@@ -3820,6 +3924,190 @@ document:
         create: 테이블 만들기
         drop: 테이블 삭제
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "이 연결은 읽기 전용입니다. 스키마를 변경할 수 없습니다."
+        not_relational: "스키마 편집은 관계형 데이터베이스에서만 사용할 수 있습니다."
+        no_ddl: "이 드라이버는 스키마 변경을 생성할 수 없습니다."
+        constraints_existing: "이 드라이버는 기존 테이블의 제약 조건을 변경할 수 없습니다. 새 테이블은 제약 조건을 선언할 수 있습니다."
+        focused: "테이블은 전체 데이터베이스의 스키마 다이어그램에서 편집합니다. 스키마 설계… 또는 구조 편집…으로 여세요."
+        columns_existing: "이 드라이버는 기존 테이블에 열을 추가할 수 없습니다."
+        create_table: "이 드라이버는 테이블을 만들 수 없습니다."
+        select_table: "먼저 테이블을 선택하세요."
+        rename_existing: "이 드라이버는 기존 테이블의 열 이름을 바꿀 수 없습니다."
+        alter_existing: "이 드라이버는 기존 테이블 열의 형식, NULL 허용 여부, 기본값을 변경할 수 없습니다."
+        drop_column_existing: "이 드라이버는 기존 테이블의 열을 삭제할 수 없습니다."
+      bar:
+        add_table: "테이블 추가"
+        add_column: "열 추가"
+        foreign_key: "외래 키…"
+        discard: "취소"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "대기 중인 변경 %{count}개"
+          many: "대기 중인 변경 %{count}개"
+        tables:
+          one: "테이블 %{count}개"
+          many: "테이블 %{count}개"
+        no_pending: "대기 중인 변경 없음"
+        errors:
+          one: "오류 %{count}개"
+          many: "오류 %{count}개"
+        loading: "테이블 세부 정보 불러오는 중…"
+        review: "변경 사항 검토"
+        review_invalid: "검토하기 전에 표시된 오류를 수정하세요."
+        errors_hint: "클릭하면 해당 테이블이 선택됩니다"
+      discard:
+        confirm:
+          one: "대기 중인 변경 %{count}개를 취소할까요?"
+          many: "대기 중인 변경 %{count}개를 취소할까요?"
+        cancel: "닫기"
+        confirm_button: "변경 취소"
+      empty:
+        title: "이 스키마에는 테이블이 없습니다"
+        create_first: "첫 번째 테이블 만들기"
+      fk:
+        hint_drag: "열 위에서 놓으면 외래 키가 만들어집니다 · Esc로 취소"
+        hint_source: "원본 열 선택 · ↑↓ 선택 · Enter 확인 · Esc 취소"
+        hint_target: "대상 열 선택 · ↑↓ 선택 · Enter 생성 · Esc 취소"
+        ok_primary_key: "%{from} = %{to} · %{column}은(는) 기본 키입니다"
+        ok_unique: "%{from} = %{to} · %{column}은(는) 고유합니다"
+        err_type: "%{from}은(는) %{to}와(과) 일치하지 않습니다. 열 형식을 바꾸거나 다른 열을 선택하세요."
+        err_not_unique: "%{table}.%{column}은(는) 고유하지 않습니다. 외래 키는 기본 키 또는 고유 열을 참조해야 합니다."
+        err_no_columns: "열을 하나 이상 선택하세요."
+        err_count_mismatch: "외래 키는 %{local}이지만 %{referenced}을 참조합니다."
+        count_columns_one: "열 1개"
+        count_columns_many: "열 %{count}개"
+      marker:
+        new: "신규"
+        dropped: "삭제"
+        changed: "변경됨"
+        renamed: "이름 변경"
+        was: "이전: %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "테이블 세부 정보를 불러오지 못했습니다: %{error}"
+        no_pending: "검토할 대기 중인 변경 사항이 없습니다."
+        refresh_failed: "데이터베이스에서 스키마를 다시 불러오지 못했습니다: %{error}"
+        table_vanished: "%{table} 테이블이 데이터베이스에 더 이상 없습니다. 스키마를 다시 불러오거나 변경 사항을 취소하세요"
+        connection_changed: "미리보기 이후 연결이 변경되었습니다. 변경 사항을 다시 검토하세요"
+      review:
+        title: "검토"
+        changes:
+          one: "변경 %{count}개"
+          many: "변경 %{count}개"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "적용 %{count}개"
+        unsupported: "지원 안 됨 %{count}개"
+        group_by: "그룹 기준"
+        group_table: "테이블"
+        group_order: "적용 순서"
+        note: "현재 스키마와 비교 · 번호는 적용 순서 · 아직 아무것도 실행되지 않았습니다"
+        new_table: "새 테이블"
+        drop_table: "테이블 삭제"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "이 변경은 적용 계획에 포함되어 있지 않습니다."
+        rebuild_shared: "이 테이블의 첫 번째 변경에 표시된 테이블 재구성의 일부입니다."
+        driver_plan:
+          summary:
+            one: "테이블 %{table} 재구성 · %{count}단계"
+            many: "테이블 %{table} 재구성 · %{count}단계"
+          note:
+            one: "-- %{table}: 드라이버가 재구성합니다. 예시 단계 %{count}개는 검토 화면에 있으며 이 스크립트에서 실행되지 않습니다"
+            many: "-- %{table}: 드라이버가 재구성합니다. 예시 단계 %{count}개는 검토 화면에 있으며 이 스크립트에서 실행되지 않습니다"
+          rebuilt: "드라이버가 이 테이블을 재구성합니다. 복사본을 만들고 행을 옮긴 다음 교체합니다."
+          show: "계획 보기"
+          hide: "계획 숨기기"
+        failure:
+          title: "적용이 중간에 멈췄습니다"
+          applied: "적용됨: %{tables}"
+          failed: "실패: %{tables}"
+          not_attempted: "시도하지 않음: %{tables}"
+          none: "없음"
+          counts: "테이블 %{total}개 중 %{applied}개를 적용했습니다. 테이블 이름은 알 수 없습니다."
+        dependent:
+          badge: "종속"
+          recreate: "외래 키 %{name} 다시 만들기"
+          drop: "외래 키 %{name} 삭제"
+          add: "외래 키 %{name} 추가"
+          why: "사용자가 아닌 플래너가 추가했습니다: 이 변경 집합의 다른 변경이 이 외래 키를 깨뜨리므로 먼저 삭제하고 나중에 다시 만듭니다."
+        blocked:
+          unsupported: "지원되지 않는 변경을 되돌리거나 수정할 때까지 적용할 수 없습니다: %{reason}"
+          unsupported_title: "이 드라이버는 일부 변경 사항을 적용할 수 없습니다"
+          unsupported_body: "지원되지 않는 변경 사항을 되돌리거나 수정해야 적용할 수 있습니다. 사유는 각 행에 표시됩니다."
+          title: "이 변경 사항들은 함께 적용할 수 없습니다"
+          footer: "위의 문제를 해결하기 전에는 적용할 수 없습니다."
+          summary: "드라이버가 이 변경 묶음의 일부를 거부했습니다. 아무것도 실행되지 않았습니다."
+          details: "드라이버가 알려 준 세부 정보"
+          changeset: "이 변경 사항들은 함께 적용할 수 없습니다: %{reason}"
+        atomic: "모든 문이 하나의 트랜잭션으로 실행됩니다. 하나라도 실패하면 아무것도 적용되지 않습니다."
+        not_atomic: "원자적이지 않음: 문이 실패하면 그 이전 문은 적용된 채로 남습니다."
+        destructive:
+          one: "파괴적인 변경 %{count}개는 실행 전에 확인을 요청합니다."
+          many: "파괴적인 변경 %{count}개는 실행 전에 확인을 요청합니다."
+        apply: "적용…"
+        close: "닫기"
+        preparing: "변경 사항을 준비하는 중…"
+        applying: "DDL 문 %{count}개 적용 중…"
+        refreshing: "데이터베이스에서 스키마를 다시 불러오는 중…"
+        failed_kept: "실행된 문은 유지되었습니다. 남은 변경 사항이 아래에 다시 표시됩니다."
+        locked: "문이 실행되는 동안 다이어그램이 잠깁니다."
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "열"
+        constraints: "제약 조건"
+        add_constraint: "제약 조건 추가"
+        locked:
+          cannot: "%{driver}에서는 기존 테이블의 제약 조건을 아직 변경할 수 없습니다."
+          can: "열은 계속 %{actions} 수 있습니다."
+          added: "추가할"
+          renamed: "이름을 바꿀"
+          dropped: "삭제할"
+          join: "%{list}, %{last}"
+        footer: "변경 내용은 다이어그램에 준비됩니다. 적용하기 전에는 아무것도 실행되지 않습니다."
+        footer_canvas: "캔버스"
+        none: "없음"
+        revert: "되돌리기"
+        drop: "삭제"
+        drop_note: "이 열의 데이터가 삭제됩니다"
+        drop_confirm: "이 행을 삭제할까요?"
+        col:
+          name: "이름"
+          type: "형식"
+          nullable: "Null"
+          default: "기본값"
+          key: "키"
+        kind:
+          primary_key: "기본 키"
+          foreign_key: "외래 키"
+          unique: "고유"
+          check: "CHECK"
+        placeholder:
+          value: "값"
+        changes:
+          one: "변경 %{count}개"
+          many: "변경 %{count}개"
+        constraints_count:
+          one: "제약 조건 %{count}개"
+          many: "제약 조건 %{count}개"
+        form:
+          name: "이름"
+          columns: "열"
+          ref_table: "참조 테이블"
+          ref_columns: "참조 열"
+          on_delete: "삭제 시"
+          on_update: "업데이트 시"
+          expression: "식"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "외래 키"
+          title_unique: "고유 제약 조건"
+          title_check: "Check 제약 조건"
+          hint_constraint: "제약 조건"
+          hint_this_table: "현재 테이블"
+          hint_schema_table: "스키마.테이블"
+          stage_add: "제약 조건 추가"
+          stage_change: "변경 준비"
     error:
       connection_unavailable: 연결을 찾을 수 없거나 활성 상태가 아닙니다
       fetch_table_details_failed: "테이블 세부 정보를 가져오지 못했습니다: %{error}"
@@ -3846,6 +4134,10 @@ document:
       compact: 컴팩트
       left_right: 왼쪽에서 오른쪽
       snowflake: 스노우플레이크
+    find:
+      title: "테이블 찾기"
+      placeholder: "이름으로 테이블 찾기…"
+      no_match: "\"%{query}\"와(과) 일치하는 테이블이 없습니다"
     menu:
       copy_as: 다른 형식으로 복사
       copy_as_dbml: DBML로 복사
@@ -3876,6 +4168,8 @@ document:
       sql_copied: 스키마를 SQL로 내보냈습니다 (클립보드에 복사됨)
       sql_failed: "SQL 내보내기 실패: %{error}"
     toolbar:
+      mode_view: "보기"
+      mode_edit: "편집"
       arrange: 정렬
       counter: "테이블 %{tables}개 · 관계 %{relations}개"
       export: 내보내기
@@ -4329,9 +4623,25 @@ dump_analysis:
   error:
     no_dialog: 이 환경에서는 파일 선택기를 사용할 수 없습니다.
     unsupported_extension: "등록된 드라이버가 '.%{extension}' 파일을 분석할 수 없습니다."
+environment_safety:
+  refused_read_only: "이 연결은 안전 규칙에 따라 읽기 전용입니다. 여기서는 데이터를 읽는 문만 실행됩니다."
+  refused_destructive: "이 연결의 환경 규칙이 파괴적인 작업을 차단합니다. 문이 실행되지 않았습니다."
+  queued: "이 연결의 환경 규칙은 승인을 요구합니다. 문이 승인 대기열에 추가되었으며 실행되지 않았습니다. 승인된 후 다시 실행하세요."
+  approval_requires_mcp: "이 연결의 환경 규칙은 승인을 요구하며 MCP 기능이 필요합니다. 문이 실행되지 않았습니다."
+  approval_unavailable: "이 연결의 환경 규칙은 승인을 요구하지만 이 작업에는 승인 경로가 없습니다. 작업이 실행되지 않았습니다."
+  warning: "이 연결의 환경에는 안전 규칙이 있습니다. 이 문은 데이터를 변경합니다."
+  not_run_title: "문이 실행되지 않음"
+  warning_title: "안전 규칙: %{rule}"
+  queued_title: "승인 대기 중"
+  rule_line: "규칙: %{rule}"
+  confirmation_missing: "이 연결의 환경 규칙은 입력 확인을 요구하며 이 문은 확인되지 않았습니다. 문이 실행되지 않았습니다."
+  environment_rule_line: "%{environment} 규칙: %{rule}"
+  connection_rule_line: "연결 규칙: %{rule}"
+  no_rule_line: "%{environment}에는 안전 규칙이 없습니다."
 errors:
   action:
     view_in_audit: 감사에서 보기
+    diagnose: 진단
   correlation:
     detail: "상관 관계 ID: %{id}"
     clipboard: "%{summary}\n상관 관계 ID: %{id}"
@@ -4355,6 +4665,7 @@ form:
     dynamic_auth_profile_required: 동적 값 소스에는 인증 프로필이 필요합니다. 접근 탭에서 선택하세요.
     auth_profile_no_provider: "선택한 인증 프로필 '%{name}'에 동적 값 소스를 위한 등록된 공급자가 없습니다."
     unknown_hook: "알 수 없는 %{label} 훅 '%{token}'입니다. 설정 > 훅에서 구성하세요"
+    environment_not_found: "선택한 환경이 더 이상 존재하지 않습니다. 기본 탭에서 환경을 선택하세요."
   action:
     updating: 업데이트 중
     saving: 저장하는 중
@@ -4368,6 +4679,7 @@ form:
     test_cleanup_warning: "%{primary_error} (정리 경고: %{cleanup_error})"
     detached_hook_cleanup_failed: "프로필 '%{profile_name}' (%{profile_id})에 대해 분리된 테스트 훅 작업을 해제하지 못했습니다; 범위 작업 ID [%{task_ids}]: %{error}"
     aws_credentials_missing: "프로필 '%{name}'에 대한 AWS 자격 증명을 확인하지 못했습니다. ~/.aws/credentials에 자격 증명을 추가하거나(또는 환경 변수 / IAM 역할 사용) 다시 시도하세요. DBFlux는 AWS 액세스 키를 저장하지 않습니다 — 자격 증명은 AWS SDK가 직접 읽습니다."
+    uri_only_options: "%{options} 옵션을 사용하려면 연결 URI 모드를 유지하세요. 필드 모드로 전환하려면 URI에서 이 옵션을 제거하세요."
     pipeline_stage_failed: "파이프라인 단계 '%{stage}': %{source}"
   task:
     test_connection: "연결 테스트 — %{name}"
@@ -4557,8 +4869,8 @@ modals:
   mutation_confirm:
     title: 변경 확인
     sample_unavailable: 샘플 미리보기를 사용할 수 없습니다
-    type_to_confirm_label: "확인하려면 테이블 이름을 입력하세요:"
-    type_to_confirm_placeholder: 확인하려면 테이블 이름을 입력하세요
+    type_to_confirm_label: "확인하려면 %{text}을(를) 입력하세요:"
+    type_to_confirm_placeholder: "확인하려면 입력하세요"
     opt_in_label: 이 작업이 데이터를 변경한다는 것을 이해했습니다
     cancel: 취소
     confirm: 확인
@@ -4578,10 +4890,19 @@ modals:
     change:
       new_column: 새 컬럼
       removed: 삭제됨
+      renamed: 이름 변경됨
       type_changed: 타입 변경
       nullability_changed: NULL 허용 여부 변경
       pk_changed: PK 변경
-      fk_changed: FK 변경
+      fk_added: "FK 추가됨"
+      fk_modified: "FK 변경"
+      fk_removed: "FK 삭제됨"
+      unique_added: "UNIQUE 추가됨"
+      unique_modified: "UNIQUE 변경"
+      unique_removed: "UNIQUE 삭제됨"
+      check_added: "CHECK 추가됨"
+      check_modified: "CHECK 변경"
+      check_removed: "CHECK 삭제됨"
       default_changed: 기본값 변경
       index_added: 인덱스 추가
       index_removed: 인덱스 삭제
@@ -4772,8 +5093,29 @@ palette:
       name: "패널 작업 열기…"
     analyze_dump_file:
       name: "데이터베이스 덤프 분석…"
+    schema_toggle_edit:
+      name: "스키마: 보기와 편집 전환"
+    schema_add_table:
+      name: "스키마: 테이블 추가"
+    schema_add_column:
+      name: "스키마: 열 추가"
+    schema_foreign_key:
+      name: "스키마: 외래 키 만들기"
+    schema_rename_table:
+      name: "스키마: 테이블 이름 바꾸기"
+    schema_review_changes:
+      name: "스키마: 변경 사항 검토"
+    schema_discard_changes:
+      name: "스키마: 변경 사항 버리기"
+    schema_design:
+      name: "스키마: 스키마 설계…"
+    schema_find_table:
+      name: "스키마: 테이블 찾기…"
+    schema_apply_changes:
+      name: "스키마: 변경 사항 적용…"
   category:
     editor: 편집기
+    schema: 스키마
     tabs: 탭
     results: 결과
     connections: 연결
@@ -5239,6 +5581,19 @@ settings:
       layout_left_right: 왼쪽-오른쪽 레이아웃
       layout_snowflake: 스노우플레이크 레이아웃
       layout_compact: 컴팩트 레이아웃
+      schema_toggle_edit: 보기와 편집 전환
+      schema_add_table: 테이블 추가
+      schema_add_column: 열 추가
+      schema_foreign_key: 외래 키 만들기
+      schema_discard_changes: 스키마 변경 취소
+      schema_design: "스키마 설계"
+      schema_find_table: "테이블 찾기"
+      schema_apply_changes: "스키마 변경 사항 적용"
+      schema_add_constraint: "제약 조건 추가"
+      schema_rename_table: "테이블 이름 바꾸기"
+      schema_revert_row: "행 되돌리기"
+      schema_review_changes: "스키마 변경 사항 검토"
+      schema_review_group_by: "검토를 테이블 또는 적용 순서로 묶기"
       extend_select_left: 왼쪽으로 선택 확장
       extend_select_right: 오른쪽으로 선택 확장
       move_to_row_start: 행 시작으로 이동
@@ -5310,6 +5665,7 @@ settings:
       notifications: 알림
       query_builder: "쿼리 빌더"
       document_builder: "문서 빌더"
+      schema_inspector: "스키마 인스펙터"
       chart: "차트"
       dashboard: "대시보드"
       add_panel_picker: "패널 추가 선택기"
@@ -5799,6 +6155,47 @@ settings:
       host_and_user_required: 호스트와 사용자는 필수입니다
       save_failed: "SSH 터널 프로필을 저장하지 못했습니다: %{error}"
       delete_failed: "SSH 터널 프로필을 삭제하지 못했습니다: %{error}"
+      test_failed: "SSH 터널 테스트 실패: %{error}"
+    host_key:
+      unknown_title: "알 수 없는 호스트 키"
+      unknown_body: "이 호스트는 아직 등록되지 않았습니다. 이 호스트를 신뢰하기 전에, 이 연결이 아니라 이미 신뢰하는 채널 — 호스팅 콘솔 — 에서 이 지문을 비교하세요."
+      presented_fingerprint: "제시된 지문"
+      trust: "이 호스트 신뢰"
+      trust_hint: "정확히 이 지문을 기록합니다. 클릭하기 전에 키가 바뀌면 거부됩니다."
+      changed_title: "호스트 키가 변경됨"
+      changed_body: "이 호스트가 등록된 키와 다른 키를 제시했습니다. 서버를 다시 설치했을 수도 있고, 그 자리에서 응답하는 다른 누군가일 수도 있습니다. DBFlux는 SSH 자격 증명이나 데이터베이스 쿼리를 보내기 전에 중단했습니다."
+      recorded: "등록됨"
+      presented_now: "현재 제시됨"
+      mismatch: "불일치"
+      attack_title: "공격일 수 있습니다"
+      attack_body: "여기에는 신뢰 작업이 없습니다. 이 호스트를 다시 설치했다면 기록된 호스트 키 아래에서 해당 키를 제거하고 다시 테스트하여 새 키를 비교하세요. 그렇지 않다면 이 연결을 가로챈 것으로 간주하세요."
+      trust_failed_title: "이 호스트를 신뢰하지 못했습니다"
+      trust_failed: "이 호스트 신뢰 실패: %{error}"
+      open_settings: "설정 열기"
+      open_settings_hint: "SSH 터널의 기록된 호스트 키를 엽니다. 이전 키는 여기에서 제거할 수 있습니다."
+    host_keys:
+      title: "기록된 호스트 키"
+      hint: "이 데스크톱이 SSH 터널에 대해 신뢰하는 호스트입니다. 키를 제거하면 다시 신뢰할 때까지 다음 연결이 해당 호스트를 거부합니다."
+      empty: "기록된 호스트 키 없음"
+      remove: "제거"
+      remove_aria: "%{host}의 기록된 키 제거"
+      load_failed: "기록된 호스트 키를 읽지 못했습니다: %{error}"
+      remove_failed: "기록된 호스트 키를 제거하지 못했습니다: %{error}"
+      search_placeholder: "호스트, 포트 또는 지문 검색"
+      search_aria: "기록된 호스트 키 검색"
+      count: "· %{total}"
+      count_filtered: "· %{total}개 중 %{shown}개"
+      thousands_separator: ","
+      count_aria: "기록된 호스트 키 %{total}개"
+      count_filtered_aria: "기록된 호스트 키 %{total}개 중 %{shown}개"
+      clear_filter: "필터 지우기"
+      no_match: "“%{query}”와(과) 일치하는 기록된 호스트 키가 없습니다"
+      no_match_hint: "검색은 호스트, 포트, SHA256 지문을 대상으로 합니다."
+      arrived_hint: "키가 변경됨 경고의 호스트로 필터링되었습니다. 해당 키를 제거한 뒤 터널을 다시 테스트하여 새 지문을 비교하세요."
+      sorted: "호스트, 포트 순으로 정렬"
+      hint_move: "이동"
+      hint_jump: "점프"
+      hint_remove: "제거"
   proxies:
     group:
       authentication: "인증"
@@ -5899,6 +6296,40 @@ settings:
       save_failed_copy: "저장하지 못했습니다: %{error}"
     toast:
       saved: 감사 설정을 저장했습니다.
+  environments:
+    title: "환경"
+    subtitle: "연결이 실행되는 위치에 이름을 붙이고, 변경이 도달하기 전에 DBFlux가 무엇을 할지 정합니다."
+    built_in: "기본 제공"
+    custom: "사용자 지정"
+    column_tag: "태그"
+    column_name: "이름"
+    column_tone: "톤"
+    column_rule: "안전 규칙"
+    built_in_badge: "기본 제공"
+    built_in_locked: "기본 제공 환경은 이름을 바꾸거나 삭제할 수 없습니다"
+    delete: "환경 삭제"
+    name_aria: "환경 이름"
+    tone_aria: "%{name}의 톤"
+    rule_aria: "%{name}의 안전 규칙"
+    empty_title: "사용자 지정 환경이 아직 없습니다"
+    empty_body: "개발, 스테이징, 운영이 아닌 연결(예: QA나 데모)을 위해 아래에서 추가하세요."
+    add_title: "환경 추가"
+    name_label: "이름"
+    name_placeholder: "예: 사전 운영"
+    name_help: "탭, 사이드바 행, 상태 표시줄에 짧은 태그로 표시됩니다."
+    tone_label: "톤"
+    tone_help: "톤은 앱 팔레트에서 가져오므로 어두운 테마와 밝은 테마 모두에서 태그가 잘 보입니다."
+    rule_label: "안전 규칙"
+    rule_help: "이 환경의 모든 연결에 적용됩니다."
+    add_button: "환경 추가"
+    used_by_one: "%{name} 환경을 연결 1개가 사용 중입니다."
+    used_by_many: "%{name} 환경을 연결 %{count}개가 사용 중입니다."
+    used_hint: "삭제하기 전에 해당 연결을 다른 환경으로 옮기세요."
+    name_required: "환경 이름을 입력하세요."
+    name_taken: "이름이 %{name}인 환경이 이미 있습니다."
+    save_failed: "환경을 저장하지 못했습니다: %{error}"
+    delete_failed: "환경을 삭제하지 못했습니다: %{error}"
+    load_failed: "환경을 읽지 못했습니다: %{error}"
   snippets:
     header:
       title: "스니펫"
@@ -5967,6 +6398,7 @@ settings:
     proxies: "프록시"
     auth_profiles: "인증 프로필"
     connection: "연결"
+    environments: "환경"
     hooks: 훅
     drivers: 드라이버
     services: "RPC 서비스"
@@ -6024,6 +6456,8 @@ sidebar:
     browse_event_streams: 이벤트 스트림 탐색
     view_schema: 스키마 보기
     view_schema_diagram: 스키마 다이어그램 보기
+    edit_structure: "구조 편집…"
+    design_schema: "스키마 설계…"
     view_relationships: 관계 보기
     refresh: 새로고침
     generate_sql: SQL 생성
@@ -6038,12 +6472,16 @@ sidebar:
     drop_collection: 컬렉션 삭제
     connect: 연결
     retry_connect: 다시 시도
+    diagnose: "진단…"
     dismiss_error: 오류 닫기
     disconnect: 연결 끊기
     edit: 편집
     duplicate: 복제
     rename: 이름 바꾸기
     export_ellipsis: 내보내기…
+    copy_to_machine: 머신으로 복사…
+    replace_remote_secret: "비밀 교체…"
+    remove_remote_profile: "머신에서 제거…"
     import_ellipsis: 가져오기…
     compare_schema: 스키마 비교…
     move_to: 이동
@@ -6633,6 +7071,8 @@ notifications:
     alert_body: "%{client}이(가) %{connection}에서 %{tool}(%{classification})을(를) 실행하려고 합니다"
     alert_body_many: "MCP 요청 %{count}개가 승인을 기다리고 있습니다"
     meta: "%{connection} · %{client} · %{waiting}"
+    meta_machine: "%{machine} · %{connection} · %{client} · %{waiting}"
+    stale: "마지막으로 확인된 상태"
     review: 검토
   update:
     meta: "%{channel} · 현재 %{current} · %{ago} 확인"
@@ -6642,3 +7082,591 @@ notifications:
     later: 나중에
   task:
     finished: "%{task} 완료"
+connection_diagnostics:
+  tab: "진단"
+  badge_failed: "실패"
+  action:
+    diagnose: "진단"
+    stop: "중지"
+    copy_markdown: "Markdown으로 복사"
+    run_again: "다시 실행"
+    go_to_authentication: "인증으로 이동"
+  copied: "진단 보고서를 Markdown으로 복사했습니다"
+  group:
+    reach_server: "서버에 도달"
+    use_database: "데이터베이스 사용"
+  title:
+    failed: "10단계 중 %{number}단계에서 %{step} 실패"
+    passed: "지원되는 모든 검사를 통과했습니다"
+    stopped: "진단이 중지되었습니다"
+    running: "%{name} 진단 중…"
+    degraded:
+      one: "연결됨, 확인할 항목 1개"
+      many: "연결됨, 확인할 항목 %{count}개"
+  idle:
+    title: "아직 진단을 실행하지 않았습니다"
+    body: "진단은 설정, 네트워크, TLS, 로그인, 권한, 안전한 쿼리를 한 단계씩 확인합니다. 모든 검사는 읽기 전용입니다."
+  subtitle:
+    read_only: "검사는 읽기 전용입니다"
+    unsupported:
+      one: "이 드라이버에서는 검사 1개를 사용할 수 없습니다"
+      many: "이 드라이버에서는 검사 %{count}개를 사용할 수 없습니다"
+    running: "%{number}/10단계 · 각 검사는 읽기 전용 · 중지해도 완료된 단계는 유지됩니다"
+  count:
+    passed: "통과 %{count}"
+    warning: "경고 %{count}"
+    limited: "제한 %{count}"
+    failed: "실패 %{count}"
+    not_supported: "미지원 %{count}"
+    skipped: "건너뜀 %{count}"
+    pending: "대기 %{count}"
+  row:
+    running: "실행 중…"
+  detail:
+    not_a_failure: "실패가 아닙니다"
+  footnote: "미지원과 건너뜀은 보고서를 실패로 만들지 않습니다. Markdown으로 복사하면 비밀번호, 토큰, URI의 자격 증명이 [REDACTED]로 바뀝니다."
+  error:
+    interrupted: "진단이 예기치 않게 중단되었습니다"
+    password_unreadable: "시스템 키링에서 저장된 비밀번호를 읽을 수 없습니다(잠겨 있을 수 있습니다). 잠금을 해제한 뒤 진단을 다시 실행하거나 비밀번호를 입력하세요."
+  label:
+    title: "연결 진단"
+    profile: "프로필"
+    driver: "드라이버"
+    verdict: "결과"
+    counts: "검사"
+    total_duration: "소요 시간"
+    step: "단계"
+    outcome: "결과"
+    summary: "요약"
+    duration: "소요 시간"
+    suggested_fix: "권장 해결 방법"
+  step:
+    configuration: "설정"
+    dns: "DNS"
+    tunnel_and_proxy: "터널 및 프록시"
+    network_reachability: "네트워크 도달성"
+    tls: "TLS"
+    authentication: "인증"
+    database_selection: "데이터베이스 선택"
+    basic_permissions: "기본 권한"
+    metadata_access: "메타데이터 접근"
+    safe_query: "안전한 쿼리"
+  outcome:
+    passed: "통과"
+    warning: "경고"
+    limited: "제한됨"
+    failed: "실패"
+    not_supported: "지원되지 않음"
+    skipped: "건너뜀"
+  verdict:
+    passed: "통과"
+    degraded: "주의 필요"
+    failed: "실패"
+    stopped: "중지됨"
+  summary:
+    unknown: "알 수 없음"
+    configuration_valid: "설정이 올바릅니다"
+    resolved: "%{addresses}(으)로 확인됨"
+    no_tunnel_or_proxy: "터널이나 프록시가 설정되지 않았습니다"
+    tunnel_and_proxy_ready: "터널과 프록시가 준비되었습니다"
+    reachable: "%{address}에 %{latency}에 도달했습니다"
+    tls_negotiated: "%{version}, %{cipher}"
+    tls_not_used: "연결이 암호화되지 않았습니다"
+    authenticated:
+      both: "서버 %{server_version}에 %{user}(으)로 로그인했습니다"
+      user_only: "%{user}(으)로 로그인했습니다"
+      version_only: "서버 %{server_version}에 로그인했습니다"
+      neither: "로그인했습니다"
+    database_selected: "데이터베이스 %{database} 사용 중"
+    privileges_writable: "%{user}은(는) 쓰기가 가능합니다"
+    privileges_read_only: "%{user}은(는) 읽기 전용입니다"
+    privileges_unknown: "쓰기 권한을 확인할 수 없습니다"
+    metadata_listed:
+      one: "객체 1개를 나열했습니다"
+      many: "객체 %{count}개를 나열했습니다"
+    query_answered: "쿼리가 %{latency}에 응답했습니다"
+    slow_response: "느린 응답: %{latency}"
+    skipped_needs_sign_in: "로그인에 성공해야 합니다"
+    skipped_earlier_step_failed: "이전 단계가 실패했습니다"
+    skipped_cancelled: "이 단계 전에 중지됨"
+    not_supported_by_driver: "이 드라이버에서 지원되지 않습니다"
+    not_applicable: "이 연결에는 해당되지 않습니다"
+  fix:
+    check_configuration: "연결 설정을 검토하세요."
+    check_host_name: "호스트 이름과 DNS 설정을 확인하세요."
+    check_network_path: "포트, 방화벽, 서버 실행 여부를 확인하세요."
+    check_tunnel_and_proxy: "SSH 터널과 프록시 설정을 확인하세요."
+    check_tls_settings: "TLS 모드와 인증서를 확인하세요."
+    check_credentials: "사용자 이름, 비밀번호, 인증 프로필을 확인하세요."
+    check_database_name: "데이터베이스가 존재하고 접근 가능한지 확인하세요."
+    request_privileges: "관리자에게 부족한 권한을 부여해 달라고 요청하세요."
+    retry_later: "나중에 다시 시도하거나 서버 부하를 확인하세요."
+machines:
+  editor:
+    runs_on: "%{machine}에서 실행됩니다."
+    runs_on_detail: "쿼리, 스키마, 결과는 %{machine}에서 SSH를 통해 전달됩니다. 이 컴퓨터에서는 아무것도 실행되지 않습니다."
+    on_machine: "%{machine}에서"
+    state:
+      unreachable: "연결 불가"
+      keyring_locked: "잠김"
+  result:
+    footer:
+      stopped_at_rows: "%{machine}에서 %{rows}행에서 멈췄습니다 — 나머지를 보려면 쿼리를 좁히세요"
+      stopped_at_bytes: "%{machine}에서 %{size}에서 멈췄습니다 — 나머지를 보려면 쿼리를 좁히세요"
+      first_page_only: "처음 %{rows}행만 사용할 수 있습니다 — %{machine}이(가) 더 많은 페이지를 보관하지 못했습니다(%{reason}). 더 보려면 쿼리를 다시 실행하거나 LIMIT / OFFSET을 추가하세요."
+      loading_rows: "%{machine}에서 %{from}–%{to}행을 불러오는 중…"
+  profiles:
+    listing_failed: "%{machine}의 프로필을 나열하지 못했습니다"
+    list_failed_detail: "list_profiles 실패: %{cause}"
+    unexpected_reply: "머신이 프로필 목록이 아닌 응답을 보냈습니다"
+  confirm:
+    confirmed_on: "%{machine}에서 확인됩니다. 머신이 문구를 검사하고 한 번만 실행합니다."
+    expired_title: "확인이 만료되었습니다"
+    expired_body: "%{machine}이(가) 제시간에 문구를 받지 못해 구문을 실행하지 않았습니다. 다시 실행하면 확인을 다시 요청합니다."
+  group:
+    local: "이 컴퓨터"
+  section:
+    link: "머신 연결"
+    load_failed: "연결된 머신을 읽을 수 없습니다"
+  row:
+    attempt: "시도 %{attempt}회"
+    attempt_retry: "시도 %{attempt}회 · %{seconds}초 후 재시도"
+  state:
+    locked: "잠김"
+    no_store: "저장소 없음"
+    not_enrolled: "미등록"
+    connecting: "연결 중"
+    disconnected: "연결 끊김"
+    unreachable: "접근 불가"
+    host_key_changed: "호스트 키 변경됨"
+    no_ed25519_key: "ed25519 키 없음"
+    keyring_locked: "키링 잠김"
+    pin_altered: "고정 값 변경됨"
+    pin_file_unsafe: "고정 파일 안전하지 않음"
+  hint:
+    not_enrolled: "호스트 키가 아직 고정되지 않았습니다"
+    disconnected: "링크가 닫혔습니다"
+  action:
+    unlock: "잠금 해제"
+    enroll: "등록"
+    connect: "연결"
+    disconnect: "연결 끊기"
+    details: "자세히"
+    check_again: "다시 확인"
+    unlink: "링크 해제"
+  menu:
+    unlock: "시크릿 잠금 해제…"
+    enroll: "호스트 키 등록…"
+    connect: "연결"
+    disconnect: "연결 끊기"
+    details: "자세히…"
+    check_again: "다시 확인"
+    unlink: "머신 링크 해제…"
+  link:
+    title: "머신 연결"
+    step_machine: "머신"
+    step_host_key: "호스트 키"
+    name: "이름"
+    port: "포트"
+    host: "호스트"
+    user: "사용자"
+    identity: "ID 파일 (선택)"
+    identity_hint: "절대 경로입니다. 지정하면 ssh는 이 키만 제시합니다. 비밀번호와 키보드 대화형 로그인은 꺼져 있으며 ssh는 프롬프트를 띄우지 않습니다."
+    socket: "서버의 운영자 소켓"
+    bridge_note: "링크는 점프 호스트, 에이전트 포워딩, 로컬 명령 없이 ssh -F /dev/null 로 실행됩니다. 호스트 키가 고정되기 전에는 서버로 아무것도 전송되지 않습니다."
+    cancel: "취소"
+    read_key: "호스트 키 읽기"
+    scan_kept_fields: "이름, 사용자, ID 파일, 소켓 필드는 입력한 그대로입니다."
+  host_key:
+    title: "%{host}의 호스트 키"
+    intro: "이 지문을 서버 자체 콘솔에 표시된 지문과 비교한 뒤 아래에 다시 입력하세요. 이 서버에 SSH로 접속해 읽지 마세요. 아직 고정된 것이 없어 그 세션은 아무것도 증명하지 못합니다."
+    console_label: "서버 콘솔에서, 호스팅 업체 또는 이미 신뢰하는 다른 경로로"
+    copy_command: "명령 복사"
+    presented: "%{address}에서 제시됨 (ssh-keyscan, 자격 증명 전송 없음)"
+    warning_title: "이 컴퓨터가 아니라 콘솔에서 읽으세요"
+    warning_body: "ssh-keyscan은 해당 주소에서 응답하는 누구에게든 묻습니다. 비교 없이 표시된 값을 고정하면 응답한 상대를 그대로 고정하게 됩니다."
+    typed_label: "콘솔에서 읽은 지문"
+    typed_placeholder: "SHA256:…"
+    note: "비교는 정확히 일치해야 합니다. 일치하기 전에는 고정 값도, 키링 사본도, 머신 레코드도 기록되지 않습니다. 이 대화상자를 닫아도 아무것도 기록되지 않습니다."
+    fetching_title: "%{address}에 ssh-ed25519 호스트 키를 요청하는 중"
+    fetching_body: "ssh-keyscan은 자격 증명을 보내지 않습니다. 15초 후 포기합니다."
+    fetching_note: "키를 가져오는 동안에는 아무것도 기록되지 않습니다."
+    back: "뒤로"
+    pin: "호스트 키 고정 및 연결"
+    nothing_written_title: "아무것도 기록되지 않았습니다"
+  changed:
+    title: "호스트 키 변경됨: %{name}"
+    body: "서버가 %{name}에 고정된 호스트 키를 제시하지 않았습니다. DBFlux는 자격 증명, 쿼리, 프로필을 보내기 전에 중단했습니다."
+    pinned_label: "고정된 지문 (이 머신의 레코드 기준)"
+    hard_stop_title: "재시도, accept-new, 무시 없음"
+    hard_stop_body: "링크를 해제할 때까지 중단된 상태로 유지됩니다."
+    advice: "이 호스트를 다시 구축하거나 옮겼다면 머신 링크를 해제하고 콘솔에서 새 지문을 비교해 다시 등록하세요. 그렇지 않다면 VPS가 침해된 것으로 간주하세요. DBFlux 사용자, 감사 로그, 보관 중인 비밀이 모두 영향 범위입니다."
+    altered_title: "고정 값 변경됨: %{name}"
+    altered_body: "고정 파일과 키링 사본이 일치하지 않거나 키링에 사본이 없습니다. DBFlux는 자격 증명, 쿼리, 프로필을 보내기 전에 중단했습니다."
+    altered_advice: "누군가 등록 절차 밖에서 고정 값을 변경했습니다. 머신 링크를 해제하고 콘솔에서 지문을 비교해 다시 등록하세요."
+    copy: "세부 정보 복사"
+    close: "닫기"
+    unlink: "머신 링크 해제"
+  admin:
+    affects_title: "영향 범위"
+    cancel: "취소"
+    close: "닫기"
+    loading: "이 작업이 건드리는 항목을 머신에 묻는 중…"
+    progress_note: "이 대화상자를 닫아도 제거는 중단되지 않습니다. 결과는 알림으로 표시되며, 머신이 확인하면 사이드바에서 행이 사라집니다."
+    row_removing: "제거 중"
+    row_replacing: "교체 중"
+    kind:
+      database_password:
+        short: "데이터베이스 비밀번호"
+        title: "데이터베이스 비밀번호"
+      tunnel_password:
+        short: "SSH 터널 비밀번호"
+        title: "SSH 터널 비밀번호"
+      tunnel_private_key:
+        short: "SSH 터널 개인 키"
+        title: "SSH 터널 개인 키"
+      proxy_password:
+        short: "프록시 비밀번호"
+        title: "프록시 비밀번호"
+      tls_client_certificate:
+        short: "TLS 클라이언트 인증서와 키"
+        title: "TLS 클라이언트 인증서와 키"
+    refused:
+      check_again: "다시 확인"
+      try_again: "다시 시도"
+      unlock: "%{machine} 잠금 해제…"
+      gone: "머신에 해당 연결이 더 이상 없습니다. 목록은 자동으로 새로 고쳐집니다."
+      not_carried: "이 연결에는 해당 비밀이 없습니다."
+      not_supported: "이 머신은 여기서 연결을 관리할 수 없습니다. 서버를 업데이트하세요."
+      other_title: "머신이 거부했습니다"
+      store_locked_cause: "머신의 비밀 저장소가 잠겨 있습니다."
+      store_locked_title: "%{machine}의 비밀 저장소가 잠겨 있습니다"
+      unreachable_title: "%{machine}에 연결할 수 없습니다"
+    remove:
+      title: "%{machine}에서 %{name}을(를) 제거할까요?"
+      lead: "%{name}은(는) 저장된 비밀과 함께 %{machine}에서 삭제됩니다. 이 컴퓨터에서는 아무것도 바뀌지 않습니다."
+      removed_title: "%{machine}에서 제거됨"
+      removed_connection: "연결: %{name}, %{driver}"
+      removed_secrets: "저장된 비밀: %{kinds}"
+      removed_tunnel: "이 연결만 사용하는 인라인 SSH 터널 %{host}"
+      kept_title: "건드리지 않음"
+      kept_database: "데이터베이스 자체와 그 안의 모든 내용"
+      kept_others: "머신의 다른 연결과 이 컴퓨터에 있는 %{name}의 사본"
+      kept_audit: "%{name}에 대해 이미 기록된 감사 행"
+      no_pending_title: "%{name}에 대기 중인 승인이 없습니다"
+      no_pending_body: "대기 중인 승인이 있으면 제거가 거부되므로, 사라진 연결에서 기다리는 호출이 남지 않습니다."
+      pending_title: "%{name}에 대기 중인 승인: %{count}"
+      pending_body: "승인이 대기 중이면 머신이 제거를 거부합니다. 먼저 MCP 승인에서 처리하세요."
+      no_agents_title: "정책으로 %{name}에 연결된 에이전트가 없습니다"
+      no_agents_body: "이 연결을 지정하는 정책 할당이 없습니다."
+      agents_title: "정책으로 %{name}에 연결된 에이전트: %{count}"
+      agents_body: "%{agents}. 연결이 더 이상 없으므로 다음 호출은 거부됩니다. 정책 자체는 수정되지 않습니다."
+      audited_title: "제거는 감사됩니다"
+      audited_body: "누가, 언제, 어느 데스크톱에서 제거했는지 기록됩니다. 비밀 값은 로그에 남지 않습니다."
+      undone_title: "여기서는 되돌릴 수 없습니다"
+      undone_body: "%{name}을(를) 되살리려면 이 컴퓨터에서 %{machine}(으)로 다시 복사하세요. 비밀도 다시 기록됩니다. 로컬 사본이 없으면 연결과 비밀을 새로 입력해야 합니다."
+      type_name_label: "확인하려면 연결 이름을 입력하세요"
+      type_name_placeholder: "%{name} 입력"
+      type_name_hint: "%{name}은(는) 프로덕션 연결입니다. 연결 제거를 활성화하려면 이름을 정확히 입력하세요."
+      name_refused: "연결 이름이 아닙니다. 머신이 새 확인 요청을 보냈습니다. 다시 입력하세요."
+      confirm: "연결 제거"
+      removing: "제거 중…"
+      progress_heading: "%{name} 제거 중…"
+      progress_title: "%{machine}에 %{name} 제거를 요청하는 중"
+      progress_body: "%{machine}은(는) 먼저 제거를 감사 로그에 기록한 다음 연결과 비밀을 삭제합니다. 감사 행이 생기기 전에는 아무것도 삭제되지 않습니다."
+      failed_title: "%{name}을(를) 제거할 수 없습니다"
+      still_there: "%{name}은(는) 아직 %{machine}에 있습니다. 연결과 비밀이 모두 그대로이므로 다시 시도할 수 있습니다."
+      gone: "%{name}은(는) 더 이상 %{machine}에 없습니다. 아무것도 제거되지 않았습니다."
+      refused_pending: "%{machine}이(가) 제거를 거부했습니다. %{name}에서 사람의 결정을 기다리는 호출이 %{count}개 있으며, 지금 제거하면 사라진 연결에서 계속 기다리게 됩니다. 아무것도 제거되지 않았습니다."
+      pending_line: "%{actor} · %{waiting} 대기"
+      pending_cause: "연결에 대기 중인 승인이 있습니다: %{count}."
+      pending_hint: "MCP 승인에서 승인하거나 거부한 뒤 연결을 다시 제거하세요. 머신은 제거 시점에 다시 확인하므로 개수가 확인 때와 다를 수 있습니다."
+      open_approvals: "%{machine}의 승인 열기"
+      store_locked_body: "연결을 제거하면 머신 저장소에서 비밀도 삭제되므로 저장소 잠금이 해제될 때까지 거부됩니다(secrets_locked). 아무것도 제거되지 않았습니다."
+      audit_title: "제거되지 않음: 감사 행을 기록할 수 없습니다"
+      audit_body: "%{machine}은(는) 무엇이든 삭제하기 전에 제거를 감사 로그에 기록하는데 실패했습니다(audit_unavailable). 아무것도 적용되지 않았습니다. 다시 시도하세요. 계속 실패하면 머신의 감사 데이터베이스를 확인하세요."
+      unreachable_lead: "%{name}은(는) 아직 머신에 있습니다. 머신으로 아무것도 전송되지 않았습니다."
+      unreachable_body: "링크는 스스로 재시도합니다. 머신이 연결되면 연결을 다시 제거하세요."
+      unreachable_hint: "요청이 나간 뒤 링크가 끊기면 머신이 이미 적용했을 수 있습니다. 링크가 복구되면 연결 트리에 실제 상태가 표시되니 다시 시도하기 전에 확인하세요."
+      done_title: "%{machine}에서 %{name}을(를) 제거했습니다"
+      done_body: "연결과 저장된 비밀이 삭제되었습니다. 정책으로 이 연결에 묶인 에이전트 %{count}개는 다음 호출이 거부됩니다. 제거는 머신의 감사 로그에 기록되었습니다."
+      done_body_one: "연결과 저장된 비밀이 삭제되었습니다. 정책으로 이 연결에 묶인 에이전트 1개는 다음 호출이 거부됩니다. 제거는 머신의 감사 로그에 기록되었습니다."
+      done_body_none: "연결과 저장된 비밀이 삭제되었습니다. 제거는 머신의 감사 로그에 기록되었습니다."
+      durability_title: "제거되었지만 충돌 시 유지되지 않을 수 있습니다"
+      durability_body: "%{machine}이(가) 제거를 적용했지만 저장소 디렉터리를 디스크에 동기화하지 못했습니다. 머신의 디스크를 확인하세요."
+    replace:
+      title: "%{name}의 비밀 교체"
+      lead: "%{machine}에 있는 %{name}의 비밀 하나에 새 값을 설정합니다. 저장된 값은 표시되지 않으며 다시 읽을 수 없습니다."
+      stored: "저장됨"
+      not_stored: "저장된 값 없음"
+      unknown_stored: "저장소 잠김"
+      not_set: "이 연결에 설정되어 있지 않음"
+      absent: "이 연결에는 없습니다"
+      nothing_to_replace: "이 연결에는 여기서 교체할 수 있는 비밀이 없습니다."
+      new_password: "새 비밀번호"
+      new_password_placeholder: "새 비밀번호를 입력하거나 붙여넣으세요"
+      new_key: "새 개인 키"
+      new_passphrase: "키 암호(키에 암호가 없으면 비워 두세요)"
+      new_passphrase_placeholder: "키 암호를 입력하거나 붙여넣으세요"
+      show: "값 표시"
+      hide: "값 숨기기"
+      new_certificate: "새 클라이언트 인증서"
+      new_tls_key: "새 클라이언트 키"
+      confirm: "비밀 교체"
+      replacing: "교체 중…"
+      no_pending_title: "이 연결에서 대기 중인 승인이 없습니다"
+      no_pending_body: "사람의 결정을 기다리는 항목이 없으므로 다음 연결부터 새 값이 사용됩니다."
+      pending_title: "대기 중인 승인 %{count}건이 새 값으로 실행됩니다"
+      pending_title_one: "대기 중인 승인 1건이 새 값으로 실행됩니다"
+      pending_body: "%{name}의 %{tools}이(가) 사람의 결정을 기다립니다. 승인되면 지금 설정한 값으로 연결합니다."
+      agents_title: "정책으로 연결된 에이전트: %{count}"
+      agents_body: "%{agents}은(는) 접근 권한을 유지합니다. 정책은 수정되지 않으며 다음 연결부터 새 값을 사용합니다."
+      audited_title: "교체는 감사되지만 값은 기록되지 않습니다"
+      audited_body: "누가, 언제, 어느 데스크톱에서 어떤 비밀을 교체했는지 기록됩니다. 이전 값은 덮어써지며 다시 읽을 수 없습니다."
+      not_the_server_title: "DBFlux가 저장하는 값이 바뀌며 서버는 바뀌지 않습니다"
+      not_the_server_body: "새 값은 데이터베이스나 배스천에서 이미 유효해야 합니다. 그쪽은 변경되지 않으며 잘못된 값이면 다음 연결이 실패합니다. 연결의 열린 세션은 에이전트의 세션까지 닫힙니다."
+      shape:
+        title: "전송되지 않음: 값의 형식이 올바르지 않습니다"
+        empty: "아무것도 입력되지 않았습니다."
+        certificate: "PEM 인증서가 아닙니다. -----BEGIN CERTIFICATE-----로 시작하고 해당 END 줄로 끝나야 합니다. 아무것도 전송되지 않았습니다."
+        tls_key: "TLS 클라이언트가 사용할 수 있는 PEM 키가 아닙니다. -----BEGIN PRIVATE KEY-----(또는 RSA, EC 형식)로 시작하고 해당 END 줄로 끝나야 합니다. 아무것도 전송되지 않았습니다."
+        private_key: "PEM 개인 키가 아닙니다. -----BEGIN … PRIVATE KEY----- 줄로 시작하고 해당 END 줄로 끝나야 합니다. 아무것도 전송되지 않았습니다."
+        missing_key: "인증서는 키와 함께 교체합니다. 키도 붙여 넣으세요. 아무것도 전송되지 않았습니다."
+        passphrase: "암호가 비어 있습니다. 암호가 없는 키는 입력하지 마세요. 아무것도 전송되지 않았습니다."
+      progress_heading: "%{name}의 %{kind} 교체 중…"
+      progress_title: "%{machine}에 새 %{kind} 전송 중"
+      progress_body: "%{machine}은(는) 먼저 교체를 감사 로그에 기록한 다음 저장된 값을 덮어씁니다. 값은 SSH로만 전달됩니다."
+      progress_note: "이 대화상자를 닫아도 교체는 중단되지 않습니다. 이 컴퓨터는 값을 전송하는 순간 잊었습니다."
+      failed_title: "%{name}의 %{kind}을(를) 교체할 수 없습니다"
+      dropped: "새 값은 저장되지 않았고 이 컴퓨터가 버렸습니다. 이전 값은 그대로입니다."
+      store_locked_body: "비밀을 교체하면 머신의 저장소에 쓰므로 저장소 잠금이 해제될 때까지 거부됩니다(secrets_locked). 잠금을 해제한 뒤 값을 다시 교체하세요."
+      audit_title: "교체되지 않음: 감사 행을 기록할 수 없습니다"
+      audit_body: "%{machine}은(는) 비밀을 덮어쓰기 전에 교체를 감사 로그에 기록하는데 실패했습니다(audit_unavailable). 저장된 값은 바뀌지 않았습니다. 다시 시도하세요. 계속 실패하면 머신의 감사 데이터베이스를 확인하세요."
+      enter_again: "값을 다시 입력"
+      unreachable_lead: "머신으로 아무것도 전송되지 않았고, 이 컴퓨터가 새 값을 버렸습니다."
+      unreachable_body: "링크는 스스로 재시도합니다. 머신이 연결되면 값을 다시 교체하세요."
+      unreachable_hint: "요청이 나간 뒤 링크가 끊기면 머신이 이미 새 값을 가지고 있을 수 있습니다. 같은 값으로 다시 교체해도 문제없습니다."
+      done_title: "%{name}의 %{kind}을(를) 교체했습니다"
+      done_body: "%{machine}에 저장되었습니다. 이전 값은 사라졌으며 다시 읽을 수 없습니다. 연결의 열린 세션이 닫혔으므로 다음 연결부터 새 값을 사용합니다. 교체는 머신의 감사 로그에 기록되며 값은 기록되지 않습니다."
+      durability_title: "교체되었지만 충돌 시 유지되지 않을 수 있습니다"
+      durability_body: "%{machine}이(가) 교체를 적용했지만 저장소 디렉터리를 디스크에 동기화하지 못했습니다. 머신의 디스크를 확인하세요."
+  unlink:
+    title: "%{name} 링크를 해제할까요?"
+    intro: "머신이 연결 트리에서 사라지고 링크가 닫힙니다."
+    removed_title: "이 컴퓨터에서 제거됨"
+    removed_record: "머신 레코드: 이름, %{address}, 사용자, 소켓 경로"
+    removed_pin: "고정된 호스트 키와 OS 키링의 사본"
+    kept_title: "변경되지 않음"
+    kept: "머신 자체의 연결, 비밀, 감사"
+    note_title: "다시 연결하면 새로 등록하는 것입니다"
+    note_body: "콘솔에서 호스트 키 지문을 다시 비교하게 됩니다. 서버 키가 바뀐 경우에도 이 방법으로 새 키를 수락합니다."
+    cancel: "취소"
+    confirm: "머신 링크 해제"
+    failed_title: "%{name} 링크를 해제할 수 없습니다"
+    failed_body: "머신은 여전히 연결되어 있습니다. 레코드와 고정 파일이 모두 그대로 남아 있으므로 다시 시도할 수 있습니다."
+    failed_banner: "링크 해제 실패"
+    keyring_note: "키링 사본만 제거하지 못한 경우 머신은 링크가 해제되고 남은 항목은 로그에 기록됩니다. 이 항목은 머신 자체 ID로 저장되며 이후 링크가 재사용하지 않으므로 아무것도 보증할 수 없습니다."
+    close: "닫기"
+    retry: "다시 시도"
+  failure:
+    unavailable:
+      title: "연결된 머신을 사용할 수 없습니다"
+    scan_failed:
+      title: "호스트 키를 읽을 수 없습니다"
+      guidance: "호스트와 포트를 확인한 뒤 다시 시도하세요. 아무것도 저장되지 않았습니다."
+    no_ed25519:
+      title: "Ed25519 호스트 키 없음"
+      guidance: "서버의 sshd에서 Ed25519 HostKey를 활성화한 뒤 다시 시도하세요."
+    keyscan_missing:
+      title: "ssh-keyscan을 실행할 수 없습니다"
+      guidance: "OpenSSH 클라이언트를 설치한 뒤 다시 시도하세요."
+    not_confirmed:
+      title: "지문이 확인되지 않았습니다"
+      differs: "고정 값, 키링 사본, 머신 레코드 중 어느 것도 변경되지 않았습니다. 콘솔에서 지문을 다시 읽어 보세요. 위 지문과 여전히 다르다면 서버가 아닌 다른 무언가가 응답하고 있는 것입니다."
+      format: "ssh-keygen이 출력한 SHA256: 줄 전체를 붙여넣으세요."
+    stale:
+      title: "등록을 다시 시작하세요"
+      guidance: "표시된 지문은 다른 대상의 것일 수 있습니다."
+    already_enrolled:
+      title: "이미 등록됨"
+    unknown_machine:
+      title: "머신이 더 이상 존재하지 않습니다"
+    not_enrolled:
+      title: "머신이 등록되지 않았습니다"
+    already_connected:
+      title: "머신에 이미 링크가 있습니다"
+    invalid:
+      title: "거부된 필드가 있습니다"
+    pin_not_saved:
+      title: "고정 값을 저장할 수 없습니다"
+      keyring: "아무것도 기록되지 않았습니다. 키링 잠금을 해제한 뒤 다시 시도하세요."
+      other: "아무것도 기록되지 않았습니다. 다시 시도하세요."
+    store:
+      title: "머신을 저장할 수 없습니다"
+      guidance: "아무것도 기록되지 않았습니다. 다시 시도하세요."
+  age:
+    seconds: "%{count}초"
+    minutes: "%{count}분"
+    hours: "%{count}시간"
+    days: "%{count}일"
+  store:
+    locked_title: "시크릿 잠김"
+    locked_detail: "%{ago} 전에 재시작됨 · %{waiting}개 대기 중"
+    no_store_title: "시크릿 저장소 없음"
+    no_store_detail: "머신에서 dbflux-server store init를 실행하세요"
+  copy:
+    title: "%{name}을(를) 머신으로 복사"
+    destination: "대상 머신"
+    no_machines: "연결된 머신이 아직 없습니다. 연결 트리에서 머신을 연결하세요."
+    loading: "이 컴퓨터에서 연결과 시크릿을 읽는 중…"
+    missing: "이 연결은 더 이상 이 컴퓨터에 없습니다."
+    name_label: "머신에서의 이름"
+    name_hint: "이 컴퓨터가 복사본을 보내기 전에 이름을 적용하고, 머신은 받은 그대로 저장합니다. 여기 있는 프로필은 자기 이름을 유지하며 그대로 남습니다."
+    travels: "전송되는 항목"
+    would_travel: "전송될 항목"
+    stays: "이 컴퓨터에 남는 항목"
+    profile_title: "연결 프로필"
+    tls_title: "머신의 TLS"
+    tls_verified: "sslmode=%{mode}, %{driver}에 머신이 요구하는 값"
+    tls_unverified: "머신은 검증된 TLS로 연결합니다. 이 연결은 여기서 sslmode=%{mode}를 사용하므로 머신에서 연결할 때 모드 이름과 함께 거부됩니다. 작동하는 연결을 복사하려면 sslmode=verify-full로 설정하세요."
+    password_title: "비밀번호"
+    password_line: "머신의 시크릿 저장소로, 이 프로필에 묶여 저장"
+    file:
+      ssh_private_key: "SSH 개인 키"
+      tls_client_key: "TLS 클라이언트 키"
+      tls_client_cert: "TLS 클라이언트 인증서"
+      tls_root_ca: "TLS 루트 CA"
+    file_line: "%{path} · 파일 내용이 이 프로필에 묶여 머신의 비밀 저장소로 들어가고, 경로는 여기에 남습니다"
+    tunnel_title: "저장된 SSH 터널"
+    tunnel_line: "%{name} · %{endpoint} · 포함됨"
+    tunnel_line_secret: "%{name} · %{endpoint} · 포함됨, 비밀번호는 저장소로 전송"
+    proxy_title: "저장된 프록시"
+    proxy_line: "%{name} · 포함됨"
+    proxy_line_credentials: "%{name} · 포함됨, 자격 증명은 저장소로 전송"
+    bastion_title: "배스천 호스트 키"
+    bastion_pinned: "%{fingerprint} · 검증된 핀"
+    bastion_missing: "이 컴퓨터에는 배스천의 기록된 키가 없어 고정되는 것이 없습니다. 머신은 이미 신뢰하는 배스천에만 연결합니다"
+    hooks_title: "훅"
+    hooks_one: "훅 1개: 복사본에 포함되지 않으며 머신은 절대 실행하지 않습니다"
+    hooks_other: "훅 %{count}개: 복사본에 포함되지 않으며 머신은 절대 실행하지 않습니다"
+    lua_title: "Lua"
+    lua_one: "스크립트 1개: 같은 규칙, 여기에 남습니다"
+    lua_other: "스크립트 %{count}개: 같은 규칙, 여기에 남습니다"
+    ready_title: "복사할 준비 완료"
+    ready_body: "이 연결에는 이 컴퓨터에서 읽는 값이 없습니다. 머신은 복사본이 도착하면 다시 검사하고, 무언가 바뀌었다면 이유와 함께 거부합니다."
+    blocked_one: "링크를 건널 수 없는 값 1개"
+    blocked_other: "링크를 건널 수 없는 값 %{count}개"
+    open_settings: "연결 설정 열기"
+    locked_title: "%{machine}의 시크릿 저장소가 잠겨 있습니다"
+    locked_body: "복사는 비밀번호와 터널·프록시 자격 증명을 머신의 저장소에 쓰므로, 저장소가 잠금 해제될 때까지 거부됩니다(secrets_locked). 아무것도 전송되지 않았습니다."
+    unlock: "%{machine} 잠금 해제…"
+    driver_title: "%{machine}은(는) %{driver}을(를) 제공할 수 없습니다 (driver_unavailable)"
+    driver_body: "머신은 검증된 TLS로만 데이터베이스에 접근하며, %{driver}에는 머신이 검증할 수 있는 모드가 없습니다. 머신은 이 연결의 모든 세션을 거부하게 되므로 복사본을 받지 않습니다. 아무것도 전송되지 않았습니다."
+    driver_served: "현재 검증된 TLS로 제공되는 드라이버: %{drivers}. 배스천 자신의 루프백으로 고정된 터널이 유일한 다른 경로입니다."
+    any_machine: "머신"
+    footer_note: "복사는 SSH로만 전송되며, 어떤 값도 로그나 감사 세부 정보에 남지 않습니다. 머신은 검증된 TLS(verify-full 또는 체인과 호스트 이름을 함께 확인하는 동등한 모드) 또는 배스천 자신의 루프백으로 고정된 터널을 통해서만 데이터베이스를 제공합니다. SQLite, DuckDB, Parquet, CSV 연결은 복사할 수 없습니다: 머신에는 읽을 로컬 파일이 없습니다."
+    cancel: "취소"
+    confirm: "연결 복사"
+    state:
+      secrets_locked: "시크릿 잠김"
+      no_store: "시크릿 저장소 없음"
+      cannot_receive: "복사본을 받을 수 없음"
+    reason:
+      secrets_locked: "시크릿 저장소가 잠겨 있습니다. 복사는 비밀번호를 여기에 씁니다"
+      no_store: "이 머신에는 저장소가 없습니다. 그곳에서 dbflux-server store init를 실행하세요"
+      cannot_receive: "이 서버는 copy_profile을 알리지 않습니다. 연결을 복사하려면 업데이트하세요"
+      dialing: "시도 %{attempt} · 링크에 연결 중"
+      retry: "%{detail} · 시도 %{attempt} · %{seconds}초 후 재시도"
+    action:
+      unlock: "잠금 해제…"
+      enroll: "등록…"
+    refusal:
+      env:
+        title: "%{field}의 환경 변수."
+        body: "이 컴퓨터의 환경에서 $%{key}를 읽습니다. 머신은 여기에 접근할 수 없습니다."
+      dotenv:
+        title: "%{field}의 dotenv 파일."
+        body: "이 컴퓨터의 파일 %{path}의 키 %{key}."
+      file:
+        title: "%{field}의 파일 값 소스."
+        body: "%{path}는 이 컴퓨터의 경로입니다. 머신은 자체 시크릿 저장소와 systemd 자격 증명 디렉터리의 파일만 받습니다."
+      secret_provider:
+        title: "%{field}의 시크릿 공급자."
+        body: "공급자 %{provider}, 로케이터 %{locator}: 머신은 이를 이 컴퓨터와 공유하지 않습니다."
+      parameter_provider:
+        title: "%{field}의 파라미터 공급자."
+        body: "공급자 %{provider}, 이름 %{name}: 머신은 이를 이 컴퓨터와 공유하지 않습니다."
+      auth:
+        title: "인증 프로필."
+        body: "%{name}은(는) 이 컴퓨터의 프로필입니다. 머신은 당신으로 로그인할 수 없습니다."
+      managed:
+        title: "관리형 액세스."
+        body: "머신은 관리형 액세스를 제공하지 않습니다."
+      alias:
+        title: "SSH 설정 별칭."
+        body: "별칭 %{alias}는 이 컴퓨터의 ~/.ssh/config에 있습니다. 호스트, 포트, 사용자를 연결에 직접 복사하세요."
+      loopback:
+        title: "호스트 %{host}."
+        body: "그 주소는 머신이 아니라 이 컴퓨터입니다. 네트워크로 데이터베이스에 접근하는 연결을 복사하세요."
+      file_unreadable:
+        title: "%{field}의 파일."
+        body: "%{path}을(를) 이 컴퓨터에서 읽을 수 없습니다 (%{reason}). 경로는 머신에서 의미가 없으므로 내용이 복사와 함께 전달되어야 합니다."
+      file_too_large:
+        title: "%{field}의 파일."
+        body: "%{path}이(가) 머신의 저장소가 파일 하나에 보관하는 %{limit} KiB보다 큽니다."
+      file_not_pem:
+        title: "%{field}의 파일."
+        body: "%{path}은(는) PEM 텍스트가 아닙니다. 인증서나 키 파일은 -----BEGIN 줄로 시작합니다."
+    result:
+      copied_title: "%{profile}을(를) %{machine}에 %{name}(으)로 복사했습니다"
+      copied_with_secrets: "%{machine}의 시크릿 저장소에 저장됨: %{items}. 훅과 Lua는 여기에 남았습니다."
+      item_password: "비밀번호"
+      item_tunnel: "SSH 터널 자격 증명"
+      item_proxy: "프록시 자격 증명"
+      item_files: "키와 인증서 파일"
+      copied_plain: "훅과 Lua는 여기에 남았습니다."
+      durability_title: "복사되었지만 장애 시 유지되지 않을 수 있음"
+      durability_body: "%{machine}이(가) 복사본을 적용하고 보관하지만 저장소 디렉터리를 디스크에 동기화하지 못했습니다. 머신의 디스크를 확인하세요."
+      audit_title: "복사가 적용되지 않음"
+      audit_body: "%{machine}이(가) 복사의 감사 행을 쓰지 못해 복사를 취소했습니다. 아무것도 복사되지 않았습니다. 다시 시도하고, 계속 실패하면 머신의 감사 데이터베이스를 확인하세요."
+      not_sent: "복사본이 전송되지 않았습니다"
+  unlock:
+    title: "%{machine} 잠금 해제"
+    lead: "%{machine}의 시크릿 저장소를 암호문으로 잠금 해제합니다."
+    lead_restarted: "%{machine}이(가) %{ago} 전에 재시작되어 시크릿 저장소가 잠긴 채로 시작했습니다. VPS는 자동으로 잠금 해제되지 않습니다. 직접 제어하는 물리 TPM이 필요하며, vTPM은 인정되지 않습니다."
+    passphrase: "암호문"
+    show: "암호문 표시"
+    hide: "암호문 숨기기"
+    wrong_none: "암호문이 틀렸습니다. 남은 시도가 없어 대기가 시작됩니다. 저장소는 계속 잠겨 있습니다."
+    wrong_one: "암호문이 틀렸습니다. 대기가 시작되기 전 %{count}회 남았습니다. 저장소는 계속 잠겨 있습니다."
+    wrong_other: "암호문이 틀렸습니다. 대기가 시작되기 전 %{count}회 남았습니다. 저장소는 계속 잠겨 있습니다."
+    throttled: "%{machine}에서 계정의 잘못된 암호문 입력이 너무 많습니다. 이번 시도는 확인되지 않았습니다. %{seconds}초 후에 다시 시도하세요."
+    audit_title: "잠금 해제되지 않음: 감사 행을 쓰지 못했습니다"
+    audit_body: "암호문은 맞았지만 %{machine}은(는) 저장소를 열기 전에 잠금 해제를 감사 로그에 기록하는데, 기록하지 못했습니다(audit_unavailable). 저장소는 계속 잠겨 있고 아무것도 적용되지 않았습니다. 다시 시도하고, 계속 실패하면 머신의 감사 데이터베이스를 확인하세요."
+    failed_title: "%{machine}을(를) 잠금 해제할 수 없습니다"
+    unavailable_one: "연결 1개를 사용할 수 없음"
+    unavailable_other: "연결 %{count}개를 사용할 수 없음"
+    unavailable_body: "저장소가 열리면 %{names}이(가) 즉시 재개됩니다."
+    unavailable_body_plain: "저장소가 열리면 즉시 재개됩니다."
+    unavailable_none: "저장소를 기다리는 연결이 아직 없습니다"
+    unavailable_none_body: "이 머신의 연결 중 비밀번호, 터널 시크릿 또는 프록시 자격 증명을 저장소에 보관하는 것이 없습니다. 그런 연결을 복사하면 저장소가 잠겨 있는 동안 대기합니다."
+    names_and: "%{head} 및 %{last}"
+    agents_title: "잠겨 있는 동안 에이전트는 거부됩니다"
+    agents_body: "에이전트 호출은 secrets_locked를 받으며 재시작 이후 지금까지 %{count}건이고, 잠금 해제 후 다음 호출부터 재개됩니다."
+    memory_title: "키는 메모리에만 존재합니다"
+    memory_body: "Argon2id로 유도되어 덤프할 수 없는 메모리에 보관되며 디스크에 기록되지 않습니다."
+    audit_note_title: "잠금 해제는 감사됩니다"
+    audit_note_body: "누가, 언제, 어느 머신에서 잠금 해제했는지 기록됩니다. 저장소 내용은 로그에 남지 않습니다."
+    no_store_lead: "%{machine}에는 아직 시크릿 저장소가 없어 잠금 해제할 것이 없습니다. 머신에서 만든 다음 여기서 잠금 해제하세요. 머신이 저장소를 보고하면 이 창이 갱신됩니다."
+    run_on: "%{machine}에서 실행"
+    copy_command: "명령 복사"
+    no_store_banner: "시크릿이 필요한 연결은 실행할 수 없습니다"
+    no_store_body: "저장소가 만들어지고 잠금 해제될 때까지 %{names}은(는) 사용할 수 없으며, 에이전트는 store_not_initialized를 받습니다."
+    no_store_body_plain: "저장소가 만들어지고 잠금 해제될 때까지 사용할 수 없으며, 에이전트는 store_not_initialized를 받습니다."
+    cancel: "취소"
+    confirm: "잠금 해제"
+    confirm_wait: "%{seconds}초 후 잠금 해제"
+    done_title: "%{machine}의 시크릿 잠금을 해제했습니다"
+    done_body: "연결 %{count}개를 다시 사용할 수 있습니다. 거부되었던 에이전트는 다음 호출부터 자체 정책과 승인에 따라 재개됩니다."
+    done_body_one: "연결 1개를 다시 사용할 수 있습니다. 거부되었던 에이전트는 다음 호출부터 자체 정책과 승인에 따라 재개됩니다."
+    done_body_none: "거부되었던 에이전트는 다음 호출부터 자체 정책과 승인에 따라 재개됩니다."

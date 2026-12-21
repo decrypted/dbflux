@@ -1,5 +1,5 @@
-use dbflux_core::FormattedError;
 use dbflux_core::observability::EventSeverity;
+use dbflux_core::{EnvironmentAudit, FormattedError};
 use gpui::{App, AsyncApp};
 use uuid::Uuid;
 
@@ -49,6 +49,12 @@ pub struct UserFacingError {
     pub cause: Option<String>,
     pub suggested_action: Option<String>,
     pub correlation_id: Uuid,
+    /// The connection profile the failure belongs to. When set, the toast
+    /// offers "Diagnose", which opens that profile's diagnostics.
+    pub diagnose_profile: Option<Uuid>,
+    /// The environment of the connection the failure is about, and the rule
+    /// that applied, recorded in the audit row. `None` adds nothing.
+    pub environment: Option<EnvironmentAudit>,
 }
 
 impl UserFacingError {
@@ -62,6 +68,8 @@ impl UserFacingError {
             cause: None,
             suggested_action: None,
             correlation_id: Uuid::now_v7(),
+            diagnose_profile: None,
+            environment: None,
         }
     }
 
@@ -77,6 +85,19 @@ impl UserFacingError {
 
     pub fn with_suggested_action(mut self, action: impl Into<String>) -> Self {
         self.suggested_action = Some(action.into());
+        self
+    }
+
+    /// Marks the failure as a connect failure of `profile_id`, so the toast
+    /// carries a "Diagnose" action for that profile.
+    pub fn with_diagnose_profile(mut self, profile_id: Uuid) -> Self {
+        self.diagnose_profile = Some(profile_id);
+        self
+    }
+
+    /// Records the environment of the connection the failure is about.
+    pub fn with_environment(mut self, environment: Option<EnvironmentAudit>) -> Self {
+        self.environment = environment;
         self
     }
 
@@ -102,6 +123,8 @@ impl UserFacingError {
             cause,
             suggested_action: None,
             correlation_id: Uuid::now_v7(),
+            diagnose_profile: None,
+            environment: None,
         }
     }
 }
@@ -153,6 +176,17 @@ pub fn report_error(err: UserFacingError, cx: &mut App) {
         }
     });
 
+    let diagnose = err.diagnose_profile.map(|profile_id| {
+        ToastAction::new("diagnose", dbflux_i18n::t!("errors.action.diagnose")).on_click(
+            move |cx: &mut App| {
+                if let Some(g) = cx.try_global::<AppStateGlobal>() {
+                    let entity = g.entity.clone();
+                    entity.update(cx, |s, cx| s.request_open_diagnostics(profile_id, cx));
+                }
+            },
+        )
+    });
+
     toast = toast
         .meta_right(now_hms())
         .details(dbflux_i18n::t!("errors.correlation.detail", id = id_str))
@@ -162,6 +196,10 @@ pub fn report_error(err: UserFacingError, cx: &mut App) {
             id = id_str
         )))
         .action(view_in_audit);
+
+    if let Some(diagnose) = diagnose {
+        toast = toast.action(diagnose);
+    }
 
     toast.push(cx);
 }
@@ -221,6 +259,20 @@ fn trace_user_error(err: &UserFacingError) {
     let summary = &err.summary;
     let cause = err.cause.as_deref();
     let suggested_action = err.suggested_action.as_deref();
+    let environment = err
+        .environment
+        .as_ref()
+        .and_then(EnvironmentAudit::environment_id);
+    let environment = environment.as_deref();
+    let environment_name = err
+        .environment
+        .as_ref()
+        .and_then(EnvironmentAudit::environment_name);
+    let environment_rule = err.environment.as_ref().and_then(EnvironmentAudit::rule_id);
+    let environment_decision = err
+        .environment
+        .as_ref()
+        .and_then(EnvironmentAudit::decision_label);
 
     match err.severity {
         EventSeverity::Warn => tracing::warn!(
@@ -231,6 +283,10 @@ fn trace_user_error(err: &UserFacingError) {
             action          = "user_error",
             cause,
             suggested_action,
+            environment,
+            environment_name,
+            environment_rule,
+            environment_decision,
             "{summary}",
         ),
         _ => tracing::error!(
@@ -241,6 +297,10 @@ fn trace_user_error(err: &UserFacingError) {
             action          = "user_error",
             cause,
             suggested_action,
+            environment,
+            environment_name,
+            environment_rule,
+            environment_decision,
             "{summary}",
         ),
     }
@@ -272,6 +332,7 @@ mod tests;
 mod i18n_tests {
     const USER_ERROR_KEYS: &[&str] = &[
         "errors.action.view_in_audit",
+        "errors.action.diagnose",
         "errors.correlation.detail",
         "errors.correlation.clipboard",
     ];

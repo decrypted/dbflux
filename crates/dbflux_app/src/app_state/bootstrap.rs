@@ -65,6 +65,10 @@ use dbflux_driver_redshift::RedshiftDriver;
 use dbflux_driver_clickhouse::ClickHouseDriver;
 #[cfg(feature = "duckdb")]
 use dbflux_driver_duckdb::DuckDbDriver;
+#[cfg(feature = "presto")]
+use dbflux_driver_presto::PrestoDriver;
+#[cfg(feature = "trino")]
+use dbflux_driver_trino::TrinoDriver;
 #[cfg(feature = "turso")]
 use dbflux_driver_turso::TursoDriver;
 
@@ -251,11 +255,13 @@ impl AppState {
         ) = Self::build_viz_repositories(&storage_runtime)?;
 
         let update_settings = crate::updates::load_update_settings(&storage_runtime);
+        let environment_catalog = crate::config_loader::load_environment_catalog(&storage_runtime)?;
 
         let mut state = Self {
             facade,
             external_driver_diagnostics,
             general_settings,
+            environment_catalog,
             update_settings,
             update_check: crate::updates::UpdateCheckState::default(),
             #[cfg(feature = "telemetry")]
@@ -282,8 +288,15 @@ impl AppState {
             remembered_connection_passwords: HashMap::new(),
             metric_catalog_cache: crate::metric_catalog_cache::MetricCatalogCache::new(),
             remote_dashboard_cache: crate::remote_dashboard_cache::RemoteDashboardCache::new(),
+            machines_host: std::sync::OnceLock::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            machine_link_overrides: HashMap::new(),
+            remote_profiles: crate::machine_links::RemoteProfiles::default(),
+            remote_confirmations: crate::machine_links::RemoteConfirmations::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
+            #[cfg(feature = "mcp")]
+            environment_queued_approvals: Vec::new(),
             #[cfg(feature = "mcp")]
             pending_approvals_snapshot: Ok(Vec::new()),
             #[cfg(feature = "mcp")]
@@ -1329,6 +1342,16 @@ impl AppState {
         #[cfg(feature = "clickhouse")]
         {
             drivers.insert("clickhouse".to_string(), Arc::new(ClickHouseDriver::new()));
+        }
+
+        #[cfg(feature = "trino")]
+        {
+            drivers.insert("trino".to_string(), Arc::new(TrinoDriver::new()));
+        }
+
+        #[cfg(feature = "presto")]
+        {
+            drivers.insert("presto".to_string(), Arc::new(PrestoDriver::new()));
         }
 
         #[cfg(feature = "turso")]

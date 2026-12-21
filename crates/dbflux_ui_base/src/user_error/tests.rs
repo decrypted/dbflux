@@ -247,6 +247,66 @@ fn report_error_still_queues_a_toast_next_to_the_same_record(cx: &mut gpui::Test
     assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);
 }
 
+fn latest_toast_action_ids(
+    host: &gpui::Entity<bolt::toast::ToastHost>,
+    cx: &mut gpui::TestAppContext,
+) -> Vec<String> {
+    host.read_with(cx, |host, _| {
+        let id = host.latest_toast_id().expect("a toast is on screen");
+        host.toast_controls(id)
+            .expect("the toast has controls")
+            .actions
+            .into_iter()
+            .map(|action| action.id.to_string())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_toast_for_a_profile_offers_diagnose_that_requests_its_diagnostics(
+    cx: &mut gpui::TestAppContext,
+) {
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (app_state, host) = reporting_app(cx);
+    let profile_id = Uuid::new_v4();
+    let requested: std::rc::Rc<std::cell::RefCell<Vec<Uuid>>> = Default::default();
+    cx.update(|cx| {
+        let sink = requested.clone();
+        cx.subscribe(
+            &app_state,
+            move |_, event: &crate::OpenDiagnosticsRequested, _| {
+                sink.borrow_mut().push(event.profile_id);
+            },
+        )
+        .detach();
+        report_error(
+            UserFacingError::new(ErrorKind::Network, "connect refused")
+                .with_diagnose_profile(profile_id),
+            cx,
+        );
+    });
+
+    let actions = latest_toast_action_ids(&host, cx);
+    assert_eq!(actions, ["copy-error", "view-in-audit", "diagnose"]);
+
+    let toast_id = host.read_with(cx, |host, _| host.latest_toast_id().expect("toast"));
+    cx.update(|cx| bolt::toast::ToastHost::run_action(&host, toast_id, 2, cx));
+
+    assert_eq!(*requested.borrow(), [profile_id]);
+}
+
+#[gpui::test]
+fn a_toast_without_a_profile_offers_no_diagnose(cx: &mut gpui::TestAppContext) {
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (_app_state, host) = reporting_app(cx);
+    cx.update(|cx| report_error(UserFacingError::new(ErrorKind::Storage, "disk full"), cx));
+
+    assert_eq!(
+        latest_toast_action_ids(&host, cx),
+        ["copy-error", "view-in-audit"]
+    );
+}
+
 #[test]
 fn error_kind_as_str_returns_lowercase() {
     assert_eq!(ErrorKind::Storage.as_str(), "storage");
@@ -256,4 +316,54 @@ fn error_kind_as_str_returns_lowercase() {
     assert_eq!(ErrorKind::Driver.as_str(), "driver");
     assert_eq!(ErrorKind::User.as_str(), "user");
     assert_eq!(ErrorKind::Config.as_str(), "config");
+}
+
+fn environment_audit(rule: dbflux_core::EnvironmentRule) -> dbflux_core::EnvironmentAudit {
+    let mut catalog = dbflux_core::EnvironmentCatalog::default();
+    let production =
+        dbflux_core::EnvironmentRef::BuiltIn(dbflux_core::ConnectionEnvironment::Production);
+    catalog.set_rule(production, rule);
+
+    catalog
+        .audit(
+            Some(production),
+            None,
+            Some(dbflux_core::ExecutionClassification::Write),
+        )
+        .expect("production is an environment")
+}
+
+#[test]
+fn traced_event_carries_the_environment_and_the_rule_that_applied() {
+    let err = UserFacingError::new(ErrorKind::User, "Not run").with_environment(Some(
+        environment_audit(dbflux_core::EnvironmentRule::ReadOnly),
+    ));
+
+    let fields = traced_fields(&err);
+
+    assert_eq!(
+        fields.get("environment").map(String::as_str),
+        Some("production")
+    );
+    assert_eq!(
+        fields.get("environment_name").map(String::as_str),
+        Some("Production")
+    );
+    assert_eq!(
+        fields.get("environment_rule").map(String::as_str),
+        Some("read_only")
+    );
+    assert_eq!(
+        fields.get("environment_decision").map(String::as_str),
+        Some("refuse")
+    );
+}
+
+#[test]
+fn traced_event_without_an_environment_adds_no_environment_fields() {
+    let err = UserFacingError::new(ErrorKind::User, "Not run");
+
+    let fields = traced_fields(&err);
+
+    assert!(fields.keys().all(|key| !key.starts_with("environment")));
 }

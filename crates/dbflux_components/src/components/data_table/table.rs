@@ -10,7 +10,7 @@ use gpui::ElementId;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Action, App, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    Keystroke, ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, ScrollWheelEvent,
+    Keystroke, ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, ScrollEvent,
     SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, uniform_list,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
@@ -416,7 +416,7 @@ impl gpui::Render for DataTable {
                     cx.emit(DataTableEvent::HistoryStepRequested { redo: false });
                 } else if state.edit_buffer_mut().undo() {
                     // Validate selection after undo - indices may have shifted
-                    let visual_count = state.edit_buffer().compute_visual_order().len();
+                    let visual_count = state.edit_buffer().visual_row_count();
                     if let Some(active) = state.selection().active
                         && active.row >= visual_count
                     {
@@ -448,7 +448,7 @@ impl gpui::Render for DataTable {
                     cx.emit(DataTableEvent::HistoryStepRequested { redo: true });
                 } else if state.edit_buffer_mut().redo() {
                     // Validate selection after redo - indices may have shifted
-                    let visual_count = state.edit_buffer().compute_visual_order().len();
+                    let visual_count = state.edit_buffer().visual_row_count();
                     if let Some(active) = state.selection().active
                         && active.row >= visual_count
                     {
@@ -504,7 +504,7 @@ impl gpui::Render for DataTable {
         // sync runs one frame later and the table reads as jittery during
         // trackpad momentum.
         let state_for_wheel = self.state.clone();
-        let on_scroll_wheel = move |event: &ScrollWheelEvent, window: &mut Window, cx: &mut App| {
+        let on_scroll_handler = move |event: &ScrollEvent, window: &mut Window, cx: &mut App| {
             let delta_x = event.delta.pixel_delta(window.line_height()).x;
             if delta_x == px(0.0) {
                 return;
@@ -552,7 +552,7 @@ impl gpui::Render for DataTable {
                 .flex()
                 .flex_col()
                 .size_full()
-                .on_scroll_wheel(on_scroll_wheel)
+                .on_scroll(on_scroll_handler)
                 .child(header)
                 .when(row_count > 0, |this| this.child(body))
                 .when(row_count == 0 && col_count > 0, |this| {
@@ -765,10 +765,20 @@ impl DataTable {
         let annotated = state.has_header_annotations();
         let header_height = state.header_height(cx);
 
+        // Only the columns the body draws get a header cell; one spacer
+        // stands in for those left of them, and the row's minimum width keeps
+        // the rest of the scroll extent.
+        let drawn_columns = state
+            .visible_column_range()
+            .unwrap_or(0..model.columns.len());
+        let leading_width: f32 = column_widths.iter().take(drawn_columns.start).sum();
+
         let header_cells: Vec<_> = model
             .columns
             .iter()
             .enumerate()
+            .skip(drawn_columns.start)
+            .take(drawn_columns.len())
             .map(|(col_ix, col_spec)| {
                 let width = column_widths.get(col_ix).copied().unwrap_or(120.0);
                 let sort_direction = sort
@@ -941,6 +951,7 @@ impl DataTable {
                     .min_w(px(total_width))
                     .ml(-h_offset)
                     .child(div().flex_shrink_0().w(ROW_NUMBER_WIDTH))
+                    .child(div().flex_shrink_0().w(px(leading_width)))
                     .children(header_cells),
             )
     }
@@ -1279,6 +1290,7 @@ impl DataTable {
                     braces_icon: AppIcon::Braces.into(),
                     chevron_icon: AppIcon::ChevronRight.into(),
                     reference_icon: AppIcon::Crosshair.into(),
+                    visible_columns: state.visible_column_range(),
                 };
                 // The inline editor the editing cell draws: a dropdown when
                 // the cell enumerates values, the text input otherwise.
@@ -1327,7 +1339,7 @@ impl DataTable {
         // into delta.y on this vertical-only list. The platform layer maps
         // shift+wheel to delta.x with delta.y == 0, and without this flag the
         // list would scroll vertically using that delta.x while the outer
-        // on_scroll_wheel handler also scrolls horizontally — both axes move
+        // on_scroll_handler also scrolls horizontally — both axes move
         // at once. With restrict_scroll_to_axis set, shift+wheel becomes a
         // pure horizontal scroll driven by the outer handler.
         list.style().restrict_scroll_to_axis = Some(true);

@@ -21,6 +21,8 @@ Microsoft SQL Server 关系型数据库。
 - 把 `Application Name` 上报为 `dbflux/<version>`，除非连接串或 URI 已设置了该值 —— 此时始终以用户提供的值为准；`sqlserver://`/`mssql://` URL 方案可用 `applicationname` 查询参数来设置它。
 - 经由 tiberius 的 `EncryptionLevel` 提供 TLS 加密模式（`off`、`on`、`required`）。表单只暴露一个 **SSL Mode** 下拉框，`TrustServerCertificate` 标志会自动推导：`off` —— 不加密（登录包仍由 TDS 加密）；`on` —— 加密，接受自签名证书，最适合使用其自动生成证书的本地/开发用 SQL Server；`required` —— 加密，校验证书链，适用于持有真实 CA 签名证书的服务器（如 Azure SQL 等）。选择 `required` 时会显示 **CA certificate** 路径；设置后将以该 CA 校验证书链（tiberius `trust_cert_ca`），因此由私有或企业 CA 签发证书的服务器无需信任所有证书即可连接；该 CA 与系统信任库一同受信任；留空则只使用系统信任库；`on` 模式会忽略该路径。在 URI 模式下，如果需要非常规组合（例如 `?encrypt=required&trust=true`），可用 `?trust=true|false` 显式覆盖推导出的值。
 - 支持可选的 SQL Server 命名实例（`SQLEXPRESS`、`MSSQLSERVER2019` 等），在连接时通过查询 UDP 1434 上的 SQL Browser 解析（由 tiberius 的 `sql-browser-tokio` feature 启用）。表单的 Instance 字段、URI 模式下 SSMS 风格的 `host\instance` 写法，以及 `?instance=` URI 查询参数，设置的都是 tiberius 配置上的同一个 `instance_name`。
+- 通过 schema diff 重命名列：`EXEC sp_rename N'[schema].[table].[column]', N'new_name', N'COLUMN'`（`CodeGenerator::generate_rename_column`），归类为 `Admin`。对象名的每一部分都使用方括号引用，字面量会被转义。
+- 通过 schema diff 变更约束：添加或删除主键、唯一约束、检查约束和外键（`CodeGenerator::generate_add_primary_key`、`generate_drop_primary_key`、`generate_add_unique`、`generate_drop_unique`、`generate_add_check`、`generate_drop_check`、`generate_add_foreign_key`、`generate_drop_foreign_key`）。被修改的外键或约束会以先 drop 再 add 的方式应用。删除主键使用内省得到的主索引名称；没有该名称时，变更会被拒绝并给出原因。新的主键以无名方式创建，因此由 SQL Server 为其命名。
 - 支持 SSH 隧道，以便通过堡垒机连接（仅转发 TCP 的隧道无法进行命名实例查找）。
 - 通过 `USE [database]` 支持按标签页切换数据库；会话状态（`SET` 选项、临时表、事务）在同一连接上的多次 `execute()` 调用之间保持。
 - 多结果集批处理：当一个批次产生多个结果集时（例如 `SELECT 1; SELECT 2;`，或含多个 `SELECT` 的存储过程），驱动程序会把**最后一个**非空结果集作为主 `QueryResult` 返回（沿用历史上「最后一条语句生效」的交互），并按批处理顺序把之前的所有非空结果集挂到 `QueryResult.additional_results` 上。纯粹的准备性批次（如 `SET LOCK_TIMEOUT 5000`）仍表现为单个空的主结果集。想遍历每一个结果集的调用方可以使用 `QueryResult::iter_result_sets()`。
@@ -28,6 +30,8 @@ Microsoft SQL Server 关系型数据库。
 - 在任何执行之前、且不清除待处理的取消信号，拒绝无法安全限定的请求：请求的语句超时，以及针对驱动程序实例指标或检查器的带行数上限的请求。
 - 数据传输引擎：原生的多行 `INSERT` 批量装载（`BULK_INSERT`，按 T-SQL `VALUES` 的行数限制，每条语句最多 1000 行，通过 `DriverLimits::max_bulk_insert_rows` 暴露），以及依据源表列生成的驱动程序原生 `CREATE TABLE` DDL（同时也支持 `TRUNCATE_TABLE`）。
 - 写入权限探测：连接后，检查 `DATABASEPROPERTYEX(DB_NAME(), 'Updateability')` 判断是否为只读数据库（例如 Always On 的可读次要副本）；否则通过 `HAS_PERMS_BY_NAME` 判断该登录是否在任何可见的非系统基表上持有 `INSERT`/`UPDATE`/`DELETE` 权限；当服务器本来就会拒绝写入时，会把解析出的变更策略收紧为只读（无副作用；空数据库属于无结论，策略保持不变）。
+- 无头守护进程，严格出口（C1'）：连接设置带有 `egress_tls = "true"` 的配置（守护进程会为其提供服务的每个 SQL Server 配置设置它）只有在要求加密并验证服务器证书及其主机名时才会连接：`ssl_mode = required` 且没有 `trust_server_certificate`，允许自定义根 CA。其他情况都会在拨号之前被拒绝，并在消息中指明该设置：`off`、`disabled`、`on` 以及该模式的任何其他拼写、仍然信任证书的配置、`encrypt` 不是 `required`/`strict`（缺少 `encrypt` 即 `on`）或设置了 `trust=true` 的 `sqlserver://`/`mssql://` URL，以及驱动无法从已解析配置中读回 `Encrypt` 和 `TrustServerCertificate` 的 ADO.NET 或 JDBC 字符串。URI 配置在自己的字段中保存 `on` 和信任，所以闸门直接读取 URL。SQL Server 没有堡垒机回环例外。
+- 无头守护进程，提供的流（C6）：驱动声明 `PROVIDED_STREAM` 并实现 `DbDriver::connect_with_transport`。通过代理或 SSH 隧道时，守护进程交给它一个已连接的流，会话用按真实主机名配置的 tiberius 在其上运行，因此证书按数据库验证，ClientHello 将其作为服务器名称携带，不会在本地端口上监听。重连以及取消语句的 `KILL <spid>` 连接会向同一个 dialer 请求各自的流。`ssh_host_key_pin`（`SHA256:<base64>`）为驱动自己打开的隧道固定堡垒机的主机密钥。
 
 ### 实例指标
 
@@ -185,3 +189,4 @@ Microsoft SQL Server 关系型数据库。
 - 数据传输引擎的迁移路径没有参照完整性开关（未设置 `DriverCapabilities::DISABLE_FK_CHECKS`；`Connection::set_referential_integrity` 返回 `NotSupported`）。SQL Server 是通过 `ALTER TABLE ... NOCHECK CONSTRAINT` 按表禁用外键检查的，这与引擎的单一全局开关不匹配；按表的变体可作为未来的扩展方向。
 - 没有由数据库强制的只读模式：需要该模式的请求会被拒绝，因此 MCP `execute_script` 会把分类为 `Read` 或 `Metadata` 的脚本按写入处理，SQL Server 连接上也无法使用编辑器自动刷新。
 - 暂不支持分析查询计划（实际行数与耗时）；只提供来自 `SHOWPLAN_XML` 的预估计划。
+- 通过提供的流时，命名实例（通过 UDP 上的 SQL Browser 服务查找）和 ADO.NET 或 JDBC 连接字符串会被拒绝：请给出实例的 TCP 端口、`sqlserver://`/`mssql://` URL，或主机和端口字段。流路径由使用假 TDS 服务器（pre-login 和 TLS 握手）的单元测试，以及针对带 TLS 证书的 SQL Server 的 `#[ignore]` 实时测试（`tests/provided_stream_live.rs`）覆盖。

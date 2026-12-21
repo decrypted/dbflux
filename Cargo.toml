@@ -3,6 +3,8 @@ members = [
     "crates/dbflux",
     "crates/dbflux_app",
     "crates/dbflux_cli",
+    "crates/dbflux_server",
+    "crates/dbflux_agent",
     "crates/dbflux_ui",
     "crates/dbflux_ui_base",
     "crates/dbflux_ui_document",
@@ -16,7 +18,9 @@ members = [
     "crates/dbflux_lua",
     "crates/dbflux_js",
     "crates/dbflux_ipc",
+    "crates/dbflux_machine_link",
     "crates/dbflux_driver_ipc",
+    "crates/dbflux_driver_remote",
     "crates/dbflux_test_support",
     "crates/dbflux_driver_sqlite",
     "crates/dbflux_driver_postgres",
@@ -28,6 +32,8 @@ members = [
     "crates/dbflux_driver_mssql",
     "crates/dbflux_driver_redshift",
     "crates/dbflux_driver_clickhouse",
+    "crates/dbflux_driver_trino",
+    "crates/dbflux_driver_presto",
     "crates/dbflux_driver_turso",
     "crates/dbflux_driver_duckdb",
     "crates/dbflux_ssh",
@@ -55,6 +61,7 @@ members = [
     "crates/dbflux_driver_s3",
     "crates/dbflux_driver_aws_secrets",
     "crates/dbflux_i18n",
+    "crates/dbflux_sync_protocol",
     # Upstream themixednuts/gpui-mcp crates for UI automation; see vendor/gpui-mcp/VENDOR.md.
     "vendor/gpui-mcp/crates/gpui-mcp",
     "vendor/gpui-mcp/crates/gpui-mcp-protocol",
@@ -71,14 +78,18 @@ exclude = [
     # its own (Nix importCargoLock and fetchCargoVendor locate git crates that
     # way, and fail on a package that "believes it is in a workspace").
     "vendor/gpui-component",
-    "vendor/gpui-pre",
-    "vendor/gpui-pre-linux",
+    "vendor/gpui",
+    "vendor/gpui-platform-linux",
+    # Published crates patched in by path (see their VENDOR.md): excluded so
+    # that `--workspace` runs neither build nor test them as members.
+    "vendor/postgres",
+    "vendor/mysql",
 ]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.94.1"
+rust-version = "1.100.0"
 version = "0.13.0-dev.0"
 authors = ["Ignacio Perez <ignacio@feuer.me>"]
 description = "A fast, keyboard-first database client"
@@ -105,6 +116,8 @@ dbflux_driver_cloudwatch = { path = "crates/dbflux_driver_cloudwatch" }
 dbflux_driver_mssql = { path = "crates/dbflux_driver_mssql" }
 dbflux_driver_redshift = { path = "crates/dbflux_driver_redshift" }
 dbflux_driver_clickhouse = { path = "crates/dbflux_driver_clickhouse" }
+dbflux_driver_trino = { path = "crates/dbflux_driver_trino" }
+dbflux_driver_presto = { path = "crates/dbflux_driver_presto" }
 dbflux_driver_turso = { path = "crates/dbflux_driver_turso" }
 dbflux_driver_duckdb = { path = "crates/dbflux_driver_duckdb" }
 dbflux_ssh = { path = "crates/dbflux_ssh" }
@@ -116,11 +129,13 @@ dbflux_parquet = { path = "crates/dbflux_parquet" }
 dbflux_spreadsheet = { path = "crates/dbflux_spreadsheet" }
 dbflux_ipc = { path = "crates/dbflux_ipc" }
 dbflux_driver_ipc = { path = "crates/dbflux_driver_ipc" }
+dbflux_driver_remote = { path = "crates/dbflux_driver_remote" }
 dbflux_aws = { path = "crates/dbflux_aws" }
 dbflux_ssm = { path = "crates/dbflux_ssm" }
 dbflux_mcp = { path = "crates/dbflux_mcp" }
 dbflux_mcp_server = { path = "crates/dbflux_mcp_server" }
 dbflux_policy = { path = "crates/dbflux_policy" }
+dbflux_sync_protocol = { path = "crates/dbflux_sync_protocol" }
 dbflux_approval = { path = "crates/dbflux_approval" }
 dbflux_audit = { path = "crates/dbflux_audit" }
 dbflux_storage = { path = "crates/dbflux_storage" }
@@ -145,18 +160,18 @@ mysql = "28"
 
 petgraph = "0.7"
 
-gpui = { package = "gpui-pre", version = "=0.3.9" }
+gpui = { version = "=0.3.0" }
 # The same crate under the name gpui-mcp's `gpui-pre` backend expects; keep both in step.
-gpui_pre = { package = "gpui-pre", version = "=0.3.9" }
-gpui-component = { version = "=0.7.3", features = ["tree-sitter"] }
-gpui-pre-platform = { version = "=0.3.9", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_pre = { package = "gpui", version = "=0.3.0" }
+gpui-component = { version = "=1.0.0", features = ["tree-sitter"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui-mcp = { path = "vendor/gpui-mcp/crates/gpui-mcp" }
 # Grammars for the code-editor highlighter (gpui-component's highlighter::LanguageRegistry).
 # gpui-component's own `tree-sitter-languages` feature pulls in ~30 grammars; DBFlux only
 # ever asks the editor for the modes `QueryLanguage::editor_mode()` can return (sql,
 # javascript, cypher, lua, python, bash, plaintext) plus json, so those are registered
 # individually at startup instead (see dbflux_components::highlighting).
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 tree-sitter-sequel = "0.3.8"
 tree-sitter-javascript = "0.23.1"
 tree-sitter-cypher = "0.2.6"
@@ -218,7 +233,10 @@ encoding_rs = "0.8"
 chardetng = "1"
 semver = "1"
 chrono = { version = "0.4", features = ["serde"] }
+# The calendar date type of the gpui-component date picker.
+jiff = "1"
 urlencoding = "2"
+url = "2"
 base64 = "0.22"
 hex = "0.4"
 sha2 = "0.11"
@@ -274,18 +292,19 @@ indexing_slicing = "warn"
 # The schema visualizer pans and zooms by handing one transform to a subtree
 # (`crates/dbflux_ui_document/src/schema_viz/mod.rs`), which needs the
 # `ElementTransform` API that upstream gpui does not carry yet, and UI automation
-# needs the frame-observer hooks. The vendored crate is the published gpui-pre 0.3.9
-# source with `vendor/gpui-pre/element-transform.patch` and
-# `vendor/gpui-pre/frame-observer.patch` applied; see `vendor/gpui-pre/VENDOR.md`
-# for the provenance and `vendor/gpui-pre/refresh.sh` for the update procedure.
-# `gpui-base` and `gpui-component` are the published 0.7.3 crates with local
-# editor patches, and `gpui-pre-linux` is the published 0.3.9 crate with a
-# Wayland keymap fix; see their `VENDOR.md` files.
+# needs the frame-observer hooks. The vendored crate is the published gpui 0.3.0
+# (zed-industries/gpui) source with the patches listed in `vendor/gpui/VENDOR.md`
+# applied; see that file for the provenance and `vendor/gpui/refresh.sh` for the
+# update procedure. `gpui-base` and `gpui-component` are the published 1.0.0
+# crates with local editor patches, and `gpui_platform_linux` is the published
+# 0.3.0 crate with local Wayland and X11 patches; see their `VENDOR.md` files.
 [patch.crates-io]
-gpui-pre = { path = "vendor/gpui-pre" }
+gpui = { path = "vendor/gpui" }
 gpui-base = { path = "vendor/gpui-base" }
 gpui-component = { path = "vendor/gpui-component" }
-gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+gpui_platform_linux = { path = "vendor/gpui-platform-linux" }
+postgres = { path = "vendor/postgres" }
+mysql = { path = "vendor/mysql" }
 
 # Development build profile tuned for memory and link speed.
 # Full debug info (debug = 2) is the main driver of peak RAM and disk usage
@@ -296,12 +315,25 @@ debug = "line-tables-only"
 
 # Dependencies rarely need debugging; dropping their debug info entirely is a
 # large reduction in target/ size and link-time memory.
+# They are optimized because GPUI, wgpu and the text stack draw every frame:
+# at opt-level 0 a debug build draws each frame about four times slower and
+# drops most frames of a 220 ms slide.
+# Workspace crates stay unoptimized, so incremental rebuilds keep their speed.
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
 
 # xcap 0.9.10 linux/impl_window.rs:92 subtracts i16 window coordinates and wraps for windows on hidden Hyprland workspaces; the wrapped value is correct.
 [profile.dev.package.xcap]
 overflow-checks = false
+
+# Tests do not draw frames, so their dependencies stay unoptimized: optimizing
+# them made every test build several times slower and pushed CI's test shards,
+# which build from the main cache, past their timeout. The test profile
+# inherits dev, so this undoes the dependency opt-level above for `cargo test`
+# and `cargo nextest` only.
+[profile.test.package."*"]
+opt-level = 0
 
 # Release build profile tuned for binary size and runtime speed.
 # `panic` is intentionally left at the default `unwind`: switching to `abort` is a

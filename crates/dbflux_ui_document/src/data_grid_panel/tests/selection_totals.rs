@@ -102,8 +102,8 @@ fn ctrl_click_ranges_add_up_and_text_only_counts(cx: &mut TestAppContext) {
 
     with_table(&panel, window, |state, cx| {
         state.click_cell(CellCoord::new(0, 0), Modifiers::default(), cx);
-        state.click_cell(CellCoord::new(1, 0), Modifiers::secondary_key(), cx);
-        state.click_cell(CellCoord::new(1, 1), Modifiers::secondary_key(), cx);
+        state.click_cell(CellCoord::new(1, 0), Modifiers::secondary_key(cx), cx);
+        state.click_cell(CellCoord::new(1, 1), Modifiers::secondary_key(cx), cx);
     });
 
     let footer = window.update(|_, cx| panel.read(cx).selection_totals_footer(cx));

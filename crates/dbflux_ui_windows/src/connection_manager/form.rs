@@ -5004,13 +5004,14 @@ mod tests {
             .update(&mut cx, |manager, _, _| manager.app_state.clone())
             .expect("window is open");
         let edit_window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
         let restored = edit_window
             .update(&mut cx, |manager, _, cx| {

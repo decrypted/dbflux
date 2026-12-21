@@ -14,6 +14,45 @@ fn sqlite_build_config_requires_path() {
 }
 
 #[test]
+fn trino_metadata_declares_no_write_or_transaction_contract() {
+    let driver = FakeDriver::new(DbKind::Trino);
+    let metadata = driver.metadata();
+    let expected = DriverCapabilities::MULTIPLE_DATABASES
+        | DriverCapabilities::SCHEMAS
+        | DriverCapabilities::SSL
+        | DriverCapabilities::AUTHENTICATION
+        | DriverCapabilities::VIEWS
+        | DriverCapabilities::PAGINATION
+        | DriverCapabilities::SORTING
+        | DriverCapabilities::FILTERING
+        | DriverCapabilities::EXPORT_CSV
+        | DriverCapabilities::EXPORT_JSON
+        | DriverCapabilities::CHART_AUTHORING;
+
+    assert_eq!(metadata.category, DatabaseCategory::Relational);
+    assert_eq!(metadata.transfer_family, TransferFamily::Incompatible);
+    assert_eq!(metadata.capabilities, expected);
+    assert!(metadata.syntax.as_ref().expect("syntax").supports_schemas);
+    assert!(metadata.mutation.is_none());
+    assert!(metadata.transactions.is_none());
+    assert!(!metadata.enforces_read_only());
+}
+
+#[test]
+fn presto_metadata_matches_the_trino_contract() {
+    let presto = FakeDriver::new(DbKind::Presto);
+    let trino = FakeDriver::new(DbKind::Trino);
+
+    assert_eq!(
+        presto.metadata().capabilities,
+        trino.metadata().capabilities
+    );
+    assert!(presto.metadata().mutation.is_none());
+    assert!(presto.metadata().transactions.is_none());
+    assert!(!presto.metadata().enforces_read_only());
+}
+
+#[test]
 fn clickhouse_metadata_matches_read_only_contract() {
     let driver = FakeDriver::new(DbKind::ClickHouse);
     let metadata = driver.metadata();
@@ -185,6 +224,8 @@ fn connection_reports_expected_schema_loading_strategy_by_kind() {
         (DbKind::MongoDB, SchemaLoadingStrategy::SingleDatabase),
         (DbKind::Redis, SchemaLoadingStrategy::SingleDatabase),
         (DbKind::ClickHouse, SchemaLoadingStrategy::LazyPerDatabase),
+        (DbKind::Trino, SchemaLoadingStrategy::LazyPerDatabase),
+        (DbKind::Presto, SchemaLoadingStrategy::LazyPerDatabase),
         (DbKind::DynamoDB, SchemaLoadingStrategy::SingleDatabase),
         (DbKind::InfluxDB, SchemaLoadingStrategy::LazyPerDatabase),
         (
@@ -231,6 +272,8 @@ fn connection_reports_expected_schema_loading_strategy_by_kind() {
             DbKind::S3 => DbConfig::default_s3(),
             DbKind::AwsSecrets => DbConfig::default_aws_secrets(),
             DbKind::ClickHouse => DbConfig::default_clickhouse(),
+            DbKind::Trino => DbConfig::default_trino(),
+            DbKind::Presto => DbConfig::default_presto(),
             DbKind::Turso => DbConfig::default_turso(),
             DbKind::DuckDB => DbConfig::default_duckdb(),
         };

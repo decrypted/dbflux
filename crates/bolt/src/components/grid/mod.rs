@@ -196,6 +196,12 @@ pub struct GridHost<'a> {
     /// modifiers). With it set the gutter cell is a button named by the
     /// row's number.
     pub on_row_press: Option<GridRowPress>,
+    /// The columns to build cells for, as places in the drawing order of
+    /// [`Self::columns`]; `None` builds every drawn column. The columns
+    /// before the range are covered by one spacer of their width, so a wide
+    /// result builds only the cells the viewport can show. The pinned columns
+    /// are drawn whether the range holds them or not.
+    pub visible_columns: Option<Range<usize>>,
 }
 
 /// A cell callback taking the press that reached it.
@@ -312,7 +318,34 @@ pub fn render_rows(
     colors: &GridColors,
 ) -> Vec<AnyElement> {
     let mut editor = editor;
-    let drawn_columns = drawn_columns(source, host.columns);
+
+    let screen_columns: Vec<usize> = match host.columns {
+        Some(columns) => columns.to_vec(),
+        None => (0..source.column_count()).collect(),
+    };
+    let pinned_count = host.pinned.as_ref().map_or(0, |pinned| pinned.count);
+    let (pinned_columns, scrolled_columns) =
+        screen_columns.split_at(pinned_count.min(screen_columns.len()));
+    let in_view = host
+        .visible_columns
+        .clone()
+        .map_or(0..scrolled_columns.len(), |range| {
+            let place = |place: usize| {
+                place
+                    .saturating_sub(pinned_columns.len())
+                    .min(scrolled_columns.len())
+            };
+            place(range.start)..place(range.end)
+        });
+    let leading_width: f32 = scrolled_columns
+        .iter()
+        .take(in_view.start)
+        .map(|&col_ix| column_width_or(host.column_widths, col_ix))
+        .sum();
+    // The pinned columns are drawn however far the others scrolled.
+    let mut drawn = pinned_columns.to_vec();
+    drawn.extend_from_slice(scrolled_columns.get(in_view).unwrap_or_default());
+    let drawn_columns = drawn_columns(source, &drawn);
 
     visible_range
         .map(|visual_ix| {
@@ -578,7 +611,14 @@ pub fn render_rows(
                     d.border_color(tint.opacity(GridMetrics::REFERENCE_ROW_BORDER_ALPHA))
                 });
 
-            place_cells(row, gutter, cells, row_fill, host.pinned.as_ref())
+            place_cells(
+                row,
+                gutter,
+                cells,
+                leading_width,
+                row_fill,
+                host.pinned.as_ref(),
+            )
         })
         .collect()
 }
@@ -587,19 +627,16 @@ pub fn render_rows(
 /// flag. Built once per render and only for the drawn columns: a flattened
 /// collection can hide hundreds of them, and a flag kept apart from its
 /// column index could be read by the wrong one.
-fn drawn_columns(source: &dyn RowSource, columns: Option<&[usize]>) -> Vec<(usize, bool)> {
-    let group_child = |col_ix: usize| {
-        (
-            col_ix,
-            source
+fn drawn_columns(source: &dyn RowSource, columns: &[usize]) -> Vec<(usize, bool)> {
+    columns
+        .iter()
+        .map(|&col_ix| {
+            let group_child = source
                 .column(col_ix)
-                .is_some_and(|column| column.group_child),
-        )
-    };
-    match columns {
-        Some(columns) => columns.iter().copied().map(group_child).collect(),
-        None => (0..source.column_count()).map(group_child).collect(),
-    }
+                .is_some_and(|column| column.group_child);
+            (col_ix, group_child)
+        })
+        .collect()
 }
 
 /// A drag only counts with the left button held: a move after the release
@@ -652,23 +689,31 @@ fn row_number_cell(
 
 /// With pinned columns the gutter and the pinned cells move into the host's
 /// strip, and a spacer of the same width keeps the scrolling cells where they
-/// were.
+/// were. `leading_width` stands in for the scrolling columns left of the
+/// first one built.
 fn place_cells(
     row: Stateful<Div>,
     gutter: AnyElement,
     mut cells: Vec<AnyElement>,
+    leading_width: f32,
     row_fill: Option<Hsla>,
     pinned: Option<&GridPinned<'_>>,
 ) -> AnyElement {
     let Some(pinned) = pinned.filter(|pinned| pinned.count > 0) else {
-        return row.child(gutter).children(cells).into_any_element();
+        return row
+            .child(gutter)
+            .when(leading_width > 0.0, |row| {
+                row.child(div().flex_shrink_0().w(px(leading_width)))
+            })
+            .children(cells)
+            .into_any_element();
     };
 
     let scrolled = cells.split_off(pinned.count.min(cells.len()));
     row.child(
         div()
             .flex_shrink_0()
-            .w(GridMetrics::ROW_NUMBER_WIDTH + px(pinned.width)),
+            .w(GridMetrics::ROW_NUMBER_WIDTH + px(pinned.width + leading_width)),
     )
     .children(scrolled)
     .child((pinned.strip)(row_fill, gutter, cells))

@@ -301,6 +301,18 @@ impl DataGridPanel {
         let update = DocumentUpdate::new(collection.name.clone(), filter, update_doc)
             .with_database(collection.database.clone());
 
+        if !self.environment_allows_grid_write(
+            *profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "update_document",
+            &collection.name,
+            &update,
+            cx,
+        ) {
+            self.abandon_close_apply_independent(cx);
+            return;
+        }
+
         let (task_id, _cancel_token) = self.runner.start_mutation(
             TaskKind::Query,
             crate::labels::mutation_update_document_field_task_label(),
@@ -623,6 +635,20 @@ impl DataGridPanel {
         cx: &mut Context<Self>,
     ) {
         let RowSave { patch, sent } = save;
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "update_row",
+            &patch.table,
+            &patch,
+            cx,
+        ) {
+            if batch_owned {
+                self.abandon_close_apply(cx);
+            }
+            return;
+        }
+
         let Some(table_state) = self.grid_table.table_state.clone() else {
             return;
         };
@@ -742,6 +768,20 @@ impl DataGridPanel {
 
         let update = DocumentUpdate::new(collection.name.clone(), filter, update_doc)
             .with_database(collection.database.clone());
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "update_document",
+            &collection.name,
+            &update,
+            cx,
+        ) {
+            if batch_owned {
+                self.abandon_close_apply(cx);
+            }
+            return;
+        }
 
         let table_state_for_update = table_state.clone();
         table_state_for_update.update(cx, |state, cx| {
@@ -1020,6 +1060,20 @@ impl DataGridPanel {
         let insert = dbflux_core::DocumentInsert::one(collection.name.clone(), doc.into())
             .with_database(collection.database.clone());
 
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "insert_document",
+            &collection.name,
+            &insert,
+            cx,
+        ) {
+            if batch_owned {
+                self.abandon_close_apply(cx);
+            }
+            return;
+        }
+
         let (task_id, _cancel_token) = self.runner.start_mutation(
             TaskKind::Query,
             crate::labels::mutation_insert_document_task_label(),
@@ -1136,6 +1190,20 @@ impl DataGridPanel {
                 ),
                 cx,
             );
+            return;
+        }
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "insert_row",
+            &table_ref.name,
+            &insert,
+            cx,
+        ) {
+            if batch_owned {
+                self.abandon_close_apply(cx);
+            }
             return;
         }
 
@@ -1362,6 +1430,18 @@ impl DataGridPanel {
 
         let delete = dbflux_core::DocumentDelete::new(collection.name.clone(), filter)
             .with_database(collection.database.clone());
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Destructive,
+            "delete_document",
+            &collection.name,
+            &delete,
+            cx,
+        ) {
+            self.abandon_close_apply_independent(cx);
+            return;
+        }
 
         let (task_id, _cancel_token) = self.runner.start_mutation(
             TaskKind::Query,
@@ -1823,6 +1903,18 @@ impl DataGridPanel {
             return;
         };
 
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Destructive,
+            "delete_rows",
+            &table_ref.name,
+            &identities,
+            cx,
+        ) {
+            self.abandon_close_apply(cx);
+            return;
+        }
+
         let (task_id, _cancel_token) = self.runner.start_mutation(
             TaskKind::Query,
             crate::labels::mutation_delete_task_label(
@@ -1961,6 +2053,18 @@ impl DataGridPanel {
                 ),
                 cx,
             );
+            return;
+        }
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Destructive,
+            "delete_documents",
+            &collection.name,
+            &filters,
+            cx,
+        ) {
+            self.abandon_close_apply(cx);
             return;
         }
 

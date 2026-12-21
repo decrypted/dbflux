@@ -149,6 +149,26 @@ components:
     development: "Dev"
     staging: "Homolog."
     production: "Prod"
+  environment_rule:
+    none: "Sem regra"
+    warn_only: "Apenas avisar"
+    typed_confirmation: "Exigir confirmação digitada"
+    require_approval: "Exigir aprovação"
+    block_destructive: "Bloquear operações destrutivas"
+    read_only: "Somente leitura"
+  environment_rule_hint:
+    none: "sem controle extra"
+    warn_only: "avisa e depois executa"
+    typed_confirmation: "digite o nome da conexão"
+    require_approval: "aguarda uma pessoa"
+    block_destructive: "gravações simples são executadas"
+    read_only: "somente leituras"
+  environment_tone:
+    neutral: "Neutro"
+    info: "Info"
+    success: "Sucesso"
+    warning: "Aviso"
+    danger: "Perigo"
   value_panel:
     empty: Nenhuma célula selecionada
     error:
@@ -327,6 +347,12 @@ connection_manager:
     none: "Nenhum"
     help: "Indica a qual ambiente esta conexão aponta."
     label: "Ambiente"
+  safety_rule:
+    label: "Regra de segurança"
+    inherit: "Usar a regra do ambiente"
+    help: "%{environment} usa %{rule}. A regra da conexão se soma a ela: para cada instrução vale a mais rigorosa das duas."
+    help_no_rule: "%{environment} não tem regra, então só vale a regra da conexão."
+    help_no_environment: "Esta conexão não tem ambiente, então só vale a regra da conexão."
   enter_as:
     uri: "URI de conexão"
     fields: "Campos"
@@ -1540,6 +1566,12 @@ document:
       dont_ask_again: "Não perguntar novamente"
       cancel: Cancelar
       run_anyway: Executar mesmo assim
+      typed_title: "Confirmar alteração de dados"
+      typed_title_schema: "Confirmar alteração de esquema"
+      typed_body: "Esta instrução altera dados em %{connection}."
+      typed_label: "Digite %{name} para confirmar"
+      typed_placeholder: "Nome da conexão"
+      typed_mismatch: "O texto não corresponde ao nome da conexão."
       kind:
         delete_no_where:
           title: DELETE sem WHERE
@@ -1628,6 +1660,7 @@ document:
         connecting: "Conectando ao banco de dados '%{database}', aguarde…"
         redis_flush_disabled: FLUSHALL / FLUSHDB está desabilitado nas configurações
         read_only_profile: "O perfil desta conexão está definido como somente leitura. Aqui só são executadas instruções que leem dados."
+      result_tab_failed: falhou
       result_title:
         query_failed: Falha na consulta
         script_failed: Falha no script
@@ -3769,6 +3802,8 @@ document:
         one: "%{count} linha de agregação está incompleta e será excluída da consulta"
         many: "%{count} linhas de agregação estão incompletas e serão excluídas da consulta"
   schema_diff:
+    refusal:
+      table_alter: "%{table} não pode ser alterada como solicitado: %{cause}"
     action:
       apply: "Aplicar…"
       compute_diff: Calcular diferenças
@@ -3780,9 +3815,18 @@ document:
     change:
       column_added: "Adicionar coluna %{name} %{type_name}"
       column_removed: "Remover coluna %{name}"
+      column_renamed: "Renomear coluna %{from} para %{to}"
       default_dropped: "Remover o valor padrão de %{column}"
       default_set: "Definir o valor padrão de %{column} como %{value}"
-      foreign_key_changed: Alterar chaves estrangeiras
+      check_added: "Adicionar restrição check %{name}"
+      check_modified: "Alterar restrição check %{name}"
+      check_removed: "Remover restrição check %{name}"
+      foreign_key_added: "Adicionar chave estrangeira %{name}"
+      foreign_key_modified: "Alterar chave estrangeira %{name}"
+      foreign_key_removed: "Remover chave estrangeira %{name}"
+      unique_added: "Adicionar restrição unique %{name}"
+      unique_modified: "Alterar restrição unique %{name}"
+      unique_removed: "Remover restrição unique %{name}"
       index_added: "Adicionar índice %{name}"
       index_removed: "Remover índice %{name}"
       not_null: "Tornar %{column} NOT NULL"
@@ -3842,6 +3886,190 @@ document:
         create: Criar tabela
         drop: Remover tabela
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "Esta conexão é somente leitura. Alterações de esquema não são permitidas."
+        not_relational: "A edição de esquema só está disponível para bancos relacionais."
+        no_ddl: "Este driver não consegue gerar alterações de esquema."
+        constraints_existing: "Este driver não consegue alterar restrições de uma tabela existente. Tabelas novas ainda podem declarar as suas."
+        focused: "As tabelas são editadas no diagrama de esquema de todo o banco de dados. Use Projetar schema… ou Editar estrutura… para abri-lo."
+        columns_existing: "Este driver não consegue adicionar colunas a uma tabela existente."
+        create_table: "Este driver não consegue criar tabelas."
+        select_table: "Selecione uma tabela primeiro."
+        rename_existing: "Este driver não consegue renomear uma coluna de uma tabela existente."
+        alter_existing: "Este driver não consegue alterar o tipo, a anulabilidade ou o valor padrão de uma coluna de uma tabela existente."
+        drop_column_existing: "Este driver não consegue remover uma coluna de uma tabela existente."
+      bar:
+        add_table: "Adicionar tabela"
+        add_column: "Adicionar coluna"
+        foreign_key: "Chave estrangeira…"
+        discard: "Descartar"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} alteração pendente"
+          many: "%{count} alterações pendentes"
+        tables:
+          one: "%{count} tabela"
+          many: "%{count} tabelas"
+        no_pending: "Sem alterações pendentes"
+        errors:
+          one: "%{count} erro"
+          many: "%{count} erros"
+        loading: "Carregando detalhes das tabelas…"
+        review: "Revisar alterações"
+        review_invalid: "Corrija os erros destacados antes de revisar."
+        errors_hint: "Clique para selecionar a tabela afetada"
+      discard:
+        confirm:
+          one: "Descartar %{count} alteração pendente?"
+          many: "Descartar %{count} alterações pendentes?"
+        cancel: "Cancelar"
+        confirm_button: "Descartar"
+      empty:
+        title: "Este esquema não tem tabelas"
+        create_first: "Criar a primeira tabela"
+      fk:
+        hint_drag: "Solte sobre uma coluna para criar a chave estrangeira · Esc cancela"
+        hint_source: "Escolha a coluna de origem · ↑↓ escolher · Enter confirmar · Esc cancelar"
+        hint_target: "Escolha a coluna de destino · ↑↓ escolher · Enter criar · Esc cancelar"
+        ok_primary_key: "%{from} = %{to} · %{column} é a chave primária"
+        ok_unique: "%{from} = %{to} · %{column} é única"
+        err_type: "%{from} não corresponde a %{to}. Altere o tipo da coluna ou escolha outra."
+        err_not_unique: "%{table}.%{column} não é única. Uma chave estrangeira deve referenciar a chave primária ou uma coluna única."
+        err_no_columns: "Escolha pelo menos uma coluna."
+        err_count_mismatch: "A chave estrangeira tem %{local}, mas referencia %{referenced}."
+        count_columns_one: "1 coluna"
+        count_columns_many: "%{count} colunas"
+      marker:
+        new: "NOVA"
+        dropped: "REMOVER"
+        changed: "ALTERADA"
+        renamed: "RENOMEADA"
+        was: "era %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "Não foi possível carregar os detalhes das tabelas: %{error}"
+        no_pending: "Não há alterações pendentes para revisar."
+        refresh_failed: "Não foi possível recarregar o esquema do banco de dados: %{error}"
+        table_vanished: "A tabela %{table} não existe mais no banco de dados; recarregue o esquema ou descarte suas alterações"
+        connection_changed: "A conexão mudou desde a pré-visualização; revise as alterações novamente"
+      review:
+        title: "Revisão"
+        changes:
+          one: "%{count} alteração"
+          many: "%{count} alterações"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} a aplicar"
+        unsupported: "%{count} sem suporte"
+        group_by: "Agrupar por"
+        group_table: "Tabela"
+        group_order: "Ordem de aplicação"
+        note: "Comparado com o esquema atual · os números são a ordem de aplicação · nada foi executado ainda"
+        new_table: "TABELA NOVA"
+        drop_table: "REMOVER TABELA"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "Esta alteração não faz parte do plano de aplicação."
+        rebuild_shared: "Faz parte da reconstrução da tabela listada na primeira alteração desta tabela."
+        driver_plan:
+          summary:
+            one: "Reconstruir a tabela %{table} · %{count} etapa"
+            many: "Reconstruir a tabela %{table} · %{count} etapas"
+          note:
+            one: "-- %{table}: reconstruída pelo driver, %{count} etapa ilustrativa (listada na revisão, não executada a partir deste script)"
+            many: "-- %{table}: reconstruída pelo driver, %{count} etapas ilustrativas (listadas na revisão, não executadas a partir deste script)"
+          rebuilt: "O driver reconstrói esta tabela: cria uma cópia, move as linhas e a substitui."
+          show: "Mostrar o plano"
+          hide: "Ocultar o plano"
+        failure:
+          title: "A aplicação parou no meio"
+          applied: "Aplicadas: %{tables}"
+          failed: "Com falha: %{tables}"
+          not_attempted: "Não tentadas: %{tables}"
+          none: "nenhuma"
+          counts: "%{applied} de %{total} tabelas foram aplicadas. Os nomes das tabelas não estão disponíveis."
+        dependent:
+          badge: "DEPENDENTE"
+          recreate: "Recriar a chave estrangeira %{name}"
+          drop: "Remover a chave estrangeira %{name}"
+          add: "Adicionar a chave estrangeira %{name}"
+          why: "Adicionada pelo planejador, não por você: outras alterações deste conjunto quebrariam esta chave estrangeira, então ela é removida primeiro e criada de novo depois."
+        blocked:
+          unsupported: "Aplicar fica indisponível até as alterações sem suporte serem revertidas ou editadas: %{reason}"
+          unsupported_title: "Este driver não consegue aplicar algumas destas alterações"
+          unsupported_body: "Reverta ou edite as alterações sem suporte para habilitar Aplicar. O motivo está em cada linha."
+          title: "Estas alterações não podem ser aplicadas juntas"
+          footer: "Aplicar fica indisponível até que o problema acima seja resolvido."
+          summary: "O driver recusou parte deste conjunto de alterações. Nada foi executado."
+          details: "Detalhes do driver"
+          changeset: "Estas alterações não podem ser aplicadas juntas: %{reason}"
+        atomic: "Todas as instruções rodam em uma transação. Se uma falhar, nenhuma é aplicada."
+        not_atomic: "Não atômico: se uma instrução falhar, as anteriores permanecem aplicadas."
+        destructive:
+          one: "%{count} alteração destrutiva pede confirmação antes de executar."
+          many: "%{count} alterações destrutivas pedem confirmação antes de executar."
+        apply: "Aplicar…"
+        close: "Fechar"
+        preparing: "Preparando as alterações…"
+        applying: "Aplicando %{count} instruções DDL…"
+        refreshing: "Recarregando o esquema do banco de dados…"
+        failed_kept: "As instruções que rodaram foram mantidas. As alterações restantes são listadas de novo abaixo."
+        locked: "O diagrama fica bloqueado enquanto as instruções rodam."
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "Colunas"
+        constraints: "Restrições"
+        add_constraint: "Adicionar restrição"
+        locked:
+          cannot: "As restrições de uma tabela existente ainda não podem ser alteradas em %{driver}."
+          can: "As colunas ainda podem ser %{actions}."
+          added: "adicionadas"
+          renamed: "renomeadas"
+          dropped: "removidas"
+          join: "%{list} e %{last}"
+        footer: "As edições ficam preparadas no diagrama. Nada é executado até Aplicar."
+        footer_canvas: "canvas"
+        none: "nenhum"
+        revert: "Reverter"
+        drop: "Remover"
+        drop_note: "os dados desta coluna são excluídos"
+        drop_confirm: "Remover esta linha?"
+        col:
+          name: "Nome"
+          type: "Tipo"
+          nullable: "Nulo"
+          default: "Padrão"
+          key: "Chave"
+        kind:
+          primary_key: "CHAVE PRIMÁRIA"
+          foreign_key: "CHAVE ESTRANGEIRA"
+          unique: "ÚNICA"
+          check: "CHECK"
+        placeholder:
+          value: "Valor"
+        changes:
+          one: "%{count} alteração"
+          many: "%{count} alterações"
+        constraints_count:
+          one: "%{count} restrição"
+          many: "%{count} restrições"
+        form:
+          name: "Nome"
+          columns: "Colunas"
+          ref_table: "Tabela referenciada"
+          ref_columns: "Colunas referenciadas"
+          on_delete: "Ao excluir"
+          on_update: "Ao atualizar"
+          expression: "Expressão"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "Chave estrangeira"
+          title_unique: "Restrição única"
+          title_check: "Restrição check"
+          hint_constraint: "restrição"
+          hint_this_table: "esta tabela"
+          hint_schema_table: "esquema.tabela"
+          stage_add: "Adicionar restrição"
+          stage_change: "Preparar alteração"
     error:
       connection_unavailable: Conexão não encontrada ou inativa
       fetch_table_details_failed: "Falha ao buscar os detalhes da tabela: %{error}"
@@ -3868,6 +4096,10 @@ document:
       compact: Compacto
       left_right: Da esquerda para a direita
       snowflake: Floco de neve
+    find:
+      title: "Localizar tabela"
+      placeholder: "Localize uma tabela pelo nome…"
+      no_match: "Nenhuma tabela corresponde a \"%{query}\""
     menu:
       copy_as: Copiar como
       copy_as_dbml: Copiar como DBML
@@ -3898,6 +4130,8 @@ document:
       sql_copied: Schema exportado como SQL (copiado para a área de transferência)
       sql_failed: "Falha na exportação para SQL: %{error}"
     toolbar:
+      mode_view: "Ver"
+      mode_edit: "Editar"
       arrange: Organizar
       counter: "%{tables} tabelas · %{relations} relações"
       export: Exportar
@@ -4351,9 +4585,25 @@ dump_analysis:
   error:
     no_dialog: O seletor de arquivos não está disponível neste ambiente.
     unsupported_extension: "Nenhum driver registrado consegue analisar um arquivo “.%{extension}”."
+environment_safety:
+  refused_read_only: "Esta conexão é somente leitura por suas regras de segurança. Aqui só são executadas instruções que leem dados."
+  refused_destructive: "A regra de ambiente desta conexão bloqueia operações destrutivas. A instrução não foi executada."
+  queued: "A regra de ambiente desta conexão exige aprovação. A instrução foi enviada para aprovação e não foi executada. Execute-a novamente depois de aprovada."
+  approval_requires_mcp: "A regra de ambiente desta conexão exige aprovação, que requer o recurso MCP. A instrução não foi executada."
+  approval_unavailable: "A regra de ambiente desta conexão exige aprovação, e esta ação não tem um caminho de aprovação. A ação não foi executada."
+  warning: "O ambiente desta conexão tem uma regra de segurança: esta instrução altera dados."
+  not_run_title: "Instrução não executada"
+  warning_title: "Regra de segurança: %{rule}"
+  queued_title: "Enviada para aprovação"
+  rule_line: "Regra: %{rule}"
+  confirmation_missing: "A regra de ambiente desta conexão exige confirmação digitada e esta instrução não foi confirmada. A instrução não foi executada."
+  environment_rule_line: "Regra de %{environment}: %{rule}"
+  connection_rule_line: "Regra da conexão: %{rule}"
+  no_rule_line: "%{environment} não tem regra de segurança."
 errors:
   action:
     view_in_audit: Ver na Auditoria
+    diagnose: Diagnosticar
   correlation:
     detail: "Correlação: %{id}"
     clipboard: "%{summary}\nCorrelação: %{id}"
@@ -4377,6 +4627,7 @@ form:
     dynamic_auth_profile_required: As origens de valor dinâmicas exigem um perfil de autenticação. Selecione um na aba Acesso.
     auth_profile_no_provider: "O perfil de autenticação selecionado '%{name}' não tem provedor registrado para origens de valor dinâmicas."
     unknown_hook: "Hook %{label} desconhecido '%{token}'. Configure-o em Configurações > Hooks"
+    environment_not_found: "O ambiente selecionado não existe mais. Escolha um ambiente na aba Principal."
   action:
     updating: Atualizando
     saving: Salvando
@@ -4390,6 +4641,7 @@ form:
     test_cleanup_warning: "%{primary_error} (aviso de limpeza: %{cleanup_error})"
     detached_hook_cleanup_failed: "Falha ao liberar as tarefas de hook de teste desacopladas do perfil '%{profile_name}' (%{profile_id}); IDs de tarefa no escopo [%{task_ids}]: %{error}"
     aws_credentials_missing: "Não foi possível resolver as credenciais da AWS do perfil '%{name}'. Adicione as credenciais a ~/.aws/credentials (ou use variáveis de ambiente / função IAM) e tente novamente. O DBFlux não armazena chaves de acesso da AWS — as credenciais são lidas diretamente pelo SDK da AWS."
+    uri_only_options: "Para usar %{options}, mantenha o modo URI de conexão. Remova essas opções antes de mudar para Campos."
     pipeline_stage_failed: "Etapa do pipeline '%{stage}': %{source}"
   task:
     test_connection: "Testar conexão — %{name}"
@@ -4576,8 +4828,8 @@ modals:
   mutation_confirm:
     title: Confirmar alteração
     sample_unavailable: Pré-visualização de amostra indisponível
-    type_to_confirm_label: "Digite o nome da tabela para confirmar:"
-    type_to_confirm_placeholder: Digite o nome da tabela para confirmar
+    type_to_confirm_label: "Digite %{text} para confirmar:"
+    type_to_confirm_placeholder: "Digite para confirmar"
     opt_in_label: Entendo que esta operação modificará dados
     cancel: Cancelar
     confirm: Confirmar
@@ -4597,10 +4849,19 @@ modals:
     change:
       new_column: nova coluna
       removed: removida
+      renamed: renomeada
       type_changed: tipo alterado
       nullability_changed: anulabilidade alterada
       pk_changed: PK alterada
-      fk_changed: FK alterada
+      fk_added: "FK adicionada"
+      fk_modified: "FK alterada"
+      fk_removed: "FK removida"
+      unique_added: "unique adicionada"
+      unique_modified: "unique alterada"
+      unique_removed: "unique removida"
+      check_added: "check adicionada"
+      check_modified: "check alterada"
+      check_removed: "check removida"
       default_changed: valor padrão alterado
       index_added: índice adicionado
       index_removed: índice removido
@@ -4791,8 +5052,29 @@ palette:
       name: "Abrir ações do painel…"
     analyze_dump_file:
       name: "Analisar dump de banco de dados…"
+    schema_toggle_edit:
+      name: "Esquema: Alternar entre Ver e Editar"
+    schema_add_table:
+      name: "Esquema: Adicionar tabela"
+    schema_add_column:
+      name: "Esquema: Adicionar coluna"
+    schema_foreign_key:
+      name: "Esquema: Criar chave estrangeira"
+    schema_rename_table:
+      name: "Esquema: Renomear tabela"
+    schema_review_changes:
+      name: "Esquema: Revisar alterações"
+    schema_discard_changes:
+      name: "Esquema: Descartar alterações"
+    schema_design:
+      name: "Esquema: Projetar schema…"
+    schema_find_table:
+      name: "Esquema: Localizar tabela…"
+    schema_apply_changes:
+      name: "Esquema: Aplicar alterações…"
   category:
     editor: Editor
+    schema: Esquema
     tabs: Abas
     results: Resultados
     connections: Conexões
@@ -5265,6 +5547,19 @@ settings:
       layout_left_right: Layout da esquerda para a direita
       layout_snowflake: Layout floco de neve
       layout_compact: Layout compacto
+      schema_toggle_edit: Alternar entre Ver e Editar
+      schema_add_table: Adicionar tabela
+      schema_add_column: Adicionar coluna
+      schema_foreign_key: Criar chave estrangeira
+      schema_discard_changes: Descartar alterações de esquema
+      schema_design: "Projetar schema"
+      schema_find_table: "Localizar tabela"
+      schema_apply_changes: "Aplicar alterações do esquema"
+      schema_add_constraint: "Adicionar restrição"
+      schema_rename_table: "Renomear tabela"
+      schema_revert_row: "Reverter linha"
+      schema_review_changes: "Revisar alterações do esquema"
+      schema_review_group_by: "Agrupar a revisão por tabela ou ordem de aplicação"
       extend_select_left: Estender seleção para a esquerda
       extend_select_right: Estender seleção para a direita
       move_to_row_start: Ir para o início da linha
@@ -5337,6 +5632,7 @@ settings:
       notifications: Notificações
       query_builder: "Construtor de consultas"
       document_builder: "Construtor de documentos"
+      schema_inspector: "Inspetor de esquema"
       chart: "Gráfico"
       dashboard: "Dashboard"
       add_panel_picker: "Seletor de painéis"
@@ -5826,6 +6122,47 @@ settings:
       host_and_user_required: O host e o usuário são obrigatórios
       save_failed: "Falha ao salvar os perfis de túnel SSH: %{error}"
       delete_failed: "Falha ao excluir o perfil de túnel SSH: %{error}"
+      test_failed: "Falha ao testar o túnel SSH: %{error}"
+    host_key:
+      unknown_title: "Chave de host desconhecida"
+      unknown_body: "Este host ainda não está registrado. Compare esta impressão digital por um canal em que você já confia — o console do provedor, não esta conexão — antes de confiar no host."
+      presented_fingerprint: "Impressão digital apresentada"
+      trust: "Confiar neste host"
+      trust_hint: "Registra exatamente esta impressão digital. Uma chave que mudar antes do clique é recusada."
+      changed_title: "A chave de host mudou"
+      changed_body: "Este host apresentou uma chave diferente da registrada. Pode ser um servidor reconstruído, ou alguém respondendo em seu lugar. O DBFlux parou antes de enviar as credenciais SSH ou uma consulta ao banco de dados."
+      recorded: "Registrada"
+      presented_now: "Apresentada agora"
+      mismatch: "divergência"
+      attack_title: "Isto pode ser um ataque"
+      attack_body: "Aqui não há ação de confiança. Se você reconstruiu este host, remova a chave dele em Chaves de host registradas e teste de novo para comparar a chave nova. Se não, trate a conexão como interceptada."
+      trust_failed_title: "Falha ao confiar neste host"
+      trust_failed: "Falha ao confiar neste host: %{error}"
+      open_settings: "Abrir Configurações"
+      open_settings_hint: "Abre Túneis SSH em Chaves de host registradas, onde você pode remover a chave antiga."
+    host_keys:
+      title: "Chaves de host registradas"
+      hint: "Hosts em que este desktop confia para túneis SSH. Remover uma chave faz a próxima conexão recusar o host até que você confie nele novamente."
+      empty: "Nenhuma chave de host registrada"
+      remove: "Remover"
+      remove_aria: "Remover a chave registrada de %{host}"
+      load_failed: "Falha ao ler as chaves de host registradas: %{error}"
+      remove_failed: "Falha ao remover a chave de host registrada: %{error}"
+      search_placeholder: "Buscar host, porta ou impressão digital"
+      search_aria: "Buscar chaves de host registradas"
+      count: "· %{total}"
+      count_filtered: "· %{shown} de %{total}"
+      thousands_separator: "."
+      count_aria: "%{total} chaves de host registradas"
+      count_filtered_aria: "%{shown} de %{total} chaves de host registradas"
+      clear_filter: "Limpar filtro"
+      no_match: "Nenhuma chave de host registrada corresponde a “%{query}”"
+      no_match_hint: "A busca cobre o host, a porta e a impressão digital SHA256."
+      arrived_hint: "Filtrado pelo host do aviso de chave alterada. Remova a chave dele e teste o túnel novamente para comparar a nova impressão digital."
+      sorted: "Ordenado por host e depois por porta"
+      hint_move: "Mover"
+      hint_jump: "Saltar"
+      hint_remove: "Remover"
   proxies:
     group:
       authentication: "Autenticação"
@@ -5926,6 +6263,40 @@ settings:
       save_failed_copy: "Falha ao salvar: %{error}"
     toast:
       saved: Configurações de auditoria salvas.
+  environments:
+    title: "Ambientes"
+    subtitle: "Dê nome a onde as conexões rodam e decida o que o DBFlux faz antes que uma alteração chegue até elas."
+    built_in: "Integrados"
+    custom: "Personalizados"
+    column_tag: "Etiqueta"
+    column_name: "Nome"
+    column_tone: "Tom"
+    column_rule: "Regra de segurança"
+    built_in_badge: "Integrado"
+    built_in_locked: "Ambientes integrados não podem ser renomeados nem excluídos"
+    delete: "Excluir ambiente"
+    name_aria: "Nome do ambiente"
+    tone_aria: "Tom de %{name}"
+    rule_aria: "Regra de segurança de %{name}"
+    empty_title: "Ainda não há ambientes personalizados"
+    empty_body: "Adicione um abaixo para conexões que não sejam Desenvolvimento, Homologação ou Produção, como QA ou uma demo."
+    add_title: "Adicionar ambiente"
+    name_label: "Nome"
+    name_placeholder: "Por exemplo, Pré-produção"
+    name_help: "Aparece como uma etiqueta curta nas abas, nas linhas da barra lateral e na barra de status."
+    tone_label: "Tom"
+    tone_help: "Os tons vêm da paleta do aplicativo, então as etiquetas continuam legíveis no escuro e no claro."
+    rule_label: "Regra de segurança"
+    rule_help: "Vale para todas as conexões deste ambiente."
+    add_button: "Adicionar ambiente"
+    used_by_one: "%{name} é usado por 1 conexão."
+    used_by_many: "%{name} é usado por %{count} conexões."
+    used_hint: "Mova-as para outro ambiente antes de excluí-lo."
+    name_required: "Digite um nome para o ambiente."
+    name_taken: "Já existe um ambiente chamado %{name}."
+    save_failed: "Não foi possível salvar o ambiente: %{error}"
+    delete_failed: "Não foi possível excluir o ambiente: %{error}"
+    load_failed: "Não foi possível ler os ambientes: %{error}"
   snippets:
     header:
       title: "Snippets"
@@ -5994,6 +6365,7 @@ settings:
     proxies: "Proxies"
     auth_profiles: "Perfis de autenticação"
     connection: "Conexões"
+    environments: "Ambientes"
     hooks: Hooks
     drivers: Drivers
     services: "Serviços RPC"
@@ -6051,6 +6423,8 @@ sidebar:
     browse_event_streams: Navegar pelos fluxos de eventos
     view_schema: Ver schema
     view_schema_diagram: Ver diagrama do schema
+    edit_structure: "Editar estrutura…"
+    design_schema: "Projetar schema…"
     view_relationships: Ver relacionamentos
     refresh: Atualizar
     generate_sql: Gerar SQL
@@ -6065,6 +6439,7 @@ sidebar:
     drop_collection: Remover coleção
     connect: Conectar
     retry_connect: Tentar novamente
+    diagnose: "Diagnosticar…"
     dismiss_error: Descartar erro
     disconnect: Desconectar
     edit: Editar
@@ -6615,6 +6990,8 @@ notifications:
     alert_body: "%{client} quer executar %{tool} (%{classification}) em %{connection}"
     alert_body_many: "%{count} solicitações MCP aguardam sua aprovação"
     meta: "%{connection} · %{client} · %{waiting}"
+    meta_machine: "%{machine} · %{connection} · %{client} · %{waiting}"
+    stale: "último estado conhecido"
     review: Revisar
   update:
     meta: "%{channel} · você tem %{current} · verificado %{ago}"
@@ -6624,3 +7001,122 @@ notifications:
     later: Depois
   task:
     finished: "%{task} concluída"
+connection_diagnostics:
+  tab: "Diagnóstico"
+  badge_failed: "Falhou"
+  action:
+    diagnose: "Diagnosticar"
+    stop: "Parar"
+    copy_markdown: "Copiar como Markdown"
+    run_again: "Executar novamente"
+    go_to_authentication: "Ir para Autenticação"
+  copied: "Relatório de diagnóstico copiado como Markdown"
+  group:
+    reach_server: "Alcançar o servidor"
+    use_database: "Usar o banco de dados"
+  title:
+    failed: "%{step} falhou na etapa %{number} de 10"
+    passed: "Todas as verificações compatíveis passaram"
+    stopped: "Diagnóstico interrompido"
+    running: "Diagnosticando %{name}…"
+    degraded:
+      one: "Conectado, com 1 ponto a verificar"
+      many: "Conectado, com %{count} pontos a verificar"
+  idle:
+    title: "Nenhum diagnóstico executado ainda"
+    body: "Diagnosticar verifica a configuração, a rede, o TLS, o login, as permissões e uma consulta segura, etapa por etapa. Todas as verificações são somente leitura."
+  subtitle:
+    read_only: "as verificações são somente leitura"
+    unsupported:
+      one: "1 verificação não está disponível para este driver"
+      many: "%{count} verificações não estão disponíveis para este driver"
+    running: "Etapa %{number} de 10 · cada verificação é somente leitura · Parar mantém as etapas concluídas"
+  count:
+    passed: "%{count} aprovadas"
+    warning: "%{count} com aviso"
+    limited: "%{count} limitadas"
+    failed: "%{count} com falha"
+    not_supported: "%{count} não compatíveis"
+    skipped: "%{count} ignoradas"
+    pending: "%{count} pendentes"
+  row:
+    running: "Em andamento…"
+  detail:
+    not_a_failure: "Não é uma falha"
+  footnote: "Não compatível e Ignorada nunca fazem um relatório falhar. Copiar como Markdown substitui senhas, tokens e credenciais em URIs por [REDACTED]."
+  error:
+    interrupted: "O diagnóstico foi interrompido inesperadamente"
+    password_unreadable: "Não foi possível ler a senha salva do chaveiro do sistema (ele pode estar bloqueado). Desbloqueie-o e execute o diagnóstico novamente, ou digite a senha."
+  label:
+    title: "Diagnóstico de conexão"
+    profile: "Perfil"
+    driver: "Driver"
+    verdict: "Veredito"
+    counts: "Verificações"
+    total_duration: "Duração"
+    step: "Etapa"
+    outcome: "Resultado"
+    summary: "Resumo"
+    duration: "Duração"
+    suggested_fix: "Correção sugerida"
+  step:
+    configuration: "Configuração"
+    dns: "DNS"
+    tunnel_and_proxy: "Túnel e proxy"
+    network_reachability: "Alcance de rede"
+    tls: "TLS"
+    authentication: "Autenticação"
+    database_selection: "Seleção do banco de dados"
+    basic_permissions: "Permissões básicas"
+    metadata_access: "Acesso a metadados"
+    safe_query: "Consulta segura"
+  outcome:
+    passed: "Aprovada"
+    warning: "Aviso"
+    limited: "Limitada"
+    failed: "Falhou"
+    not_supported: "Não compatível"
+    skipped: "Ignorada"
+  verdict:
+    passed: "Aprovado"
+    degraded: "Degradado"
+    failed: "Falhou"
+    stopped: "Interrompido"
+  summary:
+    unknown: "desconhecido"
+    configuration_valid: "A configuração é válida"
+    resolved: "Resolvido para %{addresses}"
+    no_tunnel_or_proxy: "Nenhum túnel ou proxy configurado"
+    tunnel_and_proxy_ready: "O túnel e o proxy estão prontos"
+    reachable: "%{address} alcançado em %{latency}"
+    tls_negotiated: "%{version} com %{cipher}"
+    tls_not_used: "A conexão não é criptografada"
+    authenticated:
+      both: "Login feito como %{user} no servidor %{server_version}"
+      user_only: "Login feito como %{user}"
+      version_only: "Login feito no servidor %{server_version}"
+      neither: "Login feito"
+    database_selected: "Usando o banco de dados %{database}"
+    privileges_writable: "%{user} pode escrever"
+    privileges_read_only: "%{user} é somente leitura"
+    privileges_unknown: "Não foi possível determinar os privilégios de escrita"
+    metadata_listed:
+      one: "1 objeto listado"
+      many: "%{count} objetos listados"
+    query_answered: "A consulta respondeu em %{latency}"
+    slow_response: "Resposta lenta: %{latency}"
+    skipped_needs_sign_in: "Requer um login bem-sucedido"
+    skipped_earlier_step_failed: "Uma etapa anterior falhou"
+    skipped_cancelled: "Interrompido antes desta etapa"
+    not_supported_by_driver: "Não compatível com este driver"
+    not_applicable: "Não se aplica a esta conexão"
+  fix:
+    check_configuration: "Revise as configurações da conexão."
+    check_host_name: "Verifique o nome do host e a configuração de DNS."
+    check_network_path: "Verifique a porta, o firewall e se o servidor está em execução."
+    check_tunnel_and_proxy: "Verifique as configurações do túnel SSH e do proxy."
+    check_tls_settings: "Verifique o modo TLS e os certificados."
+    check_credentials: "Verifique o nome de usuário, a senha e o perfil de autenticação."
+    check_database_name: "Verifique se o banco de dados existe e está acessível."
+    request_privileges: "Peça a um administrador que conceda os privilégios ausentes."
+    retry_later: "Tente novamente mais tarde ou verifique a carga do servidor."

@@ -7,6 +7,10 @@ use std::time::Instant;
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
+    AddCheckRequest, AddPrimaryKeyRequest, AddUniqueRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest, validate_check_condition, validate_constraint_columns,
+};
+use dbflux_core::{
     AddColumnRequest, AddForeignKeyRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenScope,
     CodeGenerator, CodeGeneratorInfo, ColumnInfo, ColumnKind, ColumnMeta, Connection,
     ConnectionErrorFormatter, ConnectionExt, ConnectionProfile, ConstraintInfo, ConstraintKind,
@@ -19,21 +23,23 @@ use dbflux_core::{
     IndexData, IndexInfo, InstanceCatalog, IsolationLevel, KeyValueConnection,
     MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
     QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
-    RecordIdentity, RelationalConnection, RelationalSchema, RoutineInfo, RoutineKind, Row,
-    RowDelete, RowInsert, RowPatch, SchemaFeatures, SchemaForeignKeyBuilder, SchemaForeignKeyInfo,
-    SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan, SemanticPlanKind,
-    SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator, SqlQueryBuilder,
-    SshTunnelConfig, SyntaxInfo, TableInfo, TransactionCapabilities, TransactionStateNote,
-    TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
-    field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
-    generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_column_type, validate_ddl_fragment, when_checked,
-    when_unchecked, with_default,
+    RecordIdentity, RelationalConnection, RelationalSchema, RenameColumnRequest, RoutineInfo,
+    RoutineKind, Row, RowDelete, RowInsert, RowPatch, SchemaFeatures, SchemaForeignKeyBuilder,
+    SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan,
+    SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator,
+    SqlQueryBuilder, SshTunnelConfig, SyntaxInfo, TableInfo, TransactionCapabilities,
+    TransactionStateNote, TransferFamily, Value, ViewInfo, WhereOperator, field, field_password,
+    field_required, field_use_uri, generate_delete_template, generate_drop_table,
+    generate_insert_template, generate_select_star, generate_truncate, generate_update_template,
+    render_semantic_filter_sql, sanitize_uri, ssh_tab, validate_column_type, validate_ddl_fragment,
+    when_checked, when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use mysql::prelude::*;
 use mysql::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts};
+
+mod transport;
 
 /// MySQL driver metadata.
 pub static MYSQL_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata {
@@ -49,6 +55,7 @@ pub static MYSQL_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMet
             | DriverCapabilities::NATIVE_CONSOLE.bits()
             | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::FOREIGN_KEYS.bits()
@@ -216,6 +223,7 @@ pub static MARIADB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
             | DriverCapabilities::NATIVE_CONSOLE.bits()
             | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::FOREIGN_KEYS.bits()
@@ -540,6 +548,14 @@ impl MysqlCodeGenerator {
     fn qualified(&self, schema: Option<&str>, name: &str) -> String {
         MYSQL_DIALECT.qualified_table(schema, name)
     }
+
+    fn quote_list(&self, columns: &[String]) -> String {
+        columns
+            .iter()
+            .map(|column| self.quote(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl CodeGenerator for MysqlCodeGenerator {
@@ -553,6 +569,8 @@ impl CodeGenerator for MysqlCodeGenerator {
             | CodeGenCapabilities::ADD_COLUMN
             | CodeGenCapabilities::DROP_COLUMN
             | CodeGenCapabilities::ALTER_COLUMN
+            | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::CONSTRAINTS
     }
 
     fn generate_create_index(&self, req: &CreateIndexRequest) -> Option<String> {
@@ -663,6 +681,91 @@ impl CodeGenerator for MysqlCodeGenerator {
             "ALTER TABLE {} DROP COLUMN {};",
             table,
             self.quote(req.column_name)
+        )])
+    }
+
+    fn generate_rename_column(
+        &self,
+        req: &RenameColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {};",
+            table,
+            self.quote(req.from_column),
+            self.quote(req.to_column)
+        )])
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "primary key")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});",
+            table,
+            self.quote_list(req.columns)
+        )])
+    }
+
+    /// MySQL has one primary key per table and drops it without a name, so the
+    /// introspected name (`PRIMARY`) is not needed.
+    fn generate_drop_primary_key(
+        &self,
+        req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!("ALTER TABLE {} DROP PRIMARY KEY;", table)])
+    }
+
+    fn generate_add_unique(&self, req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "unique constraint")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+            table,
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_unique(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP INDEX {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
+    /// Needs MySQL 8.0.16+ or MariaDB 10.2.1+; older servers parse and ignore
+    /// the clause or fail, and the apply surfaces the server's own error.
+    fn generate_add_check(&self, req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_check_condition(req.expression, "check condition", false)?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+            table,
+            self.quote(req.constraint_name),
+            req.expression
+        )])
+    }
+
+    /// `DROP CONSTRAINT` needs MySQL 8.0.19+ or MariaDB 10.2.1+.
+    fn generate_drop_check(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
         )])
     }
 
@@ -838,12 +941,18 @@ impl DbDriver for MysqlDriver {
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
         let config = extract_mysql_config(&profile.config)?;
+        let egress_policy = egress_tls::EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = egress_tls::host_key_pin_from_profile(profile)?;
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            return self.connect_with_uri(
+                config.uri.as_deref().unwrap_or(""),
+                password,
+                &egress_policy,
+            );
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
@@ -857,6 +966,8 @@ impl DbDriver for MysqlDriver {
                 password,
                 &config.ssl_mode,
                 &config.ssl_paths,
+                &egress_policy,
+                host_key_pin.as_deref(),
             )
         } else {
             self.connect_direct(
@@ -867,8 +978,19 @@ impl DbDriver for MysqlDriver {
                 password,
                 &config.ssl_mode,
                 &config.ssl_paths,
+                &egress_policy,
             )
         }
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        transport::connect(self, profile, password, transport)
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -1226,6 +1348,16 @@ fn mysql_type_to_kind(col_type: mysql::consts::ColumnType) -> ColumnKind {
     }
 }
 
+/// The canonical spelling of a MySQL ssl mode: the one identifier the
+/// strict-egress gate and the connection options agree on. The gate has
+/// always matched case-insensitively while the option builder matches
+/// exactly, so the mode is normalized once, where it enters the driver, and
+/// every consumer — the gate, the PREFERRED fallback, the option builder —
+/// compares the same value.
+fn normalize_mysql_ssl_mode(mode: &str) -> String {
+    mode.trim().to_ascii_uppercase()
+}
+
 fn extract_mysql_config(config: &DbConfig) -> Result<ExtractedMysqlConfig, DbError> {
     match config {
         DbConfig::MySQL {
@@ -1248,7 +1380,7 @@ fn extract_mysql_config(config: &DbConfig) -> Result<ExtractedMysqlConfig, DbErr
             port: *port,
             user: user.clone(),
             database: database.clone(),
-            ssl_mode: ssl_mode.clone().unwrap_or_else(|| "PREFERRED".to_string()),
+            ssl_mode: normalize_mysql_ssl_mode(ssl_mode.as_deref().unwrap_or("PREFERRED")),
             ssl_paths: MysqlSslPaths {
                 root_cert: ssl_root_cert_path.clone(),
                 client_cert: ssl_client_cert_path.clone(),
@@ -1324,7 +1456,8 @@ fn build_mysql_opts(
             builder = builder.ssl_opts(apply_client_identity(ssl_opts, ssl_paths));
         }
         _ => {
-            // Unknown mode — treat as PREFERRED (accept-invalid, allow fallback).
+            // Unknown mode — TLS that accepts invalid certificates, like PREFERRED's
+            // first attempt, but never falling back to plaintext.
             let ssl_opts = SslOpts::default().with_danger_accept_invalid_certs(true);
             builder = builder.ssl_opts(apply_client_identity(ssl_opts, ssl_paths));
         }
@@ -1374,7 +1507,17 @@ impl MysqlDriver {
         &self,
         base_uri: &str,
         password: Option<&str>,
+        egress_policy: &egress_tls::EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': a URI profile cannot configure TLS in this driver, so strict
+        // egress refuses it outright rather than connecting in plaintext.
+        if egress_policy.strict {
+            return Err(egress_tls::MysqlStrictRefusal::UriProfilesCarryNoTls {
+                host: mysql_uri_host(base_uri),
+            }
+            .into());
+        }
+
         let uri = inject_password_into_mysql_uri(base_uri, password);
 
         let opts = Opts::from_url(&uri).map_err(|e| format_mysql_uri_error(&e, base_uri))?;
@@ -1415,6 +1558,7 @@ impl MysqlDriver {
             }),
             ssh_catalog_tunnel: None,
             ssh_query_tunnel: None,
+            route: None,
             query_connection_id,
             kill_opts: opts,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -1432,7 +1576,12 @@ impl MysqlDriver {
         password: Option<&str>,
         ssl_mode: &str,
         ssl_paths: &MysqlSslPaths,
+        egress_policy: &egress_tls::EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': strict egress requires VERIFY_IDENTITY on a direct connection.
+        egress_tls::enforce_verified_tls(egress_policy, ssl_mode, host, false)
+            .map_err(DbError::from)?;
+
         log::info!(
             "Connecting directly to MySQL at {}:{} as {} (database: {:?}, ssl: {})",
             host,
@@ -1500,6 +1649,7 @@ impl MysqlDriver {
             }),
             ssh_catalog_tunnel: None,
             ssh_query_tunnel: None,
+            route: None,
             query_connection_id,
             kill_opts: opts,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -1519,7 +1669,16 @@ impl MysqlDriver {
         db_password: Option<&str>,
         ssl_mode: &str,
         ssl_paths: &MysqlSslPaths,
+        egress_policy: &egress_tls::EgressTlsPolicy,
+        host_key_pin: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': strict egress refuses a tunnel unless the bastion-loopback
+        // exception was explicitly requested and applies: the client cannot
+        // verify the database host through one. Enforced before any tunnel is
+        // opened, so a refusal never dials SSH.
+        egress_tls::enforce_verified_tls(egress_policy, ssl_mode, db_host, true)
+            .map_err(DbError::from)?;
+
         let total_start = Instant::now();
 
         log::info!("[SSH] Starting dual tunnels to {}:{}", db_host, db_port);
@@ -1529,7 +1688,13 @@ impl MysqlDriver {
         let OpenedSshTunnel {
             tunnel: tunnel1,
             ssh_host,
-        } = dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, db_host, db_port)?;
+        } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            db_host,
+            db_port,
+            host_key_pin,
+        )?;
         let local_port1 = tunnel1.local_port();
         log::info!("[SSH] Catalog tunnel on local port {}", local_port1);
         let ssh_catalog_tunnel = Arc::new(std::sync::Mutex::new(tunnel1));
@@ -1593,7 +1758,13 @@ impl MysqlDriver {
         log::info!("[SSH] Creating query tunnel (session 2/2)");
         let OpenedSshTunnel {
             tunnel: tunnel2, ..
-        } = dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, db_host, db_port)?;
+        } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            db_host,
+            db_port,
+            host_key_pin,
+        )?;
         let local_port2 = tunnel2.local_port();
         log::info!("[SSH] Query tunnel on local port {}", local_port2);
         let ssh_query_tunnel = Arc::new(std::sync::Mutex::new(tunnel2));
@@ -1640,6 +1811,7 @@ impl MysqlDriver {
             }),
             ssh_catalog_tunnel: Some(ssh_catalog_tunnel),
             ssh_query_tunnel: Some(ssh_query_tunnel),
+            route: None,
             query_connection_id,
             kill_opts: query_opts, // Use query tunnel's opts for KILL
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -1738,7 +1910,7 @@ fn format_mysql_error(e: &mysql::Error, host: &str, port: u16) -> DbError {
     formatted.into_connection_error()
 }
 
-fn format_mysql_query_error(e: &mysql::Error) -> DbError {
+pub(crate) fn format_mysql_query_error(e: &mysql::Error) -> DbError {
     let formatted = MysqlErrorFormatter::format_mysql_error(e);
     let message = formatted.to_display_string();
     log::error!("MySQL query failed: {}", message);
@@ -1806,6 +1978,22 @@ fn split_mysql_uri_secret(uri: &str) -> FieldExportTransform {
     }
 }
 
+/// The host a mysql URI names, for error messages: the authority between
+/// the credentials and the path. Best effort — an unusual URI yields the
+/// empty string and the connect itself reports the real parse failure.
+fn mysql_uri_host(uri: &str) -> String {
+    let Some(rest) = uri.strip_prefix("mysql://") else {
+        return String::new();
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host_part = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let (host, _) = split_uri_host_port(host_part);
+    host.to_string()
+}
+
 fn inject_password_into_mysql_uri(base_uri: &str, password: Option<&str>) -> String {
     let password = match password {
         Some(p) if !p.is_empty() => p,
@@ -1863,6 +2051,11 @@ pub struct MysqlConnection {
     #[allow(dead_code)]
     ssh_query_tunnel: Option<Arc<std::sync::Mutex<SshTunnel>>>,
 
+    /// The provided-stream route the sessions were made over, when they were:
+    /// the session a `KILL QUERY` is sent on is opened through it, and it
+    /// keeps the hop alive.
+    route: Option<transport::StreamRoute>,
+
     /// Connection ID of the query connection (for KILL QUERY).
     query_connection_id: u64,
 
@@ -1872,6 +2065,7 @@ pub struct MysqlConnection {
 }
 
 struct MysqlCancelHandle {
+    route: Option<transport::StreamRoute>,
     kill_opts: Opts,
     query_connection_id: u64,
     cancelled: Arc<AtomicBool>,
@@ -1882,8 +2076,17 @@ impl QueryCancelHandle for MysqlCancelHandle {
         self.cancelled.store(true, Ordering::SeqCst);
 
         // Open a separate connection to send KILL QUERY
-        let mut kill_conn = Conn::new(self.kill_opts.clone())
-            .map_err(|e| DbError::query_failed(format!("Failed to open kill connection: {}", e)))?;
+        let mut kill_conn = match &self.route {
+            // A session made over a provided stream is cancelled over one too:
+            // the hop is the only way to the server, and no direct socket may
+            // open.
+            Some(route) => route.open(self.kill_opts.clone()).map_err(|e| {
+                DbError::query_failed(format!("Failed to open kill connection: {}", e))
+            })?,
+            None => Conn::new(self.kill_opts.clone()).map_err(|e| {
+                DbError::query_failed(format!("Failed to open kill connection: {}", e))
+            })?,
+        };
 
         // Try KILL QUERY first (just cancels the query)
         let kill_query = format!("KILL QUERY {}", self.query_connection_id);
@@ -2164,6 +2367,43 @@ impl Connection for MysqlConnection {
         resolve_write_privilege(read_only, super_read_only, &grants)
     }
 
+    fn diagnose_tls(
+        &self,
+    ) -> Result<dbflux_core::DiagnosticProbe<dbflux_core::TlsObservation>, DbError> {
+        let mut conn = self
+            .catalog_conn
+            .lock()
+            .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
+
+        crate::diagnostics::diagnose_tls(&mut conn)
+    }
+
+    fn diagnose_privileges(
+        &self,
+    ) -> Result<dbflux_core::DiagnosticProbe<dbflux_core::PrivilegeObservation>, DbError> {
+        let user = {
+            let mut conn = self
+                .catalog_conn
+                .lock()
+                .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
+
+            crate::diagnostics::current_user(&mut conn)?
+        };
+
+        // `SHOW GRANTS` is only used for the write answer; reading limitations
+        // out of grant text is not reliable across MySQL and MariaDB, so the
+        // limitations stay empty rather than guessed.
+        let write = self.probe_write_privilege();
+
+        Ok(dbflux_core::DiagnosticProbe::Supported(
+            dbflux_core::PrivilegeObservation {
+                user,
+                write,
+                limitations: Vec::new(),
+            },
+        ))
+    }
+
     fn close(&mut self) -> Result<(), DbError> {
         Ok(())
     }
@@ -2348,6 +2588,7 @@ impl Connection for MysqlConnection {
 
     fn cancel_active(&self) -> Result<(), DbError> {
         let handle = MysqlCancelHandle {
+            route: self.route.clone(),
             kill_opts: self.kill_opts.clone(),
             query_connection_id: self.query_connection_id,
             cancelled: self.cancelled.clone(),
@@ -2357,6 +2598,7 @@ impl Connection for MysqlConnection {
 
     fn cancel_handle(&self) -> Arc<dyn QueryCancelHandle> {
         Arc::new(MysqlCancelHandle {
+            route: self.route.clone(),
             kill_opts: self.kill_opts.clone(),
             query_connection_id: self.query_connection_id,
             cancelled: self.cancelled.clone(),
@@ -2631,6 +2873,23 @@ impl Connection for MysqlConnection {
                 "Unknown generator: {}",
                 generator_id
             ))),
+        }
+    }
+
+    fn generate_code_with_creation_metadata(
+        &self,
+        generator_id: &str,
+        table: &TableInfo,
+        creation_metadata: Option<&dbflux_core::TableCreationMetadata>,
+    ) -> Result<String, DbError> {
+        match (
+            generator_id,
+            declared_table::CreateTableSource::from_metadata(creation_metadata),
+        ) {
+            ("create_table", declared_table::CreateTableSource::Declared(metadata)) => {
+                declared_table::declared_create_table_ddl(table, metadata)
+            }
+            _ => self.generate_code(generator_id, table),
         }
     }
 
@@ -2958,16 +3217,21 @@ impl Connection for MysqlConnection {
         Ok(CrudResult::new(affected, returning_row))
     }
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
-        let query = match &request.query {
-            Some(q) => q.clone(),
-            None => format!(
-                "SELECT * FROM {} LIMIT 100",
-                request.table.quoted_with(self.dialect())
-            ),
+        // A query of the caller's goes through the single-statement guard: the
+        // text is sent as one string, so a second statement after the first
+        // would run, EXPLAIN or not.
+        let (sql, query) = match &request.query {
+            Some(query) => (crate::plan::explain_statement(query)?, query.clone()),
+            None => {
+                let query = format!(
+                    "SELECT * FROM {} LIMIT 100",
+                    request.table.quoted_with(self.dialect())
+                );
+                (format!("EXPLAIN FORMAT=JSON {query}"), query)
+            }
         };
 
-        let sql = format!("EXPLAIN FORMAT=JSON {}", query);
-        self.execute_plan_statement(&sql, &query)
+        self.execute_plan_statement(&sql, &query, request.read_only)
     }
 
     fn query_plan(
@@ -2977,7 +3241,11 @@ impl Connection for MysqlConnection {
         match request.mode {
             dbflux_core::QueryPlanMode::Estimate => {
                 let sql = crate::plan::explain_statement(&request.query)?;
-                let result = self.execute_plan_statement(&sql, &request.query)?;
+                let result = self.execute_plan_statement(
+                    &sql,
+                    &request.query,
+                    dbflux_core::ReadOnlyEnforcement::None,
+                )?;
                 crate::plan::parse_explain_json(&dbflux_core::plan_text_from_result(&result)?)
             }
             dbflux_core::QueryPlanMode::Analyze => {
@@ -4618,13 +4886,21 @@ impl MysqlConnection {
     /// explained write cannot, because the server refuses to explain a write in
     /// a read-only transaction; it runs in a read-write transaction that is
     /// rolled back, which undoes the writes of transactional tables.
-    fn execute_plan_statement(&self, sql: &str, explained: &str) -> Result<QueryResult, DbError> {
-        let access = if ensure_read_only_statements(&QueryLanguage::Sql.split_statements(explained))
-            .is_ok()
-        {
-            TransactionAccess::ReadOnly
-        } else {
-            TransactionAccess::ReadWrite
+    ///
+    /// With `Required` an explained text that is not read-only is refused
+    /// before anything runs instead of being explained in a read-write
+    /// transaction.
+    fn execute_plan_statement(
+        &self,
+        sql: &str,
+        explained: &str,
+        read_only: dbflux_core::ReadOnlyEnforcement,
+    ) -> Result<QueryResult, DbError> {
+        let statements = QueryLanguage::Sql.split_statements(explained);
+        let access = match ensure_read_only_statements(&statements) {
+            Ok(()) => TransactionAccess::ReadOnly,
+            Err(error) if read_only.is_required() => return Err(error),
+            Err(_) => TransactionAccess::ReadWrite,
         };
 
         self.execute_plan_in_transaction(sql, access)
@@ -4737,8 +5013,10 @@ fn fetch_foreign_keys(
             row.get_opt("REFERENCED_TABLE_SCHEMA").and_then(|r| r.ok());
         let ref_table: String = row.get("REFERENCED_TABLE_NAME").unwrap_or_default();
         let ref_column: String = row.get("REFERENCED_COLUMN_NAME").unwrap_or_default();
-        let on_delete: Option<String> = row.get_opt("DELETE_RULE").and_then(|r| r.ok());
-        let on_update: Option<String> = row.get_opt("UPDATE_RULE").and_then(|r| r.ok());
+        let on_delete: Option<String> =
+            default_referential_action_as_none(row.get_opt("DELETE_RULE").and_then(|r| r.ok()));
+        let on_update: Option<String> =
+            default_referential_action_as_none(row.get_opt("UPDATE_RULE").and_then(|r| r.ok()));
 
         builder.add_column(
             constraint_name,
@@ -4796,6 +5074,16 @@ const CONSTRAINTS_WITHOUT_CHECK_CLAUSE_QUERY: &str = r"
     GROUP BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE
     ORDER BY tc.CONSTRAINT_NAME
 ";
+
+/// InnoDB treats `RESTRICT` and `NO ACTION` identically, but MySQL 8 reports
+/// `NO ACTION` while MariaDB and 5.7 report `RESTRICT`; both become `None`, the
+/// default other drivers report, so a diff across servers sees no change.
+fn default_referential_action_as_none(action: Option<String>) -> Option<String> {
+    action.filter(|value| {
+        let value = value.trim();
+        !value.eq_ignore_ascii_case("RESTRICT") && !value.eq_ignore_ascii_case("NO ACTION")
+    })
+}
 
 fn fetch_constraints(
     conn: &mut Conn,
@@ -4921,8 +5209,10 @@ fn fetch_schema_foreign_keys(
             row.get_opt("REFERENCED_TABLE_SCHEMA").and_then(|r| r.ok());
         let ref_table: String = row.get("REFERENCED_TABLE_NAME").unwrap_or_default();
         let ref_column: String = row.get("REFERENCED_COLUMN_NAME").unwrap_or_default();
-        let on_delete: Option<String> = row.get_opt("DELETE_RULE").and_then(|r| r.ok());
-        let on_update: Option<String> = row.get_opt("UPDATE_RULE").and_then(|r| r.ok());
+        let on_delete: Option<String> =
+            default_referential_action_as_none(row.get_opt("DELETE_RULE").and_then(|r| r.ok()));
+        let on_update: Option<String> =
+            default_referential_action_as_none(row.get_opt("UPDATE_RULE").and_then(|r| r.ok()));
 
         builder.add_column(
             table_name,
@@ -5608,6 +5898,7 @@ mod tests {
                 }),
                 ssh_catalog_tunnel: None,
                 ssh_query_tunnel: None,
+                route: None,
                 query_connection_id: 0,
                 kill_opts: opts,
                 cancelled: cancelled.clone(),
@@ -5834,6 +6125,134 @@ mod tests {
             .and_then(|attrs| attrs.get("program_name"))
             .map(String::as_str);
         assert_eq!(program_name, Some(dbflux_core::client_identity()));
+    }
+
+    #[test]
+    fn the_ssl_mode_is_normalized_once_where_the_driver_reads_it() {
+        use super::{DbConfig, extract_mysql_config};
+
+        fn extracted_mode(mode: Option<&str>) -> String {
+            let mut config = DbConfig::default_mysql();
+            if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+                *ssl_mode = mode.map(str::to_string);
+            }
+            extract_mysql_config(&config)
+                .expect("a mysql config extracts")
+                .ssl_mode
+        }
+
+        assert_eq!(extracted_mode(None), "PREFERRED");
+        assert_eq!(extracted_mode(Some(" preferred ")), "PREFERRED");
+        assert_eq!(extracted_mode(Some("verify_identity")), "VERIFY_IDENTITY");
+        assert_eq!(extracted_mode(Some("Verify_Identity")), "VERIFY_IDENTITY");
+        // An unknown value stays itself: the gate refuses it and the option
+        // builder keeps its documented PREFERRED-like fallback.
+        assert_eq!(extracted_mode(Some("SOMETHING_ELSE")), "SOMETHING_ELSE");
+    }
+
+    #[test]
+    fn the_mode_the_strict_gate_accepts_is_the_mode_the_connection_uses() {
+        use super::{DbConfig, MysqlSslPaths, build_mysql_opts, egress_tls, extract_mysql_config};
+
+        fn ssl_flags_of_profile_mode(mode: &str) -> (bool, bool) {
+            let mut config = DbConfig::default_mysql();
+            if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+                *ssl_mode = Some(mode.to_string());
+            }
+            let extracted = extract_mysql_config(&config).expect("a mysql config extracts");
+
+            let strict = egress_tls::EgressTlsPolicy {
+                strict: true,
+                allow_tunnel_loopback: false,
+            };
+            assert!(
+                egress_tls::enforce_verified_tls(
+                    &strict,
+                    &extracted.ssl_mode,
+                    "db.internal",
+                    false
+                )
+                .is_ok(),
+                "{mode} passes the strict gate after normalization"
+            );
+
+            let opts = build_mysql_opts(
+                "db.internal",
+                3306,
+                "root",
+                None,
+                None,
+                &extracted.ssl_mode,
+                &MysqlSslPaths {
+                    root_cert: None,
+                    client_cert: None,
+                    client_key: None,
+                },
+            );
+            let ssl = opts
+                .get_ssl_opts()
+                .expect("a verifying mode sets ssl options");
+            (ssl.accept_invalid_certs(), ssl.skip_domain_validation())
+        }
+
+        // Both spellings must connect with full verification: the strict
+        // gate accepts the mode case-insensitively, so a hand-edited profile
+        // spelling it lowercase must not fall through to the option
+        // builder's unknown-mode fallback, which accepts invalid
+        // certificates.
+        assert_eq!(
+            ssl_flags_of_profile_mode("VERIFY_IDENTITY"),
+            (false, false),
+            "the canonical spelling fully verifies"
+        );
+        assert_eq!(
+            ssl_flags_of_profile_mode("verify_identity"),
+            (false, false),
+            "the lowercase spelling must build the same options, not the fallback"
+        );
+    }
+
+    #[test]
+    fn an_unknown_mode_keeps_the_preferred_like_fallback() {
+        use super::{DbConfig, MysqlSslPaths, build_mysql_opts, egress_tls, extract_mysql_config};
+
+        let mut config = DbConfig::default_mysql();
+        if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+            *ssl_mode = Some("SOMETHING_ELSE".to_string());
+        }
+        let extracted = extract_mysql_config(&config).expect("a mysql config extracts");
+
+        let strict = egress_tls::EgressTlsPolicy {
+            strict: true,
+            allow_tunnel_loopback: false,
+        };
+        assert!(
+            egress_tls::enforce_verified_tls(&strict, &extracted.ssl_mode, "db.internal", false)
+                .is_err(),
+            "an unknown mode must not pass the strict gate"
+        );
+
+        let opts = build_mysql_opts(
+            "db.internal",
+            3306,
+            "root",
+            None,
+            None,
+            &extracted.ssl_mode,
+            &MysqlSslPaths {
+                root_cert: None,
+                client_cert: None,
+                client_key: None,
+            },
+        );
+        let ssl = opts
+            .get_ssl_opts()
+            .expect("the documented fallback sets ssl options");
+        assert!(
+            ssl.accept_invalid_certs(),
+            "an unknown mode keeps the PREFERRED-like fallback"
+        );
+        assert!(!ssl.skip_domain_validation());
     }
 
     #[test]
@@ -6233,6 +6652,55 @@ mod tests {
         assert_eq!(
             statements,
             vec!["ALTER TABLE `users` ADD COLUMN `age` INT NOT NULL DEFAULT 0;"]
+        );
+    }
+
+    #[test]
+    fn mysql_codegen_generates_rename_column() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = MysqlCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            from_column: "name",
+            to_column: "full_name",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("mysql should generate rename column sql");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE `users` RENAME COLUMN `name` TO `full_name`;"]
+        );
+        assert!(
+            generator
+                .capabilities()
+                .contains(dbflux_core::CodeGenCapabilities::RENAME_COLUMN)
+        );
+    }
+
+    #[test]
+    fn mysql_codegen_rename_column_quotes_hostile_identifiers() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = MysqlCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "us`ers",
+            schema_name: None,
+            from_column: "a`b",
+            to_column: "c d",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("mysql should quote identifiers");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE `us``ers` RENAME COLUMN `a``b` TO `c d`;"]
         );
     }
 
@@ -6952,3 +7420,21 @@ mod row_statement_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod constraint_codegen_tests;
+
+mod declared_table;
+#[cfg(test)]
+mod declared_table_tests;
+
+mod egress_tls;
+#[cfg(test)]
+mod egress_tls_tests;
+
+/// `connection_settings` keys the headless/daemon path sets to opt a profile
+/// into hardened egress TLS (C1'). Re-exported so the daemon references the
+/// exact keys instead of restating them.
+pub use egress_tls::{
+    SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING,
+};

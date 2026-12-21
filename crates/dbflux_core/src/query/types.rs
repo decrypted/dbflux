@@ -131,6 +131,20 @@ impl ReadOnlyEnforcement {
     pub fn is_required(self) -> bool {
         matches!(self, Self::Required)
     }
+
+    /// Refuses the enforcement for a driver that cannot provide it, for a call
+    /// that runs raw SQL outside a [`QueryRequest`] (a browse, a count or an
+    /// explain). Call it before anything runs, so the refusal has no side
+    /// effects.
+    pub fn refuse_unsupported(self, driver: &str) -> Result<(), crate::DbError> {
+        if self.is_required() {
+            return Err(crate::DbError::NotSupported(format!(
+                "{driver}: database-enforced read-only execution is unsupported; the request was rejected before execution"
+            )));
+        }
+
+        Ok(())
+    }
 }
 
 /// Parameters for executing a SQL query.
@@ -163,9 +177,11 @@ pub struct QueryRequest {
 
     /// Deadline for the statement.
     ///
-    /// No built-in driver can currently enforce one, so every driver refuses a
-    /// request that sets it with [`DbError::NotSupported`](crate::DbError::NotSupported)
-    /// before executing anything, and so do external RPC drivers.
+    /// Trino and Presto enforce it through the `query_max_run_time` session
+    /// property.
+    /// Every other driver refuses a request that sets it with
+    /// [`DbError::NotSupported`](crate::DbError::NotSupported) before executing
+    /// anything, and so do external RPC drivers.
     pub statement_timeout: Option<Duration>,
 
     /// Target database for query execution (MySQL/MariaDB).
@@ -241,13 +257,7 @@ impl QueryRequest {
     /// that cannot provide it. Call it before anything runs, so the refusal
     /// has no side effects.
     pub fn refuse_read_only_enforcement(&self, driver: &str) -> Result<(), crate::DbError> {
-        if self.read_only.is_required() {
-            return Err(crate::DbError::NotSupported(format!(
-                "{driver}: database-enforced read-only execution is unsupported; the request was rejected before execution"
-            )));
-        }
-
-        Ok(())
+        self.read_only.refuse_unsupported(driver)
     }
 
     /// Refuses a request that requires read-only enforcement when its source
@@ -582,6 +592,17 @@ impl QueryResult {
         self.columns.len()
     }
 
+    /// Whether this result came from a statement that returned no rows to
+    /// read.
+    ///
+    /// `UPDATE`, `DELETE`, `COMMIT` and DDL arrive as a table-shaped set with
+    /// no columns and carry [`QueryResult::affected_rows`] instead of rows. A
+    /// `SELECT` that matched nothing still has its columns, so it is a result
+    /// set and never a statement result.
+    pub fn is_statement_without_result_set(&self) -> bool {
+        self.shape == QueryResultShape::Table && self.columns.is_empty()
+    }
+
     /// Returns the number of result sets in this query result, counting the
     /// primary set. Drivers that produce a single set return `1`.
     pub fn result_set_count(&self) -> usize {
@@ -662,6 +683,22 @@ mod tests {
     use crate::QueryLanguage;
 
     #[test]
+    fn a_driver_that_cannot_enforce_read_only_refuses_only_a_required_enforcement() {
+        let refusal = ReadOnlyEnforcement::Required
+            .refuse_unsupported("Turso")
+            .expect_err("a required enforcement is refused");
+        let message = refusal.to_string();
+        assert!(message.contains("Turso"), "{message}");
+        assert!(message.contains("rejected before execution"), "{message}");
+
+        assert!(
+            ReadOnlyEnforcement::None
+                .refuse_unsupported("Turso")
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn resolved_window_serde_roundtrip() {
         let window = ResolvedWindow {
             start_ms: 1_000_000,
@@ -676,6 +713,33 @@ mod tests {
         assert_eq!(deserialized.start_ms, 1_000_000);
         assert_eq!(deserialized.end_ms, 2_000_000);
         assert_eq!(deserialized.language, QueryLanguage::Flux);
+    }
+
+    #[test]
+    fn a_result_without_columns_is_a_statement_result() {
+        let statement =
+            QueryResult::table(Vec::new(), Vec::new(), Some(1), std::time::Duration::ZERO);
+        assert!(
+            statement.is_statement_without_result_set(),
+            "an UPDATE arrives as a table with no columns"
+        );
+
+        let empty_select = QueryResult::table(
+            vec![ColumnMeta {
+                name: "id".to_string(),
+                type_name: "integer".to_string(),
+                kind: ColumnKind::Unknown,
+                nullable: false,
+                is_primary_key: true,
+            }],
+            Vec::new(),
+            None,
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            !empty_select.is_statement_without_result_set(),
+            "a SELECT that matched nothing still returned a result set"
+        );
     }
 
     #[test]

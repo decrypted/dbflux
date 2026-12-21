@@ -21,6 +21,9 @@ pub use repositories::audit::{
 pub use repositories::audit_chain::{
     ChainBreak, ChainBreakKind, ChainHead, ChainVerification, ChainVerifyError, GENESIS_HASH,
 };
+pub use repositories::pal_object_index::{
+    IndexedDatabase, IndexedObject, IndexedObjectKind, PaletteObjectIndexRepo,
+};
 pub use repositories::qry_saved_document_queries::{
     DOCUMENT_QUERY_FORMAT_VERSION, DocumentQueryRepo, DocumentQueryScope, SavedDocumentQuery,
     SavedDocumentQuerySummary,

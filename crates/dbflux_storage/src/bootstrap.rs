@@ -22,6 +22,7 @@ use crate::repositories::governance_settings::GovernanceSettingsRepository;
 use crate::repositories::hook_definitions::HookDefinitionRepository;
 use crate::repositories::keybinding_overrides::KeybindingOverridesRepository;
 use crate::repositories::linked_machines::LinkedMachinesRepository;
+use crate::repositories::pal_object_index::PaletteObjectIndexRepo;
 use crate::repositories::proxy_profiles::ProxyProfileRepository;
 use crate::repositories::qry_saved_document_queries::DocumentQueryRepo;
 use crate::repositories::qry_saved_queries::SavedQueryRepo;
@@ -492,6 +493,14 @@ impl StorageRuntime {
             snippets: SnippetRepo::new(Arc::clone(&connection)),
             schema_snapshots: SchemaSnapshotRepo::new(connection),
         })
+    }
+
+    /// Creates a `PaletteObjectIndexRepo` on a connection of its own, so a
+    /// background palette index write never holds up the shared repositories.
+    ///
+    /// Returns `Err` if a new database connection cannot be opened.
+    pub fn palette_object_index(&self) -> Result<PaletteObjectIndexRepo, StorageError> {
+        Ok(PaletteObjectIndexRepo::new(self.viz_connection()?))
     }
 
     /// Creates a `SavedChartsRepository` backed by the unified database.

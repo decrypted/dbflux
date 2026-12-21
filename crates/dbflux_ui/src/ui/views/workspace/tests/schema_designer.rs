@@ -319,6 +319,7 @@ fn palette_action_ids(opened: &Opened, window: &mut VisualTestContext) -> Vec<&'
         opened.workspace.update(cx, |workspace, cx| {
             workspace
                 .build_palette_items(cx)
+                .0
                 .into_iter()
                 .filter_map(|item| match item {
                     PaletteItem::Action { id, .. } => Some(id),

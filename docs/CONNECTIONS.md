@@ -27,7 +27,7 @@ Open the Connection Manager to create or edit connections:
 The Connection Manager presents a driver picker. Available drivers depend on the
 features the binary was built with; the standard build includes SQLite,
 PostgreSQL, MySQL/MariaDB, Microsoft SQL Server, Amazon Redshift, ClickHouse,
-TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, and
+Trino, Presto, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, and
 AWS Secrets. The picker groups drivers by category: Relational, Document,
 Key-value, Time series and logs, Object storage, and Secret stores. Externally registered RPC drivers also appear here
 when configured (see `docs/RPC_SERVICES_CONFIG.md`).
@@ -50,6 +50,12 @@ open connection at once, while switching it off takes effect after reconnecting.
 MCP picks up either change on its next call. The editor classifies a statement from its text, so a
 function with side effects called from a `SELECT`, such as PostgreSQL `setval`,
 still runs: read-only database credentials remain the stronger boundary.
+
+The Main tab also has an **Environment** selector (Development, Staging,
+Production, **None** or a custom environment) and a **Safety rule** row that
+defaults to **Use environment rule**. The environment's rule decides what
+DBFlux does before a statement that changes data runs, and a connection rule
+only makes it stricter. See [Environments and safety rules](ENVIRONMENTS.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/connections/driver-picker-dark.webp">
@@ -102,6 +108,10 @@ row keeps a red error icon. Hover the icon to read the error. Choose **Retry**
 from the row's context menu, or press `Enter` on the row, to connect again. The mark
 clears when a new attempt starts, when the connection succeeds, or when you edit
 the connection.
+
+To find out which step failed and why, run **Diagnose** from the row's context
+menu (**Diagnose…**) or from the error toast. See
+[Connection Diagnostics](CONNECTION_DIAGNOSTICS.md).
 
 ## Disconnecting while a query runs
 
@@ -159,6 +169,30 @@ own store in its data directory rather than your `~/.ssh/known_hosts`, so a
 host you have reached from a terminal for years still asks you to confirm its
 key the first time.
 
+### Recorded host keys
+
+A tunnel only connects to a host whose key DBFlux has pinned. **Settings → SSH
+tunnels → Recorded host keys** lists every key this desktop trusts, sorted by
+host and then port, with the total in the header (`· 1,284`).
+
+- **Search** — the field above the list keeps the keys whose `host:port` or
+  SHA256 fingerprint contains what you type, ignoring case; typing
+  `bastion.example.com:22` matches that host and port as written. While a query
+  filters, the header reads `· 3 of 1,284`. **Esc** or **Clear filter** empties
+  it.
+- **Long lists** — the list has its own scroll area that grows with the
+  window and draws only the rows in view, so thousands of keys stay as fast as
+  a few.
+- **Keyboard** — **↑ ↓** move, **PgUp PgDn** jump a page, **Enter** removes the
+  key under the cursor, and **↓** in the search field enters the list.
+- **From a changed-key warning** — **Open Settings** on the Connection Manager's
+  changed-key banner opens this list already filtered to that host and port.
+  Removing its key clears the filter, so you see the full list again and can
+  test the tunnel to compare the new fingerprint.
+
+Removing a key makes the next connection to that host refuse it until you trust
+it again.
+
 ### Where SSH secrets live
 
 Passphrases and passwords are stored in the **OS keyring**, never in the
@@ -207,6 +241,28 @@ Externally registered RPC auth providers can add more entries here; see
 > **read-only** — you can select them but not edit them here; edit the AWS files
 > directly.
 
+### PostgreSQL on Amazon RDS with IAM
+
+In a build with PostgreSQL and AWS support, select **AWS RDS IAM** under **Main → Authentication**. Enter the real RDS endpoint, database port, database name and IAM-enabled database username. Leave the password empty. On **Access**, select the AWS SSO or shared credentials auth profile to use for signing. With no profile selected for a direct connection, the AWS SDK uses its default credential chain.
+
+For a private endpoint, select **AWS SSM** on **Access** and set its remote port to the database port. The SSM access profile opens the tunnel. It also signs the token unless you select a separate database auth profile or set `awsProfile` in the URI. DBFlux dials the local forwarding port but signs the real RDS endpoint and verifies its TLS hostname. Select **verify-full** to expose the root CA field if you need to supply the RDS CA bundle. IAM always requires verified TLS. The SDK generates a fresh token for each new database connection. Starting an SSM tunnel still uses the existing Session Manager plugin and AWS CLI.
+
+The URI form also accepts the following. Omit `awsProfile` when selecting a DBFlux auth profile. The optional `awsRegion` identifies the region containing the database. Without it, DBFlux uses the region in a standard RDS hostname, then the region configured in the selected auth profile, then the AWS SDK region chain.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
+### MongoDB Atlas with AWS IAM
+
+In a build with MongoDB and AWS support, choose **Connection URI** and **Direct** access. Select an AWS SSO or shared credentials profile on **Access**, or leave it empty to use the AWS SDK default credential chain. Leave the username and password empty. The driver obtains current credentials for each authentication handshake.
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+SRV connections use verified TLS by default. For a `mongodb://` seed list, include `tls=true`. Keep the connection in URI mode to preserve the authentication mechanism and any read preference. SSH, proxy and SSM access are unsupported for MongoDB IAM.
+
 ### Creating an AWS SSO profile
 
 The form is provider-driven. For AWS SSO you fill:
@@ -242,7 +298,7 @@ opens a login modal:
 
 ### Selecting an Auth Profile per connection
 
-- **Direct mode** — the Auth Profile is *optional*. Use it only to resolve
+- **Direct mode** — the Auth Profile is *optional*. Use it to authenticate to MongoDB Atlas, sign RDS IAM tokens or resolve
   Secret/Parameter/Auth value sources (next section).
 - **SSM mode** — the Auth Profile is **required**.
 - If any field uses a Secret/Parameter value source whose provider is an auth
@@ -470,9 +526,7 @@ switches between them.
   fields are ignored; with it **off**, the fields are used.
 - A password embedded in a URI is extracted and stored separately (in the
   keyring when you save it), not kept in the URI text.
-- When you connect through an SSH/proxy/SSM tunnel, DBFlux always uses the
-  field-based config (rewritten to `127.0.0.1:<local port>`), even if you typed a
-  URI.
+- SSH, proxy and SSM tunnels normally rewrite the field-based config to the local forwarding address. With RDS IAM over SSM, DBFlux retains the endpoint from the fields or URI for signing and TLS verification and uses the local port only for the socket.
 
 ---
 
@@ -499,5 +553,7 @@ switches between them.
 
 - [Getting Started](GETTING_STARTED.md) — the basic connect/query/results flow.
 - [Settings & Hooks](SETTINGS.md) — managing SSH/proxy/auth profiles and hooks.
+- [Environments and safety rules](ENVIRONMENTS.md) — environments, tags and the rules that gate changes.
 - [Data & Privacy](../PRIVACY.md#your-data-on-this-machine) — where credentials and data are stored.
+- [Connection Diagnostics](CONNECTION_DIAGNOSTICS.md) — a step-by-step report of why a connection fails.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — external drivers and auth providers.

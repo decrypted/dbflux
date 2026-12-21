@@ -14,6 +14,7 @@
 #   generated         - a timestamp, number or already-rendered literal list, never a name
 #   not SQL           - display or error text that is never executed
 
+crates/dbflux_core/src/connection/transport.rs:linux_listening_sockets: not SQL (a /proc socket link name)
 crates/dbflux_core/src/connection/uri/mod.rs:uri_host: not SQL (URI authority; brackets an IPv6 host)
 crates/dbflux_core/src/query/join_condition.rs:parse_join_condition: not SQL (parse error message)
 crates/dbflux_core/src/query/time_macros.rs:substitute_time_macros: generated (RFC 3339 timestamps)
@@ -75,6 +76,7 @@ crates/dbflux_driver_mssql/src/plan/condition.rs:column_text: not SQL (plan disp
 
 crates/dbflux_driver_mysql/src/driver.rs:mysql_generated_columns_sql: constant (GENERATED_COLUMN_NAME_PREFIX)
 crates/dbflux_driver_mysql/src/driver.rs:mysql_quote_ident: quoting helper
+crates/dbflux_driver_mysql/src/driver/declared_table.rs:declared_create_table_ddl: not SQL (error message)
 crates/dbflux_driver_mysql/src/instance_catalog.rs:fetch_global_status_value: constant (var_name from PIVOTED_COUNTERS)
 crates/dbflux_driver_mysql/src/plan/mod.rs:container_node: not SQL (error message)
 
@@ -95,8 +97,9 @@ crates/dbflux_driver_redshift/src/dialect.rs:value_to_literal: generated ([...] 
 
 crates/dbflux_driver_s3/src/error_formatter.rs:detail_fragment: not SQL (error detail)
 
-crates/dbflux_driver_sqlite/src/driver.rs:fetch_dependents: escaped inline (quotes doubled; SQLite has no backslash escapes)
 crates/dbflux_driver_sqlite/src/driver.rs:rowid_pseudo_columns: escaped inline (quotes doubled)
 crates/dbflux_driver_sqlite/src/table_rebuild/syntax.rs:rename_table: escaped inline (quotes doubled)
 
+crates/dbflux_driver_trino/src/dialect.rs:quote_identifier: quoting helper
+crates/dbflux_driver_trino/src/dialect.rs:value_to_literal: generated (an ARRAY of already-rendered literals)
 crates/dbflux_driver_turso/src/connection.rs:pragma: escaped inline (escape_string doubles quotes; SQLite has no backslash escapes)

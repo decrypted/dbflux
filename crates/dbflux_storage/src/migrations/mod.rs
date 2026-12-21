@@ -202,6 +202,7 @@ impl MigrationRegistry {
         registry.register(mod_056_cfg_environments::MigrationImpl);
         registry.register(mod_057_aud_audit_hash_chain::MigrationImpl);
         registry.register(mod_058_cfg_linked_machines::MigrationImpl);
+        registry.register(mod_058_general_settings_grid_header_click_sorts::MigrationImpl);
         registry
     }
 
@@ -542,6 +543,7 @@ mod mod_055_general_settings_key_hints;
 mod mod_056_cfg_environments;
 mod mod_057_aud_audit_hash_chain;
 mod mod_058_cfg_linked_machines;
+mod mod_058_general_settings_grid_header_click_sorts;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -615,6 +617,7 @@ mod tests {
     mod general_settings_scrollbar_visibility_migration;
     mod get_applied_migrations_tests;
     mod grid_fk_labels_migration;
+    mod grid_header_click_sorts_migration;
     mod qry_saved_queries_migration;
     use super::*;
     use rusqlite::Connection;
@@ -1382,6 +1385,7 @@ mod tests {
             "056_cfg_environments",
             "057_aud_audit_hash_chain",
             "058_cfg_linked_machines",
+            "058_general_settings_grid_header_click_sorts",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

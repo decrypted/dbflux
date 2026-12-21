@@ -1,0 +1,177 @@
+[package]
+name = "dbflux_server"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "dbflux-server"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+dbflux_ipc.workspace = true
+dbflux_mcp_server.workspace = true
+# The approval decision's store half and its audit half are separate calls, so
+# the operator channel can fail a decision whose audit row was not written.
+dbflux_mcp.workspace = true
+dbflux_core.workspace = true
+# The startup credential-path check mirrors the reader's `~/` expansion, so
+# both agree on which file refs resolve.
+dirs.workspace = true
+log.workspace = true
+serde.workspace = true
+# The operator channel's audit rows and audit reads go through the audit
+# service the daemon's state already owns; `dbflux_audit` is already in the
+# tree through `dbflux_mcp_server`.
+dbflux_audit.workspace = true
+# The operator channel reads pending executions (their summaries, and the ones
+# an event announces) from the approval store; already in the tree through
+# `dbflux_mcp`.
+dbflux_approval.workspace = true
+# `trust-client` writes the trusted-client rows through the governance settings
+# repository, the same one the desktop's MCP settings use, and finds the
+# daemon's database with the same path function. Already in the tree through
+# `dbflux_mcp_server`.
+dbflux_storage.workspace = true
+# Audit rows carry their timestamps the way the rest of the daemon's do.
+chrono.workspace = true
+# Session ids and the copied profiles' new ids are UUIDs.
+uuid.workspace = true
+# The operator protocol is newline-delimited JSON.
+serde_json.workspace = true
+# The daemon's identity map and limits are a declarative file, so the workspace's
+# TOML parser reads it.
+toml.workspace = true
+# The store provider implements `DynSecretProvider`, whose methods are `async`
+# despite dispatching over `dyn`.
+async-trait.workspace = true
+# Secret values handed to callers are `SecretString`, so they are zeroized on
+# drop and never print through `Debug`.
+secrecy.workspace = true
+# The encrypted store's KDF and AEAD (S4). `argon2` is the only package new to
+# the lock (`blake2` rides along with it); `chacha20poly1305`, `zeroize`,
+# `getrandom` and `libc` were already locked through `age`, `secrecy` and this
+# crate's own dev-dependencies, so they add no second copy.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = "0.10"
+# The sealed header carries the SHA-256 of the entries region, which is what
+# binds every record to the header (F5). Already locked through the workspace.
+sha2.workspace = true
+zeroize = "1.8"
+getrandom = "0.3"
+libc = "0.2"
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "time",
+    # `macros` is `tokio::select!` between the accept loops and the stop signal;
+    # `signal` is how a unit or an operator stops the daemon (C11); `sync` is
+    # the operator channel's shared response writer and session locks.
+    "macros",
+    "signal",
+    "sync",
+] }
+# The drivers whose strict egress gate the daemon turns on re-export the
+# connection-settings keys that turn it on, so the daemon names the gate
+# through the drivers' own constants instead of repeating a string (C1').
+dbflux_driver_postgres = { workspace = true, optional = true }
+dbflux_driver_mysql = { workspace = true, optional = true }
+dbflux_driver_redshift = { workspace = true, optional = true }
+dbflux_driver_mssql = { workspace = true, optional = true }
+# Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
+# refuses to disable the defaults of an inherited workspace dependency, and the
+# defaults would put the embedded SQLite engine in the server's tree (S7).
+dbflux_app = { path = "../dbflux_app", default-features = false }
+dbflux_cli.workspace = true
+# `parse_host_key_pin` validates the bastion pin a copied profile carries, with
+# the same parser the drivers apply when they connect (C1).
+dbflux_ssh.workspace = true
+# The proxy hop the daemon dials without a local listener (C6).
+dbflux_proxy.workspace = true
+# rustls 0.23 refuses to auto-select a crypto provider when more than one
+# backend is linked. The workspace links several (the AWS SDK pulls `ring`,
+# reqwest and the TLS drivers pull `aws-lc-rs`), so this binary installs a
+# process-wide default in `lib::run` for the same reason `crates/dbflux` does.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+
+[dev-dependencies]
+# The agent-socket acceptance test drives the daemon binary with a real MCP
+# client and reads the audit rows the daemon wrote through the public storage API.
+dbflux_audit.workspace = true
+dbflux_core.workspace = true
+dbflux_storage = { workspace = true, features = ["test-support"] }
+# `libc` sends SIGTERM to the daemon the shutdown tests start: an operator stops
+# a unit with a signal, and the test must do the same.
+libc = "0.2"
+rmcp = { version = "2.0.0", features = ["client", "transport-async-rw"] }
+serde_json.workspace = true
+tempfile = "3.10"
+tokio = { workspace = true, features = ["macros", "process"] }
+# The store acceptance tests seed profiles into the daemon's own `dbflux.db`
+# through the public storage API, which keys them by UUID.
+uuid.workspace = true
+
+[features]
+# Driver features mirror `crates/dbflux` for the drivers a server can reach over
+# the network. Driver registration lives in `dbflux_app`; this crate only
+# forwards the flags. The embedded engines (SQLite, DuckDB, Parquet, CSV) are
+# deliberately absent: per S7 they are outside v1 and unavailable in daemon
+# mode, so `dbflux-server` never offers them. `dbflux.db` still uses rusqlite
+# inside `dbflux_storage`, which is the app's own storage, not the SQLite
+# driver.
+default = [
+    "postgres",
+    "mysql",
+    "mongodb",
+    "redis",
+    "dynamodb",
+    "cloudwatch",
+    "influxdb",
+    "mssql",
+    "redshift",
+    "clickhouse",
+    "trino",
+    "presto",
+    "turso",
+    "s3",
+    "aws_secrets",
+    "aws",
+    "mcp",
+    "telemetry",
+]
+postgres = ["dbflux_app/postgres", "dep:dbflux_driver_postgres"]
+mysql = ["dbflux_app/mysql", "dep:dbflux_driver_mysql"]
+mongodb = ["dbflux_app/mongodb"]
+redis = ["dbflux_app/redis"]
+dynamodb = ["dbflux_app/dynamodb"]
+cloudwatch = ["dbflux_app/cloudwatch"]
+influxdb = ["dbflux_app/influxdb"]
+mssql = ["dbflux_app/mssql", "dep:dbflux_driver_mssql"]
+redshift = ["dbflux_app/redshift", "dep:dbflux_driver_redshift"]
+clickhouse = ["dbflux_app/clickhouse"]
+trino = ["dbflux_app/trino"]
+presto = ["dbflux_app/presto"]
+turso = ["dbflux_app/turso"]
+s3 = ["dbflux_app/s3"]
+aws_secrets = ["dbflux_app/aws_secrets"]
+aws = ["dbflux_app/aws"]
+mcp = ["dbflux_app/mcp", "dbflux_cli/mcp"]
+telemetry = ["dbflux_app/telemetry"]
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# `dbflux_app` is a declared dependency so that its driver features can be
+# turned on; the code that reaches it lives in `dbflux_cli`, and `dbflux_server`
+# only dispatches to that crate's commands.
+ignored = ["dbflux_app"]

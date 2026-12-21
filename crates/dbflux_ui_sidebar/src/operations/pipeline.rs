@@ -289,6 +289,7 @@ fn prepare_connect_attempt(
                     ErrorKind::Storage,
                     "Could not read the connection password from the system keyring",
                 )
+                .with_diagnose_profile(profile_id)
                 .with_cause(error),
                 cx,
             );
@@ -342,6 +343,11 @@ pub(super) fn admit_connect(
         .iter()
         .find(|profile| profile.id == profile_id)
         .map(|profile| profile.name.clone())
+        .or_else(|| {
+            state
+                .remote_profile(profile_id)
+                .map(|entry| entry.summary.name.clone())
+        })
     else {
         let error = format!("Profile {} not found", profile_id);
         state.record_connect_failure(profile_id, error.clone());
@@ -382,6 +388,9 @@ fn resolve_connect_password(
     driver: &dyn dbflux_core::DbDriver,
     typed: Option<dbflux_core::secrecy::SecretString>,
 ) -> Result<Option<dbflux_core::secrecy::SecretString>, String> {
+    if driver.generated_password(&input.profile).is_some() {
+        return Ok(None);
+    }
     match typed {
         Some(password) => Ok(Some(password)),
         None => dbflux_core::keyring_password_for_connect(
@@ -571,7 +580,10 @@ pub(super) fn fail_connect(
         });
 
         sidebar.update(cx, |sidebar, cx| sidebar.refresh_tree(cx));
-        report_error(UserFacingError::new(kind, message), cx);
+        report_error(
+            UserFacingError::new(kind, message).with_diagnose_profile(attempt.profile_id()),
+            cx,
+        );
     });
 }
 
@@ -626,6 +638,12 @@ pub(super) fn record_connect_failure_audit(
         event.driver_id = driver_id;
         event.summary = format!("Connection to '{}' failed: {}", profile_name, error);
         event.error_message = Some(error.to_string());
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!("Failed to record connect failure audit event: {}", e);
         }
@@ -654,6 +672,12 @@ fn record_connect_cancelled_audit(
         event.connection_id = Some(profile_id.to_string());
         event.driver_id = Some(driver_name);
         event.summary = format!("Connection to '{}' cancelled", profile_name);
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!("Failed to record connect cancelled audit event: {}", e);
         }
@@ -761,9 +785,7 @@ pub(in crate::operations) fn connect_driver_blocking(
     );
 
     if access_handle.is_tunneled() {
-        profile
-            .config
-            .redirect_to_tunnel(access_handle.local_port());
+        driver.redirect_to_tunnel(&mut profile, access_handle.local_port());
     }
 
     let connection = driver
@@ -1322,6 +1344,12 @@ pub(super) fn record_connect_success_audit(
         event.connection_id = Some(profile_id.to_string());
         event.driver_id = driver_id;
         event.summary = format!("Connected to '{}'", profile_name);
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!(
                 "Failed to record pipeline connect success audit event: {}",
@@ -1358,7 +1386,7 @@ impl Sidebar {
         } = match prepared {
             Ok(prepared) => prepared,
             Err(stop) => {
-                self.settle_prepare_stop(stop, cx);
+                self.settle_prepare_stop(profile_id, stop, cx);
                 return;
             }
         };
@@ -1404,14 +1432,46 @@ impl Sidebar {
             .detach();
     }
 
+    /// Adds the "Diagnose" toast action when `profile_id` is a profile that
+    /// exists; a missing profile has nothing to diagnose.
+    pub(super) fn offer_diagnose_for_known_profile(
+        &self,
+        error: UserFacingError,
+        profile_id: Uuid,
+        cx: &Context<Self>,
+    ) -> UserFacingError {
+        let known = self
+            .app_state
+            .read(cx)
+            .profiles()
+            .iter()
+            .any(|profile| profile.id == profile_id);
+
+        if known {
+            error.with_diagnose_profile(profile_id)
+        } else {
+            error
+        }
+    }
+
     /// Tells the user why a connect did not start, when it is theirs to know.
-    pub(super) fn settle_prepare_stop(&mut self, stop: PrepareStop, cx: &mut Context<Self>) {
+    pub(super) fn settle_prepare_stop(
+        &mut self,
+        profile_id: Uuid,
+        stop: PrepareStop,
+        cx: &mut Context<Self>,
+    ) {
         match stop {
             // A real preparation failure is actionable (e.g. a missing auth
             // profile) and must reach the user, not just logs.
             PrepareStop::Failed(message) => {
                 log::warn!("Pipeline connect failed: {}", message);
-                report_error(UserFacingError::new(ErrorKind::Config, message), cx);
+                let error = self.offer_diagnose_for_known_profile(
+                    UserFacingError::new(ErrorKind::Config, message),
+                    profile_id,
+                    cx,
+                );
+                report_error(error, cx);
                 self.refresh_tree(cx);
                 cx.notify();
             }

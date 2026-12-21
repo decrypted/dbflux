@@ -64,6 +64,21 @@ Driver de Microsoft SQL Server para DBFlux, construido sobre el cliente TDS
   tiberius). El campo Instance del formulario, la forma `host\instance` al
   estilo SSMS en modo URI, y el parámetro de query `?instance=` en la URI fijan
   todos el mismo `instance_name` en la configuración de tiberius.
+- Renombrado de columna mediante el schema diff: `EXEC sp_rename
+  N'[schema].[table].[column]', N'new_name', N'COLUMN'`
+  (`CodeGenerator::generate_rename_column`), clasificado como `Admin`. Cada
+  parte del nombre del objeto se entrecomilla con corchetes y los literales se
+  escapan.
+- Cambios de constraints mediante el schema diff: agregar o eliminar una clave
+  primaria, una constraint unique, una constraint check y una clave foránea
+  (`CodeGenerator::generate_add_primary_key`, `generate_drop_primary_key`,
+  `generate_add_unique`, `generate_drop_unique`, `generate_add_check`,
+  `generate_drop_check`, `generate_add_foreign_key`,
+  `generate_drop_foreign_key`). Una clave foránea o constraint modificada se
+  aplica como un drop seguido de un add. Eliminar una clave primaria usa el
+  nombre del índice primario introspeccionado; sin él, el cambio se rechaza con
+  un motivo. Una clave primaria nueva se crea sin nombre, por lo que SQL Server
+  le asigna uno.
 - Soporte de túnel SSH para conectar a través de bastion hosts (la búsqueda de
   instancia con nombre no está disponible a través de un túnel solo-TCP).
 - Cambio de base de datos por pestaña vía `USE [database]`; el estado de sesión
@@ -106,6 +121,8 @@ Driver de Microsoft SQL Server para DBFlux, construido sobre el cliente TDS
   de mutación resuelta a solo lectura cuando el servidor rechazaría las
   escrituras de todos modos (sin efectos secundarios; una base de datos vacía
   es inconcluyente y deja la política sin cambios).
+- Daemon headless, egress estricto (C1'): un perfil cuyos ajustes de conexión llevan `egress_tls = "true"` (el daemon lo pone en todo perfil de SQL Server que sirve) solo conecta con cifrado obligatorio y el certificado del servidor y su nombre de host verificados: `ssl_mode = required` sin `trust_server_certificate`, y se permite una CA raíz propia. Todo lo demás se rechaza con un mensaje que nombra el ajuste antes de marcar nada: `off`, `disabled`, `on` y cualquier otra grafía del modo, un perfil que aún confía en el certificado, una URL `sqlserver://`/`mssql://` cuyo `encrypt` no sea `required`/`strict` (un `encrypt` ausente es `on`) o que fije `trust=true`, y una cadena ADO.NET o JDBC, de la que el driver no puede leer `Encrypt` ni `TrustServerCertificate` en la configuración ya parseada. Un perfil con URI guarda `on` y la confianza en sus propios campos, así que la compuerta lee la propia URL. SQL Server no tiene la excepción del loopback del bastión.
+- Daemon headless, streams provistos (C6): el driver declara `PROVIDED_STREAM` e implementa `DbDriver::connect_with_transport`. A través de un proxy o un túnel SSH el daemon le entrega un stream conectado y la sesión corre sobre él con tiberius configurado con el nombre real del host, de modo que el certificado se verifica contra la base de datos y el ClientHello lo lleva como nombre de servidor, sin ningún listener en un puerto local. Una reconexión y la conexión `KILL <spid>` que cancela una sentencia piden sus propios streams al mismo dialer. `ssh_host_key_pin` (`SHA256:<base64>`) fija la clave de host del bastión para un túnel que abre el propio driver.
 
 ### Instance Metrics
 
@@ -475,3 +492,4 @@ Requiere el permiso `VIEW SERVER STATE`.
   una variante por tabla es una posible mejora futura.
 - Sin modo de solo lectura aplicado por la base de datos: las peticiones que lo requieren se rechazan, así que `execute_script` en MCP gobierna como escrituras los scripts clasificados `Read` o `Metadata`, y el auto-refresh del editor no está disponible en conexiones de SQL Server.
 - Los planes de query analizados (valores reales y tiempos) aún no están soportados; solo está disponible el plan estimado de `SHOWPLAN_XML`.
+- Por un stream provisto se rechazan una instancia con nombre (que se encuentra con el servicio SQL Browser por UDP) y una cadena de conexión ADO.NET o JDBC: indica el puerto TCP de la instancia, una URL `sqlserver://`/`mssql://`, o los campos de host y puerto. La ruta del stream se cubre con tests unitarios con un servidor TDS falso (pre-login y handshake TLS) y con un test live `#[ignore]` contra SQL Server con un certificado TLS (`tests/provided_stream_live.rs`).

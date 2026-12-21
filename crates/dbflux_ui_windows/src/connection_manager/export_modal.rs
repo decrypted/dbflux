@@ -842,7 +842,7 @@ impl ExportBundleModal {
             .find(|p| p.id == profile_id)?
             .clone();
         let driver = state.driver_for_profile(&profile)?;
-        let values = driver.extract_values(&profile.config);
+        let values = driver.extract_profile_values(&profile);
 
         let mut auth_profiles: Vec<dbflux_core::AuthProfile> = Vec::new();
         let mut aws_references: Vec<AwsRef> = Vec::new();
@@ -1266,10 +1266,8 @@ impl ExportBundleModal {
             ))
             .color(theme.muted_foreground)
             .into_any_element()
-        } else if let Some(dropdown) = self.auth_dropdown.as_ref() {
-            dropdown.clone().into_any_element()
         } else {
-            return None;
+            self.auth_dropdown.as_ref()?.clone().into_any_element()
         };
 
         let row = div()

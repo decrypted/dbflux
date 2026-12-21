@@ -149,6 +149,26 @@ components:
     development: "Dev"
     staging: "Staging"
     production: "Prod"
+  environment_rule:
+    none: "No rule"
+    warn_only: "Warn only"
+    typed_confirmation: "Require typed confirmation"
+    require_approval: "Require approval"
+    block_destructive: "Block destructive operations"
+    read_only: "Read-only"
+  environment_rule_hint:
+    none: "no extra gate"
+    warn_only: "warns, then runs"
+    typed_confirmation: "type the connection name"
+    require_approval: "waits for a person"
+    block_destructive: "plain writes still run"
+    read_only: "reads only"
+  environment_tone:
+    neutral: "Neutral"
+    info: "Info"
+    success: "Success"
+    warning: "Warning"
+    danger: "Danger"
   value_panel:
     empty: No cell selected
     error:
@@ -330,6 +350,12 @@ connection_manager:
     none: "None"
     help: "Marks which environment this connection points at."
     label: "Environment"
+  safety_rule:
+    label: "Safety rule"
+    inherit: "Use environment rule"
+    help: "%{environment} uses %{rule}. A connection rule adds to it: for each statement the stricter of the two applies."
+    help_no_rule: "%{environment} has no rule, so only the connection rule applies."
+    help_no_environment: "This connection has no environment, so only the connection rule applies."
   enter_as:
     uri: "Connection URI"
     fields: "Fields"
@@ -1542,7 +1568,13 @@ document:
         body: This query may be dangerous.
       dont_ask_again: "Don't ask again"
       cancel: Cancel
-      run_anyway: Run Anyway
+      run_anyway: Run anyway
+      typed_title: "Confirm data change"
+      typed_title_schema: "Confirm schema change"
+      typed_body: "This statement changes data on %{connection}."
+      typed_label: "Type %{name} to confirm"
+      typed_placeholder: "Connection name"
+      typed_mismatch: "The text does not match the connection name."
       kind:
         delete_no_where:
           title: DELETE without WHERE
@@ -1631,6 +1663,7 @@ document:
         connecting: "Connecting to database '%{database}', please wait…"
         redis_flush_disabled: FLUSHALL / FLUSHDB is disabled in settings
         read_only_profile: "This connection's profile is set to read-only. Only statements that read data run here."
+      result_tab_failed: failed
       result_title:
         query_failed: Query failed
         script_failed: Script failed
@@ -2632,6 +2665,66 @@ document:
       no_columns_selected: "No columns were selected to read."
       column_out_of_range: "Column %{index} does not exist. The file has %{count} columns."
   governance:
+    machine:
+      status_pending: "%{count} pending"
+      subtitle: "calls parked for a person, from this computer and from linked machines"
+      live_one: "Live from this computer and 1 machine"
+      live_other: "Live from this computer and %{count} machines"
+      this_computer: "This computer"
+      filter_local: "Show only this computer"
+      filter_machine: "Show only %{machine}"
+      chip_unreachable: "%{machine} · unreachable"
+      pending_one_down: "Pending · %{count} · %{machine} not reachable"
+      pending_many_down: "Pending · %{count} · %{machines} machines not reachable"
+      new: "New"
+      arrived: "arrived %{ago} ago"
+      last_seen: "last seen %{ago} ago"
+      approve: "Approve"
+      approve_hint: "The agent's call runs once when it retries."
+      client: "Client"
+      client_id: "client id %{id}"
+      machine: "Machine"
+      connected_line: "connected · v%{version}"
+      down_line: "not reachable"
+      policy: "Policy"
+      rows_affected: "Rows affected"
+      rows_estimated: "%{rows} (estimated)"
+      rows_source: "estimated by %{machine}, read-only"
+      rows_unavailable: "not available"
+      runs_as: "Runs as"
+      runs_as_value: "%{user} on %{connection}"
+      runs_as_hint: "database user on the machine"
+      runs_as_unknown: "not known"
+      transaction: "Transaction"
+      tx_single: "single transaction"
+      tx_unknown: "unknown"
+      plan_title: "What it will run"
+      plan_hint: "as %{machine} holds it, with secrets redacted"
+      plan_arguments_hint: "%{machine} could not write the statement; these are the arguments it holds, with secrets redacted"
+      sample_title: "Sample of affected rows"
+      sample_hint: "%{shown} of %{total}, read in a read-only transaction on %{machine}"
+      sample_hint_all: "%{shown} rows, read in a read-only transaction on %{machine}"
+      sample_unavailable: "no sample: %{reason}"
+      status_approved: "Approved"
+      status_rejected: "Rejected"
+      status_elsewhere: "Decided elsewhere"
+      not_audited_title: "Decision applied, audit not written"
+      not_audited_approve: "%{machine} approved %{tool} but could not write the audit row (audit_unavailable). The decision stands: the next identical call from the agent runs once. Do not approve again."
+      not_audited_reject: "%{machine} rejected %{tool} but could not write the audit row (audit_unavailable). The decision stands: the call is refused. Do not reject again."
+      not_audited_note: "The decision is not in the audit log. Check the machine's audit database. If %{machine} did not answer in time, the item updates when the machine reports what it applied."
+      gone_title: "Already decided"
+      gone_body: "%{tool} is no longer pending on %{machine}. Someone else decided it from another desktop, or it expired, before your decision arrived (pending_not_found). Your click changed nothing, and the item leaves the list."
+      unreachable_title: "%{machine} is unreachable"
+      unreachable_body: "%{detail}. A decision goes to the machine, so Approve and Reject are off until the link is back. The calls stay parked on %{machine}, and the list updates when it reconnects."
+      detail_loading: "Reading the call from %{machine}…"
+      detail_failed: "Could not read the call from %{machine}"
+      decision_failed: "The decision was not applied on %{machine}"
+      arrival_title: "New approval from %{machine}"
+      arrival_body: "%{tool} on %{connection}, requested by %{actor}. It is already in the list; the selection did not move."
+      rejected_title: "Rejected %{tool}"
+      rejected_body: "%{machine} recorded your reason and sent it to %{actor}. The decision is in the audit log."
+      approved_title: "Approved %{tool}"
+      approved_body: "%{machine} recorded your decision. The call of %{actor} runs once when it retries. The decision is in the audit log."
     refresh: "Refresh"
     no_pending: No pending executions
     execution_plan: "What it will run"
@@ -3749,6 +3842,8 @@ document:
         one: "%{count} aggregate row is incomplete and will be excluded from the query"
         many: "%{count} aggregate rows are incomplete and will be excluded from the query"
   schema_diff:
+    refusal:
+      table_alter: "%{table} can't be altered as requested: %{cause}"
     action:
       apply: "Apply…"
       compute_diff: Compute Diff
@@ -3760,9 +3855,18 @@ document:
     change:
       column_added: "Add column %{name} %{type_name}"
       column_removed: "Drop column %{name}"
+      column_renamed: "Rename column %{from} to %{to}"
       default_dropped: "Drop default on %{column}"
       default_set: "Set default on %{column} to %{value}"
-      foreign_key_changed: Change foreign keys
+      check_added: "Add check constraint %{name}"
+      check_modified: "Change check constraint %{name}"
+      check_removed: "Drop check constraint %{name}"
+      foreign_key_added: "Add foreign key %{name}"
+      foreign_key_modified: "Change foreign key %{name}"
+      foreign_key_removed: "Drop foreign key %{name}"
+      unique_added: "Add unique constraint %{name}"
+      unique_modified: "Change unique constraint %{name}"
+      unique_removed: "Drop unique constraint %{name}"
       index_added: "Add index %{name}"
       index_removed: "Drop index %{name}"
       not_null: "Make %{column} NOT NULL"
@@ -3822,6 +3926,190 @@ document:
         create: Create table
         drop: Drop table
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "This connection is read-only. Schema changes are not allowed."
+        not_relational: "Schema editing is available for relational databases only."
+        no_ddl: "This driver cannot generate schema changes."
+        constraints_existing: "This driver cannot change constraints on an existing table. New tables can still declare their constraints."
+        focused: "Tables are edited in the schema diagram of the whole database. Use Design schema… or Edit structure… to open it."
+        columns_existing: "This driver cannot add columns to an existing table."
+        create_table: "This driver cannot create tables."
+        select_table: "Select a table first."
+        rename_existing: "This driver cannot rename a column of an existing table."
+        alter_existing: "This driver cannot change the type, nullability or default of a column of an existing table."
+        drop_column_existing: "This driver cannot drop a column of an existing table."
+      bar:
+        add_table: "Add table"
+        add_column: "Add column"
+        foreign_key: "Foreign key…"
+        discard: "Discard"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} pending change"
+          many: "%{count} pending changes"
+        tables:
+          one: "%{count} table"
+          many: "%{count} tables"
+        no_pending: "No pending changes"
+        errors:
+          one: "%{count} error"
+          many: "%{count} errors"
+        loading: "Loading table details…"
+        review: "Review changes"
+        review_invalid: "Fix the highlighted errors before reviewing."
+        errors_hint: "Click to select the affected table"
+      discard:
+        confirm:
+          one: "Discard %{count} pending change?"
+          many: "Discard %{count} pending changes?"
+        cancel: "Cancel"
+        confirm_button: "Discard"
+      empty:
+        title: "This schema has no tables"
+        create_first: "Create the first table"
+      fk:
+        hint_drag: "Release on a column to create the foreign key · Esc cancels"
+        hint_source: "Choose the source column · ↑↓ choose · Enter confirm · Esc cancel"
+        hint_target: "Choose the target column · ↑↓ choose · Enter create · Esc cancel"
+        ok_primary_key: "%{from} = %{to} · %{column} is the primary key"
+        ok_unique: "%{from} = %{to} · %{column} is unique"
+        err_type: "%{from} does not match %{to}. Change the column type or pick another column."
+        err_not_unique: "%{table}.%{column} is not unique. A foreign key must reference the primary key or a unique column."
+        err_no_columns: "Pick at least one column."
+        err_count_mismatch: "The foreign key has %{local} but references %{referenced}."
+        count_columns_one: "1 column"
+        count_columns_many: "%{count} columns"
+      marker:
+        new: "NEW"
+        dropped: "DROP"
+        changed: "CHANGED"
+        renamed: "RENAMED"
+        was: "was %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "Could not load table details: %{error}"
+        no_pending: "There are no pending changes to review."
+        refresh_failed: "Could not reload the schema from the database: %{error}"
+        table_vanished: "Table %{table} no longer exists in the database; reload the schema or discard your changes"
+        connection_changed: "The connection changed since the preview; review the changes again"
+      review:
+        title: "Review"
+        changes:
+          one: "%{count} change"
+          many: "%{count} changes"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} to apply"
+        unsupported: "%{count} unsupported"
+        group_by: "Group by"
+        group_table: "Table"
+        group_order: "Apply order"
+        note: "Compared with the live schema · numbers are the apply order · nothing has run yet"
+        new_table: "NEW TABLE"
+        drop_table: "DROP TABLE"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "This change is not part of the apply plan."
+        rebuild_shared: "Part of the table rebuild listed on the first change of this table."
+        driver_plan:
+          summary:
+            one: "Rebuild table %{table} · %{count} step"
+            many: "Rebuild table %{table} · %{count} steps"
+          note:
+            one: "-- %{table}: rebuilt by the driver, %{count} illustrative step (listed in the Review, not run from this script)"
+            many: "-- %{table}: rebuilt by the driver, %{count} illustrative steps (listed in the Review, not run from this script)"
+          rebuilt: "The driver rebuilds this table: it creates a copy, moves the rows and swaps it in."
+          show: "Show plan"
+          hide: "Hide plan"
+        failure:
+          title: "Apply stopped part-way"
+          applied: "Applied: %{tables}"
+          failed: "Failed: %{tables}"
+          not_attempted: "Not attempted: %{tables}"
+          none: "none"
+          counts: "Applied %{applied} of %{total} tables. The names of the tables are not available."
+        dependent:
+          badge: "DEPENDENT"
+          recreate: "Re-create foreign key %{name}"
+          drop: "Drop foreign key %{name}"
+          add: "Add foreign key %{name}"
+          why: "Added by the planner, not by you: other changes in this set would break this foreign key, so it is dropped first and created again afterwards."
+        blocked:
+          unsupported: "Apply is unavailable until the unsupported changes are reverted or edited: %{reason}"
+          unsupported_title: "This driver can't apply some of these changes"
+          unsupported_body: "Revert or edit the unsupported changes to enable Apply. The reason is on each row."
+          title: "These changes can't be applied together"
+          footer: "Apply is unavailable until the problem above is resolved."
+          summary: "The driver refused part of this changeset. Nothing was run."
+          details: "Details from the driver"
+          changeset: "These changes cannot be applied together: %{reason}"
+        atomic: "All statements run in one transaction. If one fails, none are applied."
+        not_atomic: "Not atomic: if a statement fails, the ones before it stay applied."
+        destructive:
+          one: "%{count} destructive change asks for confirmation before it runs."
+          many: "%{count} destructive changes ask for confirmation before they run."
+        apply: "Apply…"
+        close: "Close"
+        preparing: "Preparing the changes…"
+        applying: "Applying %{count} DDL statements…"
+        refreshing: "Reloading the schema from the database…"
+        failed_kept: "The statements that ran were kept. The changes that remain are listed again below."
+        locked: "The diagram is locked while statements run."
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "Columns"
+        constraints: "Constraints"
+        add_constraint: "Add constraint"
+        locked:
+          cannot: "Constraints on an existing table cannot be changed on %{driver} yet."
+          can: "Columns can still be %{actions}."
+          added: "added"
+          renamed: "renamed"
+          dropped: "dropped"
+          join: "%{list} and %{last}"
+        footer: "Edits stage on the diagram. Nothing runs until Apply."
+        footer_canvas: "canvas"
+        none: "none"
+        revert: "Revert"
+        drop: "Drop"
+        drop_note: "data in this column is deleted"
+        drop_confirm: "Drop this row?"
+        col:
+          name: "Name"
+          type: "Type"
+          nullable: "Null"
+          default: "Default"
+          key: "Key"
+        kind:
+          primary_key: "PRIMARY KEY"
+          foreign_key: "FOREIGN KEY"
+          unique: "UNIQUE"
+          check: "CHECK"
+        placeholder:
+          value: "Value"
+        changes:
+          one: "%{count} change"
+          many: "%{count} changes"
+        constraints_count:
+          one: "%{count} constraint"
+          many: "%{count} constraints"
+        form:
+          name: "Name"
+          columns: "Columns"
+          ref_table: "Referenced table"
+          ref_columns: "Referenced columns"
+          on_delete: "On delete"
+          on_update: "On update"
+          expression: "Expression"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "Foreign key"
+          title_unique: "Unique constraint"
+          title_check: "Check constraint"
+          hint_constraint: "constraint"
+          hint_this_table: "this table"
+          hint_schema_table: "schema.table"
+          stage_add: "Add constraint"
+          stage_change: "Stage change"
     error:
       connection_unavailable: Connection not found or not active
       fetch_table_details_failed: "Failed to fetch table details: %{error}"
@@ -3848,6 +4136,10 @@ document:
       compact: Compact
       left_right: Left to right
       snowflake: Snowflake
+    find:
+      title: "Find table"
+      placeholder: "Find a table by name…"
+      no_match: "No table matches \"%{query}\""
     menu:
       copy_as: Copy as
       copy_as_dbml: Copy as DBML
@@ -3878,6 +4170,8 @@ document:
       sql_copied: Schema exported as SQL (copied to clipboard)
       sql_failed: "SQL export failed: %{error}"
     toolbar:
+      mode_view: "View"
+      mode_edit: "Edit"
       arrange: Arrange
       counter: "%{tables} tables · %{relations} relations"
       export: Export
@@ -4331,9 +4625,25 @@ dump_analysis:
   error:
     no_dialog: File picker is unavailable in this environment.
     unsupported_extension: "No registered driver can analyze a “.%{extension}” file."
+environment_safety:
+  refused_read_only: "This connection is read-only under its safety rules. Only statements that read data run here."
+  refused_destructive: "This connection's environment rule blocks destructive operations. The statement was not run."
+  queued: "This connection's environment rule requires approval. The statement was queued for approval and was not run. Run it again once it is approved."
+  approval_requires_mcp: "This connection's environment rule requires approval, which needs the MCP feature. The statement was not run."
+  approval_unavailable: "This connection's environment rule requires approval, and this action has no approval path. The action was not run."
+  warning: "This connection's environment has a safety rule: this statement changes data."
+  not_run_title: "Statement not run"
+  warning_title: "Safety rule: %{rule}"
+  queued_title: "Queued for approval"
+  rule_line: "Rule: %{rule}"
+  confirmation_missing: "This connection's environment rule requires typed confirmation, and this statement was not confirmed. The statement was not run."
+  environment_rule_line: "%{environment} rule: %{rule}"
+  connection_rule_line: "Connection rule: %{rule}"
+  no_rule_line: "%{environment} has no safety rule."
 errors:
   action:
     view_in_audit: View in Audit
+    diagnose: Diagnose
   correlation:
     detail: "Correlation: %{id}"
     clipboard: "%{summary}\nCorrelation: %{id}"
@@ -4357,6 +4667,7 @@ form:
     dynamic_auth_profile_required: Dynamic value sources require an Auth Profile. Select one in Access tab.
     auth_profile_no_provider: "Selected Auth Profile '%{name}' has no registered provider for dynamic value sources."
     unknown_hook: "Unknown %{label} hook '%{token}'. Configure it in Settings > Hooks"
+    environment_not_found: "The selected environment no longer exists. Pick an environment on the Main tab."
   action:
     updating: Updating
     saving: Saving
@@ -4370,6 +4681,7 @@ form:
     test_cleanup_warning: "%{primary_error} (cleanup warning: %{cleanup_error})"
     detached_hook_cleanup_failed: "Failed to release detached test hook tasks for profile '%{profile_name}' (%{profile_id}); scoped task IDs [%{task_ids}]: %{error}"
     aws_credentials_missing: "AWS credentials for profile '%{name}' could not be resolved. Add the credentials to ~/.aws/credentials (or use environment variables / IAM role) and retry. DBFlux does not store AWS access keys — credentials are read directly by the AWS SDK."
+    uri_only_options: "Keep Connection URI mode to use %{options}, or remove these options before switching to Fields."
     pipeline_stage_failed: "Pipeline stage '%{stage}': %{source}"
   task:
     test_connection: "Test connection — %{name}"
@@ -4559,8 +4871,8 @@ modals:
   mutation_confirm:
     title: Confirm mutation
     sample_unavailable: Sample preview unavailable
-    type_to_confirm_label: "Type the table name to confirm:"
-    type_to_confirm_placeholder: Type table name to confirm
+    type_to_confirm_label: "Type %{text} to confirm:"
+    type_to_confirm_placeholder: "Type to confirm"
     opt_in_label: I understand this operation will modify data
     cancel: Cancel
     confirm: Confirm
@@ -4580,10 +4892,19 @@ modals:
     change:
       new_column: new column
       removed: removed
+      renamed: renamed
       type_changed: type changed
       nullability_changed: nullability changed
       pk_changed: PK changed
-      fk_changed: FK changed
+      fk_added: "FK added"
+      fk_modified: "FK modified"
+      fk_removed: "FK removed"
+      unique_added: "unique added"
+      unique_modified: "unique modified"
+      unique_removed: "unique removed"
+      check_added: "check added"
+      check_modified: "check modified"
+      check_removed: "check removed"
       default_changed: default changed
       index_added: index added
       index_removed: index removed
@@ -4774,8 +5095,29 @@ palette:
       name: "Open pane actions…"
     analyze_dump_file:
       name: "Analyze database dump…"
+    schema_toggle_edit:
+      name: "Schema: Switch between View and Edit"
+    schema_add_table:
+      name: "Schema: Add table"
+    schema_add_column:
+      name: "Schema: Add column"
+    schema_foreign_key:
+      name: "Schema: Create foreign key"
+    schema_rename_table:
+      name: "Schema: Rename table"
+    schema_review_changes:
+      name: "Schema: Review changes"
+    schema_discard_changes:
+      name: "Schema: Discard changes"
+    schema_design:
+      name: "Schema: Design schema…"
+    schema_find_table:
+      name: "Schema: Find table…"
+    schema_apply_changes:
+      name: "Schema: Apply changes…"
   category:
     editor: Editor
+    schema: Schema
     tabs: Tabs
     results: Results
     connections: Connections
@@ -5245,6 +5587,19 @@ settings:
       layout_left_right: Left-right layout
       layout_snowflake: Snowflake layout
       layout_compact: Compact layout
+      schema_toggle_edit: Switch between View and Edit
+      schema_add_table: Add table
+      schema_add_column: Add column
+      schema_foreign_key: Create foreign key
+      schema_discard_changes: Discard schema changes
+      schema_design: "Design schema"
+      schema_find_table: "Find table"
+      schema_apply_changes: "Apply schema changes"
+      schema_add_constraint: "Add constraint"
+      schema_rename_table: "Rename table"
+      schema_revert_row: "Revert row"
+      schema_review_changes: "Review schema changes"
+      schema_review_group_by: "Group the review by table or apply order"
       extend_select_left: Extend selection left
       extend_select_right: Extend selection right
       move_to_row_start: Move to row start
@@ -5317,6 +5672,7 @@ settings:
       notifications: Notifications
       query_builder: "Query Builder"
       document_builder: "Document Builder"
+      schema_inspector: "Schema Inspector"
       chart: "Chart"
       dashboard: "Dashboard"
       add_panel_picker: "Add Panel Picker"
@@ -5806,6 +6162,47 @@ settings:
       host_and_user_required: Host and user are required
       save_failed: "Failed to save SSH tunnel profiles: %{error}"
       delete_failed: "Failed to delete the SSH tunnel profile: %{error}"
+      test_failed: "Testing the SSH tunnel failed: %{error}"
+    host_key:
+      unknown_title: "Host key unknown"
+      unknown_body: "This host is not recorded yet. Compare this fingerprint on a channel you already trust — the hoster console, not this connection — before trusting the host."
+      presented_fingerprint: "Presented fingerprint"
+      trust: "Trust this host"
+      trust_hint: "Records exactly this fingerprint. A key that changes before you click refuses."
+      changed_title: "Host key changed"
+      changed_body: "This host presented a different key than the one recorded. It can be a rebuilt server, or someone answering in its place. DBFlux stopped before sending SSH credentials or a database query."
+      recorded: "Recorded"
+      presented_now: "Presented now"
+      mismatch: "mismatch"
+      attack_title: "This can be an attack"
+      attack_body: "There is no trust action here. If you rebuilt this host, remove its key under Recorded host keys and test again to compare the new key. If you did not, treat the connection as intercepted."
+      trust_failed_title: "Trusting this host failed"
+      trust_failed: "Trusting this host failed: %{error}"
+      open_settings: "Open Settings"
+      open_settings_hint: "Opens SSH tunnels at Recorded host keys, where you can remove the old key."
+    host_keys:
+      title: "Recorded host keys"
+      hint: "Hosts this desktop trusts for SSH tunnels. Removing a key makes the next connection refuse the host until you trust it again."
+      empty: "No recorded host keys"
+      remove: "Remove"
+      remove_aria: "Remove the recorded key of %{host}"
+      load_failed: "Failed to read the recorded host keys: %{error}"
+      remove_failed: "Failed to remove the recorded host key: %{error}"
+      search_placeholder: "Search host, port or fingerprint"
+      search_aria: "Search recorded host keys"
+      count: "· %{total}"
+      count_filtered: "· %{shown} of %{total}"
+      thousands_separator: ","
+      count_aria: "%{total} recorded host keys"
+      count_filtered_aria: "%{shown} of %{total} recorded host keys"
+      clear_filter: "Clear filter"
+      no_match: "No recorded host keys match “%{query}”"
+      no_match_hint: "The search covers the host, the port and the SHA256 fingerprint."
+      arrived_hint: "Filtered to the host in the changed-key warning. Remove its key, then test the tunnel again to compare the new fingerprint."
+      sorted: "Sorted by host, then port"
+      hint_move: "Move"
+      hint_jump: "Jump"
+      hint_remove: "Remove"
   proxies:
     group:
       authentication: "Authentication"
@@ -5906,6 +6303,40 @@ settings:
       save_failed_copy: "Failed to save: %{error}"
     toast:
       saved: Audit settings saved.
+  environments:
+    title: "Environments"
+    subtitle: "Name where connections run and decide what DBFlux does before a change reaches them."
+    built_in: "Built-in"
+    custom: "Custom"
+    column_tag: "Tag"
+    column_name: "Name"
+    column_tone: "Tone"
+    column_rule: "Safety rule"
+    built_in_badge: "Built-in"
+    built_in_locked: "Built-in environments cannot be renamed or deleted"
+    delete: "Delete environment"
+    name_aria: "Environment name"
+    tone_aria: "Tone of %{name}"
+    rule_aria: "Safety rule of %{name}"
+    empty_title: "No custom environments yet"
+    empty_body: "Add one below for connections that are not Development, Staging or Production, such as QA or a demo."
+    add_title: "Add environment"
+    name_label: "Name"
+    name_placeholder: "For example, Pre-production"
+    name_help: "Shown as a short tag on tabs, sidebar rows and the status bar."
+    tone_label: "Tone"
+    tone_help: "Tones come from the app palette, so tags stay readable in dark and light."
+    rule_label: "Safety rule"
+    rule_help: "Applies to every connection in this environment."
+    add_button: "Add environment"
+    used_by_one: "%{name} is used by 1 connection."
+    used_by_many: "%{name} is used by %{count} connections."
+    used_hint: "Move them to another environment before you delete it."
+    name_required: "Enter a name for the environment."
+    name_taken: "An environment named %{name} already exists."
+    save_failed: "Could not save the environment: %{error}"
+    delete_failed: "Could not delete the environment: %{error}"
+    load_failed: "Could not read the environments: %{error}"
   snippets:
     header:
       title: "Snippets"
@@ -5974,6 +6405,7 @@ settings:
     proxies: "Proxies"
     auth_profiles: "Auth profiles"
     connection: "Connections"
+    environments: "Environments"
     hooks: Hooks
     drivers: Drivers
     services: "RPC services"
@@ -6031,6 +6463,8 @@ sidebar:
     browse_event_streams: Browse event streams
     view_schema: View schema
     view_schema_diagram: View schema diagram
+    edit_structure: "Edit structure…"
+    design_schema: "Design schema…"
     view_relationships: View relationships
     refresh: Refresh
     generate_sql: Generate SQL
@@ -6045,12 +6479,16 @@ sidebar:
     drop_collection: Drop collection
     connect: Connect
     retry_connect: Retry
+    diagnose: "Diagnose…"
     dismiss_error: Dismiss error
     disconnect: Disconnect
     edit: Edit
     duplicate: Duplicate
     rename: Rename
     export_ellipsis: Export…
+    copy_to_machine: Copy to machine…
+    replace_remote_secret: "Replace secret…"
+    remove_remote_profile: "Remove from machine…"
     import_ellipsis: Import…
     compare_schema: Compare schema…
     move_to: Move to
@@ -6640,6 +7078,8 @@ notifications:
     alert_body: "%{client} wants to run %{tool} (%{classification}) on %{connection}"
     alert_body_many: "%{count} MCP requests are waiting for your approval"
     meta: "%{connection} · %{client} · %{waiting}"
+    meta_machine: "%{machine} · %{connection} · %{client} · %{waiting}"
+    stale: "last known"
     review: Review
   update:
     meta: "%{channel} · you have %{current} · checked %{ago}"
@@ -6649,3 +7089,591 @@ notifications:
     later: Later
   task:
     finished: "%{task} finished"
+connection_diagnostics:
+  tab: "Diagnostics"
+  badge_failed: "Failed"
+  action:
+    diagnose: "Diagnose"
+    stop: "Stop"
+    copy_markdown: "Copy as Markdown"
+    run_again: "Run again"
+    go_to_authentication: "Go to Authentication"
+  copied: "Diagnostics report copied as Markdown"
+  group:
+    reach_server: "Reach the server"
+    use_database: "Use the database"
+  title:
+    failed: "%{step} failed at step %{number} of 10"
+    passed: "All supported checks passed"
+    stopped: "Diagnostics stopped"
+    running: "Diagnosing %{name}…"
+    degraded:
+      one: "Connected, with 1 thing to look at"
+      many: "Connected, with %{count} things to look at"
+  idle:
+    title: "No diagnostics run yet"
+    body: "Diagnose checks the configuration, network, TLS, sign-in, permissions and a safe query, one step at a time. Every check is read-only."
+  subtitle:
+    read_only: "checks are read-only"
+    unsupported:
+      one: "1 check is not available for this driver"
+      many: "%{count} checks are not available for this driver"
+    running: "Step %{number} of 10 · each check is read-only · Stop keeps the finished steps"
+  count:
+    passed: "%{count} passed"
+    warning: "%{count} warning"
+    limited: "%{count} limited"
+    failed: "%{count} failed"
+    not_supported: "%{count} not supported"
+    skipped: "%{count} skipped"
+    pending: "%{count} pending"
+  row:
+    running: "Running…"
+  detail:
+    not_a_failure: "Not a failure"
+  footnote: "Not supported and Skipped never fail a report. Copy as Markdown replaces passwords, tokens and credentials in URIs with [REDACTED]."
+  error:
+    interrupted: "Diagnostics stopped unexpectedly"
+    password_unreadable: "The saved password could not be read from the system keyring (it may be locked). Unlock it and run the diagnostic again, or type the password."
+  label:
+    title: "Connection diagnostics"
+    profile: "Profile"
+    driver: "Driver"
+    verdict: "Verdict"
+    counts: "Checks"
+    total_duration: "Duration"
+    step: "Step"
+    outcome: "Outcome"
+    summary: "Summary"
+    duration: "Duration"
+    suggested_fix: "Suggested fix"
+  step:
+    configuration: "Configuration"
+    dns: "DNS"
+    tunnel_and_proxy: "Tunnel and proxy"
+    network_reachability: "Network reachability"
+    tls: "TLS"
+    authentication: "Authentication"
+    database_selection: "Database selection"
+    basic_permissions: "Basic permissions"
+    metadata_access: "Metadata access"
+    safe_query: "Safe query"
+  outcome:
+    passed: "Passed"
+    warning: "Warning"
+    limited: "Limited"
+    failed: "Failed"
+    not_supported: "Not supported"
+    skipped: "Skipped"
+  verdict:
+    passed: "Passed"
+    degraded: "Degraded"
+    failed: "Failed"
+    stopped: "Stopped"
+  summary:
+    unknown: "unknown"
+    configuration_valid: "Configuration is valid"
+    resolved: "Resolved to %{addresses}"
+    no_tunnel_or_proxy: "No tunnel or proxy configured"
+    tunnel_and_proxy_ready: "Tunnel and proxy are ready"
+    reachable: "Reached %{address} in %{latency}"
+    tls_negotiated: "%{version} with %{cipher}"
+    tls_not_used: "The connection is not encrypted"
+    authenticated:
+      both: "Signed in as %{user} on server %{server_version}"
+      user_only: "Signed in as %{user}"
+      version_only: "Signed in on server %{server_version}"
+      neither: "Signed in"
+    database_selected: "Using database %{database}"
+    privileges_writable: "%{user} can write"
+    privileges_read_only: "%{user} is read-only"
+    privileges_unknown: "Write privileges could not be determined"
+    metadata_listed:
+      one: "Listed 1 object"
+      many: "Listed %{count} objects"
+    query_answered: "Query answered in %{latency}"
+    slow_response: "Slow response: %{latency}"
+    skipped_needs_sign_in: "Needs a successful sign-in"
+    skipped_earlier_step_failed: "An earlier step failed"
+    skipped_cancelled: "Stopped before this step"
+    not_supported_by_driver: "Not supported by this driver"
+    not_applicable: "Does not apply to this connection"
+  fix:
+    check_configuration: "Review the connection settings."
+    check_host_name: "Check the host name and the DNS configuration."
+    check_network_path: "Check the port, the firewall and that the server is running."
+    check_tunnel_and_proxy: "Check the SSH tunnel and proxy settings."
+    check_tls_settings: "Check the TLS mode and the certificates."
+    check_credentials: "Check the user name, the password and the auth profile."
+    check_database_name: "Check that the database exists and is accessible."
+    request_privileges: "Ask an administrator to grant the missing privileges."
+    retry_later: "Retry later or check the server load."
+machines:
+  editor:
+    runs_on: "Runs on %{machine}."
+    runs_on_detail: "Queries, schema and results travel over SSH from %{machine}. Nothing runs on this computer."
+    on_machine: "on %{machine}"
+    state:
+      unreachable: "unreachable"
+      keyring_locked: "locked"
+  result:
+    footer:
+      stopped_at_rows: "Stopped at %{rows} rows on %{machine} — refine the query to see the rest"
+      stopped_at_bytes: "Stopped at %{size} on %{machine} — refine the query to see the rest"
+      first_page_only: "Only the first %{rows} rows are available — %{machine} could not keep more pages (%{reason}). Rerun the query, or add LIMIT / OFFSET, to see more."
+      loading_rows: "Loading rows %{from}–%{to} from %{machine}…"
+  profiles:
+    listing_failed: "Could not list the profiles on %{machine}"
+    list_failed_detail: "list_profiles failed: %{cause}"
+    unexpected_reply: "The machine answered with something that is not a list of profiles"
+  confirm:
+    confirmed_on: "Confirmed on %{machine}. The machine checks the phrase and runs it once."
+    expired_title: "Confirmation expired"
+    expired_body: "%{machine} did not receive the phrase in time and did not run the statement. Run it again to be asked once more."
+  group:
+    local: "This computer"
+  section:
+    link: "Link a machine"
+    load_failed: "Could not read the linked machines"
+  row:
+    attempt: "attempt %{attempt}"
+    attempt_retry: "attempt %{attempt} · retry in %{seconds} s"
+  state:
+    locked: "locked"
+    no_store: "no store"
+    not_enrolled: "not enrolled"
+    connecting: "connecting"
+    disconnected: "disconnected"
+    unreachable: "unreachable"
+    host_key_changed: "host key changed"
+    no_ed25519_key: "no ed25519 key"
+    keyring_locked: "keyring locked"
+    pin_altered: "pin altered"
+    pin_file_unsafe: "pin file unsafe"
+  hint:
+    not_enrolled: "host key not pinned yet"
+    disconnected: "link closed"
+  action:
+    unlock: "Unlock"
+    enroll: "Enroll"
+    connect: "Connect"
+    disconnect: "Disconnect"
+    details: "Details"
+    check_again: "Check again"
+    unlink: "Unlink"
+  menu:
+    unlock: "Unlock secrets…"
+    enroll: "Enroll host key…"
+    connect: "Connect"
+    disconnect: "Disconnect"
+    details: "Details…"
+    check_again: "Check again"
+    unlink: "Unlink machine…"
+  link:
+    title: "Link a machine"
+    step_machine: "Machine"
+    step_host_key: "Host key"
+    name: "Name"
+    port: "Port"
+    host: "Host"
+    user: "User"
+    identity: "Identity file (optional)"
+    identity_hint: "Absolute path. When set, ssh offers only this key. Password and keyboard-interactive logins are off, and ssh never prompts."
+    socket: "Operator socket on the server"
+    bridge_note: "The link runs ssh -F /dev/null with no jump host, no agent forwarding and no local command. Nothing is sent to the server until its host key is pinned."
+    cancel: "Cancel"
+    read_key: "Read the host key"
+    scan_kept_fields: "The name, user, identity file and socket fields are as you left them."
+  host_key:
+    title: "Host key of %{host}"
+    intro: "Compare this fingerprint with the one the server prints on its own console, then give it back below. Do not read it over SSH to this server: nothing is pinned yet, so that session proves nothing."
+    console_label: "On the server console, from the hoster or another channel you already trust"
+    copy_command: "Copy command"
+    presented: "Presented by %{address} (ssh-keyscan, no credentials sent)"
+    warning_title: "Read it from the console, not from this machine"
+    warning_body: "ssh-keyscan asks whoever answers on that address. Pinning what it shows without comparing would pin whoever answers."
+    typed_label: "Fingerprint you read from the console"
+    typed_placeholder: "SHA256:…"
+    note: "The comparison is exact. Nothing is written until it matches: not the pin, not the keyring copy, not the machine record. Closing this dialog writes nothing."
+    fetching_title: "Asking %{address} for its ssh-ed25519 host key"
+    fetching_body: "ssh-keyscan sends no credentials. It gives up after 15 seconds."
+    fetching_note: "Nothing is written while the key is being fetched."
+    back: "Back"
+    pin: "Pin host key and link"
+    nothing_written_title: "Nothing was written"
+  changed:
+    title: "Host key changed: %{name}"
+    body: "The server did not present the host key pinned for %{name}. DBFlux stopped before any credential, query or profile was sent."
+    pinned_label: "Pinned fingerprint, from this machine's record"
+    hard_stop_title: "No retry, no accept-new, no override"
+    hard_stop_body: "The link stays stopped until you unlink it."
+    advice: "If you rebuilt or moved this host, unlink the machine and enroll it again, comparing the new fingerprint on the console. If you did not, treat the VPS as compromised: its DBFlux user, its audit log and the secrets it holds are in scope."
+    altered_title: "Pin altered: %{name}"
+    altered_body: "The pin file and its keyring copy disagree, or the keyring has no copy. DBFlux stopped before any credential, query or profile was sent."
+    altered_advice: "Someone changed the pin outside enrollment. Unlink the machine and enroll it again, comparing the fingerprint on the console."
+    copy: "Copy details"
+    close: "Close"
+    unlink: "Unlink machine"
+  admin:
+    affects_title: "What it affects"
+    cancel: "Cancel"
+    close: "Close"
+    loading: "Asking the machine what this touches…"
+    progress_note: "Closing this dialog does not stop the removal. The result appears as a notification, and the row leaves the sidebar when the machine confirms."
+    row_removing: "removing"
+    row_replacing: "replacing"
+    kind:
+      database_password:
+        short: "database password"
+        title: "Database password"
+      tunnel_password:
+        short: "SSH tunnel password"
+        title: "SSH tunnel password"
+      tunnel_private_key:
+        short: "SSH tunnel private key"
+        title: "SSH tunnel private key"
+      proxy_password:
+        short: "proxy password"
+        title: "Proxy password"
+      tls_client_certificate:
+        short: "TLS client certificate and key"
+        title: "TLS client certificate and key"
+    refused:
+      check_again: "Check again"
+      try_again: "Try again"
+      unlock: "Unlock %{machine}…"
+      gone: "The machine has no such connection any more. Its list refreshes on its own."
+      not_carried: "This connection does not carry that secret."
+      not_supported: "This machine does not administer its connections from here. Update its server."
+      other_title: "The machine refused"
+      store_locked_cause: "The machine's secret store is locked."
+      store_locked_title: "The secret store of %{machine} is locked"
+      unreachable_title: "%{machine} is unreachable"
+    remove:
+      title: "Remove %{name} from %{machine}?"
+      lead: "%{name} is deleted on %{machine} together with the secrets stored for it. Nothing on this computer changes."
+      removed_title: "Removed on %{machine}"
+      removed_connection: "The connection: %{name}, %{driver}"
+      removed_secrets: "Its stored secrets: %{kinds}"
+      removed_tunnel: "The inline SSH tunnel %{host}, which only this connection uses"
+      kept_title: "Not touched"
+      kept_database: "The database itself and everything in it"
+      kept_others: "Other connections on the machine, and any copy of %{name} on this computer"
+      kept_audit: "Audit rows already written about %{name}"
+      no_pending_title: "No approvals are pending on %{name}"
+      no_pending_body: "A removal is refused while one is pending, so no call is left waiting on a connection that is gone."
+      pending_title: "Approvals pending on %{name}: %{count}"
+      pending_body: "The machine refuses the removal while they wait. Decide them in MCP approvals first."
+      no_agents_title: "No agents are bound to %{name} by policy"
+      no_agents_body: "No policy assignment names this connection."
+      agents_title: "Agents bound to %{name} by policy: %{count}"
+      agents_body: "%{agents}. Their next call is refused because the connection no longer exists. The policy itself is not edited."
+      audited_title: "The removal is audited"
+      audited_body: "Who removed it, when and from which desktop. Secret values never reach the log."
+      undone_title: "It cannot be undone from here"
+      undone_body: "To get %{name} back, copy it to %{machine} again from this computer, which writes its secrets again. Without a local copy, the connection and its secrets must be entered anew."
+      type_name_label: "Type the connection name to confirm"
+      type_name_placeholder: "Type %{name}"
+      type_name_hint: "%{name} is a production connection. Type its name exactly to enable Remove connection."
+      name_refused: "That is not the connection's name. The machine issued a new challenge: type it again."
+      confirm: "Remove connection"
+      removing: "Removing…"
+      progress_heading: "Removing %{name}…"
+      progress_title: "Asking %{machine} to remove %{name}"
+      progress_body: "%{machine} writes the removal to its audit log first, then deletes the connection and its secrets. Nothing is deleted until the audit row exists."
+      failed_title: "Could not remove %{name}"
+      still_there: "%{name} is still on %{machine}. Its connection and its secrets are both still in place, so you can try again."
+      gone: "%{name} is not on %{machine} any more. Nothing was removed."
+      refused_pending: "%{machine} refused the removal. Calls are parked for a person on %{name} (%{count}), and removing it now would leave them waiting on a connection that is gone. Nothing was removed."
+      pending_line: "%{actor} · waiting %{waiting}"
+      pending_cause: "Approvals are pending on the connection: %{count}."
+      pending_hint: "Approve or reject them in MCP approvals, then remove the connection again. The machine checks this again at the moment of removal, so the count can differ from the confirmation."
+      open_approvals: "Open approvals from %{machine}"
+      store_locked_body: "Removing a connection deletes its secrets from the machine's store, so it is refused until the store is unlocked (secrets_locked). Nothing was removed."
+      audit_title: "Not removed: the audit row could not be written"
+      audit_body: "%{machine} writes the removal to its audit log before it deletes anything, and it could not (audit_unavailable). Nothing was applied. Try again; if it keeps failing, check the machine's audit database."
+      unreachable_lead: "%{name} is still on the machine. Nothing was sent to it."
+      unreachable_body: "The link retries on its own. Remove the connection again once the machine is connected."
+      unreachable_hint: "If the link drops after the request left, the machine may have applied it. The Connections tree shows the truth once the link is back, so check it before trying again."
+      done_title: "Removed %{name} from %{machine}"
+      done_body: "The connection and its stored secrets are deleted. %{count} agents bound to it by policy are refused on their next call. The removal is in the machine's audit log."
+      done_body_one: "The connection and its stored secrets are deleted. 1 agent bound to it by policy is refused on its next call. The removal is in the machine's audit log."
+      done_body_none: "The connection and its stored secrets are deleted. The removal is in the machine's audit log."
+      durability_title: "Removed, but it may not survive a crash"
+      durability_body: "%{machine} applied the removal, but could not sync its store directory to disk. Check the machine's disk."
+    replace:
+      title: "Replace a secret of %{name}"
+      lead: "Set a new value for one secret of %{name} on %{machine}. The stored value is not shown and cannot be read back."
+      stored: "stored"
+      not_stored: "nothing stored"
+      unknown_stored: "store locked"
+      not_set: "not set on this connection"
+      absent: "this connection does not carry it"
+      nothing_to_replace: "This connection carries no secret that can be replaced from here."
+      new_password: "New password"
+      new_password_placeholder: "Type or paste the new password"
+      new_key: "New private key"
+      new_passphrase: "Key passphrase (leave empty when the key has none)"
+      new_passphrase_placeholder: "Type or paste the key passphrase"
+      show: "Show the value"
+      hide: "Hide the value"
+      new_certificate: "New client certificate"
+      new_tls_key: "New client key"
+      confirm: "Replace secret"
+      replacing: "Replacing…"
+      no_pending_title: "No approvals are waiting on this connection"
+      no_pending_body: "Nothing is parked for a person, so the new value is used by the next connection."
+      pending_title: "%{count} pending approvals run with the new value"
+      pending_title_one: "1 pending approval runs with the new value"
+      pending_body: "%{tools} on %{name} wait for a person. When approved, they connect with what you set now."
+      agents_title: "Agents bound by policy: %{count}"
+      agents_body: "%{agents} keep their access. The policy is not edited; their next connection uses the new value."
+      audited_title: "The replacement is audited, the value is not"
+      audited_body: "Who replaced which secret, when and from which desktop. The old value is overwritten and cannot be read back."
+      not_the_server_title: "This changes what DBFlux stores, not the server"
+      not_the_server_body: "The new value must already be valid on the database or the bastion. It is not changed there, and a wrong one makes the next connection fail. Open sessions on the connection are closed, the agents' too."
+      shape:
+        title: "Not sent: the value has the wrong shape"
+        empty: "Nothing was typed."
+        certificate: "This is not a PEM certificate. It must start with -----BEGIN CERTIFICATE----- and end with its END line. Nothing was sent."
+        tls_key: "This is not a PEM key a TLS client can use. It must start with -----BEGIN PRIVATE KEY----- (or the RSA or EC form) and end with its END line. Nothing was sent."
+        private_key: "This is not a PEM private key. It must start with a -----BEGIN … PRIVATE KEY----- line and end with its END line. Nothing was sent."
+        missing_key: "A certificate is replaced together with its key. Paste the key too. Nothing was sent."
+        passphrase: "The passphrase is empty. Leave it out for a key without one. Nothing was sent."
+      progress_heading: "Replacing the %{kind} of %{name}…"
+      progress_title: "Sending the new %{kind} to %{machine}"
+      progress_body: "%{machine} writes the replacement to its audit log first, then overwrites the stored value. The value crosses SSH only."
+      progress_note: "Closing this dialog does not stop the replacement. This computer forgot the value when it was sent."
+      failed_title: "Could not replace the %{kind} of %{name}"
+      dropped: "The new value was not stored, and this computer dropped it. The old value is still in place."
+      store_locked_body: "Replacing a secret writes into the machine's store, so it is refused until the store is unlocked (secrets_locked). Unlock it, then replace the value again."
+      audit_title: "Not replaced: the audit row could not be written"
+      audit_body: "%{machine} writes the replacement to its audit log before it overwrites the secret, and it could not (audit_unavailable). The stored value is unchanged. Try again; if it keeps failing, check the machine's audit database."
+      enter_again: "Enter the value again"
+      unreachable_lead: "Nothing was sent to the machine, and this computer dropped the new value."
+      unreachable_body: "The link retries on its own. Replace the value again once the machine is connected."
+      unreachable_hint: "If the link drops after the request left, the machine may already hold the new value. Replacing again with the same value is harmless."
+      done_title: "Replaced the %{kind} of %{name}"
+      done_body: "Stored on %{machine}; the old value is gone and cannot be read back. Open sessions on the connection were closed, so the next one uses the new value. The replacement is in the machine's audit log; the value is not."
+      durability_title: "Replaced, but it may not survive a crash"
+      durability_body: "%{machine} applied the replacement, but could not sync its store directory to disk. Check the machine's disk."
+  unlink:
+    title: "Unlink %{name}?"
+    intro: "The machine disappears from the Connections tree and its link closes."
+    removed_title: "Removed from this computer"
+    removed_record: "The machine record: name, %{address}, user and socket path"
+    removed_pin: "The pinned host key and its copy in the OS keyring"
+    kept_title: "Not touched"
+    kept: "Connections, secrets and audit on the machine itself"
+    note_title: "Linking it again is a new enrollment"
+    note_body: "You will compare its host key fingerprint on the console again. That is also how a changed server key is accepted."
+    cancel: "Cancel"
+    confirm: "Unlink machine"
+    failed_title: "Could not unlink %{name}"
+    failed_body: "The machine is still linked. Its record and its pin file are both still in place, so you can try again."
+    failed_banner: "Unlink failed"
+    keyring_note: "If only the keyring copy cannot be removed, the machine is unlinked and the leftover is logged. It is stored under the machine's own id, which no later link reuses, so it cannot vouch for anything."
+    close: "Close"
+    retry: "Try again"
+  failure:
+    unavailable:
+      title: "Linked machines are unavailable"
+    scan_failed:
+      title: "Could not read the host key"
+      guidance: "Check the host and the port, then try again. Nothing was saved."
+    no_ed25519:
+      title: "No Ed25519 host key"
+      guidance: "Enable an Ed25519 HostKey in the server's sshd and try again."
+    keyscan_missing:
+      title: "Could not run ssh-keyscan"
+      guidance: "Install the OpenSSH client and try again."
+    not_confirmed:
+      title: "The fingerprint was not confirmed"
+      differs: "No pin, no keyring copy and no machine record changed. Read the fingerprint on the console again; if it still differs from the one above, something other than the server is answering."
+      format: "Paste the whole SHA256: line that ssh-keygen printed."
+    stale:
+      title: "Start the enrollment again"
+      guidance: "The fingerprint shown may belong to another destination."
+    already_enrolled:
+      title: "Already enrolled"
+    unknown_machine:
+      title: "The machine no longer exists"
+    not_enrolled:
+      title: "The machine is not enrolled"
+    already_connected:
+      title: "The machine already has a link"
+    invalid:
+      title: "A field is refused"
+    pin_not_saved:
+      title: "The pin could not be saved"
+      keyring: "Nothing was written: unlock the keyring and try again."
+      other: "Nothing was written. Try again."
+    store:
+      title: "The machine could not be saved"
+      guidance: "Nothing was written. Try again."
+  age:
+    seconds: "%{count} s"
+    minutes: "%{count} min"
+    hours: "%{count} h"
+    days: "%{count} d"
+  store:
+    locked_title: "secrets locked"
+    locked_detail: "restarted %{ago} ago · %{waiting} waiting"
+    no_store_title: "no secret store"
+    no_store_detail: "run dbflux-server store init on the machine"
+  copy:
+    title: "Copy %{name} to a machine"
+    destination: "Destination machine"
+    no_machines: "No machine is linked yet. Link one from the Connections tree."
+    loading: "Reading the connection and its secrets from this computer…"
+    missing: "This connection no longer exists on this computer."
+    name_label: "Name on the machine"
+    name_hint: "This computer applies the name before it sends the copy, and the machine stores it as sent. The profile here keeps its own name and stays where it is."
+    travels: "What travels"
+    would_travel: "What would travel"
+    stays: "What stays on this computer"
+    profile_title: "Connection profile"
+    tls_title: "TLS on the machine"
+    tls_verified: "sslmode=%{mode}, what the machine requires for %{driver}"
+    tls_unverified: "The machine connects with verified TLS; this connection uses sslmode=%{mode} here, so it is refused there when it connects, naming the mode. Set sslmode=verify-full to copy a connection that works."
+    password_title: "Password"
+    password_line: "into the machine's secret store, bound to this profile"
+    file:
+      ssh_private_key: "SSH private key"
+      tls_client_key: "TLS client key"
+      tls_client_cert: "TLS client certificate"
+      tls_root_ca: "TLS root CA"
+    file_line: "%{path} · the file's content goes into the machine's secret store, bound to this profile; the path stays here"
+    tunnel_title: "Saved SSH tunnel"
+    tunnel_line: "%{name} · %{endpoint} · inline"
+    tunnel_line_secret: "%{name} · %{endpoint} · inline, password goes to the store"
+    proxy_title: "Saved proxy"
+    proxy_line: "%{name} · inline"
+    proxy_line_credentials: "%{name} · inline, credentials go to the store"
+    bastion_title: "Bastion host key"
+    bastion_pinned: "%{fingerprint} · the verified pin"
+    bastion_missing: "this computer has no recorded key for the bastion, so nothing is pinned; the machine connects only to a bastion it already trusts"
+    hooks_title: "Hooks"
+    hooks_one: "1 hook: a copy never carries it and the machine never runs it"
+    hooks_other: "%{count} hooks: a copy never carries them and the machine never runs them"
+    lua_title: "Lua"
+    lua_one: "1 script: same rule, it stays here"
+    lua_other: "%{count} scripts: same rule, they stay here"
+    ready_title: "Ready to copy"
+    ready_body: "Nothing on this connection reads from this computer. The machine checks the copy again when it arrives and refuses it with a reason if something changed."
+    blocked_one: "One value cannot cross the link"
+    blocked_other: "%{count} values cannot cross the link"
+    open_settings: "Open connection settings"
+    locked_title: "%{machine}' secret store is locked"
+    locked_body: "A copy writes the password and the tunnel and proxy credentials into the machine's store, so it is refused until the store is unlocked (secrets_locked). Nothing was sent."
+    unlock: "Unlock %{machine}…"
+    driver_title: "%{machine} cannot serve %{driver} (driver_unavailable)"
+    driver_body: "A machine reaches a database only over verified TLS, and the %{driver} driver has no mode that verifies the server. The machine would refuse every session on this connection, so it does not take the copy. Nothing was sent."
+    driver_served: "Served over verified TLS today: %{drivers}. A pinned tunnel to the bastion's own loopback is the one other route."
+    any_machine: "a machine"
+    footer_note: "The copy crosses SSH only; no value reaches a log or an audit detail. A machine serves a database only over verified TLS (verify-full, or the chain-plus-hostname equivalent), or through a pinned tunnel to the bastion's own loopback. SQLite, DuckDB, Parquet and CSV connections cannot be copied: a machine has no local files to read."
+    cancel: "Cancel"
+    confirm: "Copy connection"
+    state:
+      secrets_locked: "secrets locked"
+      no_store: "no secret store"
+      cannot_receive: "cannot receive copies"
+    reason:
+      secrets_locked: "the secret store is locked; a copy writes the password into it"
+      no_store: "no store exists on this machine; run dbflux-server store init there"
+      cannot_receive: "this server does not advertise copy_profile; update it to copy connections"
+      dialing: "attempt %{attempt} · the link is dialing"
+      retry: "%{detail} · attempt %{attempt} · retry in %{seconds} s"
+    action:
+      unlock: "Unlock…"
+      enroll: "Enroll…"
+    refusal:
+      env:
+        title: "Environment variable for the %{field}."
+        body: "Reads $%{key} from this computer's environment; a machine has no access to it."
+      dotenv:
+        title: "Dotenv file for the %{field}."
+        body: "Key %{key} of %{path}, a file on this computer."
+      file:
+        title: "File value source for the %{field}."
+        body: "%{path} is a path on this computer. A machine accepts only its own secret store and files under its systemd credentials directory."
+      secret_provider:
+        title: "Secret provider for the %{field}."
+        body: "Provider %{provider}, locator %{locator}: a machine does not share it with this computer."
+      parameter_provider:
+        title: "Parameter provider for the %{field}."
+        body: "Provider %{provider}, name %{name}: a machine does not share it with this computer."
+      auth:
+        title: "Auth profile."
+        body: "%{name} is a profile of this computer; a machine cannot sign in as you."
+      managed:
+        title: "Managed access."
+        body: "A machine does not serve managed access."
+      alias:
+        title: "SSH config alias."
+        body: "Alias %{alias} lives in this computer's ~/.ssh/config; copy its host, port and user into the connection."
+      loopback:
+        title: "Host %{host}."
+        body: "That address is this computer, not the machine. Copy a connection that reaches the database over the network."
+      file_unreadable:
+        title: "File for the %{field}."
+        body: "%{path} cannot be read on this computer (%{reason}). Its content has to travel with the copy, because the path means nothing on the machine."
+      file_too_large:
+        title: "File for the %{field}."
+        body: "%{path} is larger than the %{limit} KiB the machine's store keeps for one file."
+      file_not_pem:
+        title: "File for the %{field}."
+        body: "%{path} is not PEM text: a certificate or key file starts with a -----BEGIN line."
+    result:
+      copied_title: "Copied %{profile} to %{machine} as %{name}"
+      copied_with_secrets: "Stored in the secret store of %{machine}: %{items}. Hooks and Lua stayed here."
+      item_password: "the password"
+      item_tunnel: "the SSH tunnel credentials"
+      item_proxy: "the proxy credentials"
+      item_files: "the key and certificate files"
+      copied_plain: "Hooks and Lua stayed here."
+      durability_title: "Copied, but it may not survive a crash"
+      durability_body: "%{machine} applied the copy and keeps it, but could not sync its store directory to disk. Check the machine's disk."
+      audit_title: "Copy not applied"
+      audit_body: "%{machine} could not write the audit row for the copy, so it undid the copy. Nothing was copied. Try again; if it keeps failing, check the machine's audit database."
+      not_sent: "The copy was not sent"
+  unlock:
+    title: "Unlock %{machine}"
+    lead: "Unlock the secret store of %{machine} with its passphrase."
+    lead_restarted: "%{machine} restarted %{ago} ago, so its secret store started locked. A VPS never auto-unlocks: that needs a physical TPM you control, and a vTPM does not count."
+    passphrase: "Passphrase"
+    show: "Show passphrase"
+    hide: "Hide passphrase"
+    wrong_none: "Wrong passphrase. No attempts are left: a wait starts. The store stays locked."
+    wrong_one: "Wrong passphrase. %{count} attempt left before a wait starts. The store stays locked."
+    wrong_other: "Wrong passphrase. %{count} attempts left before a wait starts. The store stays locked."
+    throttled: "Too many wrong passphrases from your account on %{machine}. That attempt was not checked. Try again in %{seconds} s."
+    audit_title: "Not unlocked: the audit row could not be written"
+    audit_body: "The passphrase was right, but %{machine} writes the unlock to its audit log before it opens the store, and it could not (audit_unavailable). The store stays locked and nothing was applied. Try again; if it keeps failing, check the machine's audit database."
+    failed_title: "Could not unlock %{machine}"
+    unavailable_one: "1 connection stays unavailable"
+    unavailable_other: "%{count} connections stay unavailable"
+    unavailable_body: "%{names} resume the moment the store opens."
+    unavailable_body_plain: "They resume the moment the store opens."
+    unavailable_none: "No connection waits on the store yet"
+    unavailable_none_body: "None of this machine's connections keeps a password, tunnel secret or proxy credential in it. Connections you copy that do will wait for it while it is locked."
+    names_and: "%{head} and %{last}"
+    agents_title: "Agents are refused while it is locked"
+    agents_body: "Their calls get secrets_locked, %{count} so far since the restart, and they resume on their next call after you unlock."
+    memory_title: "The key lives in memory only"
+    memory_body: "Derived with Argon2id, held in non-dumpable memory, never written to disk."
+    audit_note_title: "The unlock is audited"
+    audit_note_body: "Who unlocked, when and from which machine. The store contents stay out of the log."
+    no_store_lead: "%{machine} has no secret store yet, so there is nothing to unlock. Create it on the machine, then unlock it from here. This prompt updates when the machine reports the store."
+    run_on: "Run on %{machine}"
+    copy_command: "Copy command"
+    no_store_banner: "Connections that need a secret cannot run"
+    no_store_body: "%{names} stay unavailable, and agents get store_not_initialized, until a store exists and is unlocked."
+    no_store_body_plain: "They stay unavailable, and agents get store_not_initialized, until a store exists and is unlocked."
+    cancel: "Cancel"
+    confirm: "Unlock"
+    confirm_wait: "Unlock in %{seconds} s"
+    done_title: "Secrets unlocked on %{machine}"
+    done_body: "%{count} connections are available again. Refused agents resume on their next call, under their own policy and approvals."
+    done_body_one: "1 connection is available again. Refused agents resume on their next call, under their own policy and approvals."
+    done_body_none: "Refused agents resume on their next call, under their own policy and approvals."

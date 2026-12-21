@@ -1,0 +1,1843 @@
+# Headless server
+
+`dbflux-server` is the DBFlux binary for a machine with no desktop. It carries
+the commands that never open a window — `query`, `run`, `export` and `mcp` —
+and is built without the window stack, so a server, a container image or a CI
+job runs them with no display server, GPU driver, font configuration or
+desktop session installed.
+
+It reads the same data as the desktop application: the profiles, auth profiles,
+value sources, settings and audit log in `dbflux.db`, under the same paths.
+Arguments, output, exit codes, policy and redaction are the ones
+[Command line](CLI.md) documents, because both binaries parse the same
+arguments and run the same code.
+
+## Build
+
+```bash
+cargo build -p dbflux_server --release
+```
+
+A source build needs a C toolchain, CMake, `pkg-config`, the OpenSSL, zlib,
+libssh2, zstd and D-Bus development files, and the `mold` linker:
+`.cargo/config.toml` links the `x86_64-unknown-linux-gnu` target with
+`-fuse-ld=mold`, so without `mold` on `PATH` the link fails. On Debian and Ubuntu
+these are the packages behind the inputs of `nix/server.nix`:
+
+```bash
+sudo apt-get install -y build-essential cmake pkg-config mold \
+    libssl-dev zlib1g-dev libssh2-1-dev libzstd-dev libdbus-1-dev
+```
+
+The release link needs a lot of memory: a machine with 3 GiB of RAM and no swap
+is killed by the out-of-memory killer while linking. Build with one job at a
+time (`CARGO_BUILD_JOBS=1 cargo build -p dbflux_server --release`), add a swap
+file for the length of the build and remove it afterwards, or build on a larger
+machine and copy the binary over.
+
+or the Nix package, which takes no display, font or Vulkan input:
+
+```bash
+nix build .#dbflux-server
+./result/bin/dbflux-server --help
+```
+
+The contract that makes this binary usable on a bare server is checked from the
+manifests: `python3 scripts/lint.py server-deps` fails when GPUI, a UI crate,
+`rfd`, or a Wayland, X11, xkbcommon, fontconfig or Vulkan crate reaches its
+dependency tree. `ldd` on the binary lists no `libX11`, `libwayland`,
+`libxkbcommon`, `libvulkan` or `libfontconfig`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `dbflux-server query` | Runs one statement and prints its result. |
+| `dbflux-server run <FILE>` | Runs a script file, one statement after another. |
+| `dbflux-server export` | Runs one statement and writes its result to a file. |
+| `dbflux-server mcp --client-id <ID>` | Runs the MCP server for an AI client. |
+| `dbflux-server trust-client add\|list\|remove` | Registers, lists or removes the trusted clients the daemon serves agents as. See [Trusted clients](#trusted-clients). |
+
+Each one takes exactly the options its `dbflux` counterpart takes: see
+[Command line](CLI.md) for `query`, `run` and `export`, and
+[AI + MCP](MCP_AI_INTEGRATION.md) for `mcp`. Nothing about the desktop
+application is reachable here: `--gui` and a bare script path are usage errors,
+because this binary has no window to open or focus.
+
+## Drivers
+
+The binary ships the drivers a server reaches over the network: PostgreSQL,
+MySQL/MariaDB, SQL Server, MongoDB, Redis, DynamoDB, CloudWatch, InfluxDB,
+Redshift, ClickHouse, Trino, Presto, Turso, S3 and AWS Secrets Manager, plus the auth, SSH and
+proxy machinery they use. The embedded engines (SQLite, DuckDB and the Parquet
+and CSV file sources) are not included.
+
+## Secret store
+
+The daemon keeps secrets in an encrypted file with two commands that touch it
+outside the daemon. Both ask for the passphrase on a terminal, never as an
+argument, and `--store <PATH>` names the file.
+
+```bash
+dbflux-server store init --store /var/lib/dbflux/store.dbf
+dbflux-server store set db-password --profile <PROFILE-ID> --store /var/lib/dbflux/store.dbf
+dbflux-server store list --store /var/lib/dbflux/store.dbf
+dbflux-server store remove db-password --profile <PROFILE-ID> --store /var/lib/dbflux/store.dbf
+```
+
+`store init` creates an empty store and refuses to touch a path that is already
+occupied. Its passphrase key is Argon2id; the cost defaults to 64 MiB, 3 passes and
+1 lane and can be raised with `--kdf-memory-mib` (1 to 1024), `--kdf-iterations`
+(1 to 16) and `--kdf-parallelism` (1 to 8). The cost is written into the file's
+header, so a store opens with the cost it was created with, and an unlock takes as
+much memory as the header says. A value outside those ranges is refused with exit
+code 2, naming the flags, before any prompt and with no file created. `store set` adds or replaces one entry bound to a profile; a profile
+refers to it with the store locator `<profile-id>/<entry-name>`. Each write
+publishes the next generation of the file atomically and syncs the directory
+that holds it. When that sync fails after the file was replaced, the command
+exits non-zero with an error saying the new content is in place but may not
+survive a crash; run it again once the directory is reachable.
+
+`store list` prints `<profile-id><TAB><entry-name>` for each entry (add `--profile <ID>`
+to show one profile's), never a value, and `store remove` deletes one entry; a name
+the store does not hold is refused with exit code 2 and the file is not rewritten.
+Both ask for the passphrase on a terminal and are the offline way to revoke a
+credential, for a daemon that is down or an operator without the desktop. Neither
+refuses while the daemon runs: the store's file lock orders their write against the
+daemon's, exactly as it orders `store set`, and the daemon reads the new generation
+on its next resolution. Removing a whole connection with what is stored for it is
+`remove_profile` (see Administering a connection).
+
+The file is tamper-evident: a modified, spliced, reordered or truncated record
+and, while the daemon runs, an older copy of the file are refused. Reading an
+unreachable store reports its I/O error, not a missing entry.
+
+### Swap and locked memory
+
+Marking the process non-dumpable keeps its memory out of core files and away from
+`ptrace`; it does nothing about swap. A page the kernel writes to a swap device
+keeps whatever it held, and the daemon cannot clear a disk. So the daemon holds
+the Argon2id-derived store keys, the passphrase (from an unlock, a credential file
+or the `store` commands) and the plaintext of every entry it decrypts in memory
+that is locked with `mlock`, excluded from core dumps with `MADV_DONTDUMP`, and
+cleared when it is released. Each such buffer owns whole pages, so unlocking one
+never unlocks another.
+
+Locking needs room in `RLIMIT_MEMLOCK`. The unit sets `LimitMEMLOCK=16M`, which
+covers thousands of locked pages; running the daemon or the `store` commands by
+hand, check `ulimit -l`. A lock that fails is **not fatal**: the daemon logs
+`cannot lock key material in memory`, once per process, naming the error and the
+remedy, and the buffer is still cleared on release. It also tries one lock at
+startup, so the warning appears when the daemon starts and not at the first unlock.
+
+Three things are not locked, for the reasons given, so swap guidance still
+applies:
+
+- the Argon2 workspace (64 MiB with the default cost), which exists for the
+  length of one derivation and is cleared at its end; locking it would need a
+  `LimitMEMLOCK` as large as the cost you chose;
+- the buffers a passphrase passes through before it is copied into locked memory:
+  the operator protocol's JSON frame, the credential file read and the terminal
+  line;
+- a secret value handed to a database driver so that it can connect.
+
+Therefore either **disable swap** on the host (`swapoff -a`, and remove the swap
+entries from `/etc/fstab` or the swap units), or use **encrypted swap** with a key
+that does not persist across boots (`cryptsetup` with a random key from
+`/dev/urandom` in `/etc/crypttab`, `swap,cipher=aes-xts-plain64,size=256`).
+Hibernation writes all of memory to disk regardless of `mlock`; do not hibernate a
+host that runs the daemon. A VPS whose provider swaps the host's memory out from
+under the guest is outside what a guest can lock.
+
+### Recreating a store from an earlier format
+
+Formats 1 and 2 were never released, and a store in either one is refused with
+an unsupported-version error. The file cannot be converted, and `store init`
+will not replace it. To move to format 3:
+
+1. Stop the daemon and move the old file aside so its entries stay available
+   while you re-enter them: `mv store.dbf store.dbf.old`. The lock file next to
+   it (`store.dbf.lock`) can stay.
+2. Run `dbflux-server store init --store store.dbf` and choose a passphrase.
+3. Run `dbflux-server store set <NAME> --profile <PROFILE-ID> --store store.dbf`
+   once for every entry the old store held.
+4. Start the daemon and unlock the store, then delete `store.dbf.old` once
+   every profile resolves.
+
+### Where profiles may read values from
+
+At startup the daemon checks every profile's value references and refuses to
+start on one that is not a literal, one of the profile's own store entries, or a
+file under the unit's credentials directory (`$CREDENTIALS_DIRECTORY`). A file
+path is refused when it is relative, when it contains a `..` component, when it
+does not start with the credentials directory, or when it resolves outside it
+through a symlink. A symlink that stays inside the directory is accepted.
+Environment variables, dotenv files, other providers and store locators naming
+another profile are refused.
+
+## Daemon mode
+
+`dbflux-server daemon` is one long-lived process on the server. It owns
+`dbflux.db`, serves agents over the agent socket and the desktop over the
+operator socket, and refuses to start on a configuration it cannot make safe.
+
+### Startup refusals
+
+The daemon refuses to start, and exits with the reason, at these points:
+
+- **Before anything is bound or opened**, while it reads its configuration and the
+  unit's environment: it runs as uid 0, or the operator uid is 0 or the daemon's
+  own uid; `agents_gid` and `operator_gid` are the same group, so a member of one
+  socket's group could reach both; `LISTEN_FDS` is anything but a plain decimal
+  (no sign, no padding).
+- **While binding or adopting the sockets**: the unit passed no agent or no
+  operator socket descriptor, or a socket's directory, owner or group is wrong.
+- **After the sockets are bound or adopted, while it opens its storage**: an RPC
+  auth provider or secret provider is enabled in the daemon's database, and the
+  unit provides `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` while the
+  configuration does not declare `auto_unlock` (below). A development run removes
+  the sockets it bound when it refuses here; an adopted socket stays the unit's.
+  Daemon mode resolves values through the encrypted store only, so disable or
+  remove an RPC provider service first; disabled services and RPC drivers do not
+  stop the daemon.
+
+### Unlocking the store
+
+```toml
+auto_unlock = "physical-tpm"
+```
+
+The unit's `dbflux-store.passphrase` credential unlocks the store at startup only
+when the configuration declares `auto_unlock = "physical-tpm"`, a TPM the operator
+controls physically. Seal the credential to it and load it with
+`LoadCredentialEncrypted=`, never `LoadCredential=` or `SetCredential=`. A vTPM
+counts as no TPM: on a VPS leave the key out, start the store locked and unlock it
+over the operator channel. No other value is accepted.
+
+**Breaking change.** A unit that ships `dbflux-store.passphrase` without
+`auto_unlock` used to unlock the store; the daemon now refuses to start and names
+the credential. Add the declaration (physical TPM only) or remove the credential.
+
+Unlock attempts over the operator channel are verified even when the store is
+already unlocked. A successful unlock is audited before it takes effect; the audit
+row of a refused attempt (wrong passphrase or throttled) is best effort, logged
+when it cannot be written. After 3 wrong passphrases in a row from
+one uid, the next attempt is not checked and answers `unlock_throttled`; the wait
+starts at 2 s, doubles with each further failure and is capped at 300 s.
+
+### Strict egress
+
+Every profile the daemon loads at startup or receives through a copy reaches its
+database over verified TLS, or is not served, except a profile admitted by the
+loopback exception below.
+
+- PostgreSQL, MySQL, MariaDB, Redshift and SQL Server profiles get `egress_tls = "true"`
+  in their connection settings, whatever the profile said, so the driver refuses every
+  mode that does not verify the server, naming the mode. A profile that never set an SSL
+  mode is refused as `prefer` (PostgreSQL, Redshift). The daemon also removes
+  `egress_tunnel_loopback` from these profiles: the exception below is not a way around
+  verification for a driver that has the gate.
+  - **PostgreSQL and Redshift** accept `verify-full` only. For Redshift that is every
+    form of the connection: `disable`, `allow`, `prefer`, `require`, `verify-ca`, a
+    misspelled or unset mode (read as `prefer`) and a `redshift://` or `postgresql://` URI
+    without `sslmode=verify-full` are refused before anything is dialled. A custom root CA
+    is still accepted.
+  - **SQL Server** accepts encryption required with the certificate and its host name
+    verified: `ssl_mode = required` with `trust_server_certificate` off, and a custom root
+    CA is allowed. `off`, `disabled`, `on`, any other spelling, a profile that trusts the
+    certificate, a `sqlserver://` or `mssql://` URL whose `encrypt` is not `required` (or
+    `strict`) or that sets `trust=true`, and an ADO.NET or JDBC connection string (whose
+    `Encrypt` and `TrustServerCertificate` cannot be read back from the parsed
+    configuration) are refused before anything is dialled. A profile that uses a URI stores
+    `on` and trust in its own fields; the gate reads the URL, not those fields.
+- Every other driver is unavailable: a copy is refused, and a session on a loaded
+  profile is refused, with `driver_unavailable` naming the driver.
+- **Loopback exception.** A profile of another driver is admitted by this TLS rule only
+  when all of these hold: it reaches its database through an SSH tunnel; it sets
+  `egress_tunnel_loopback = "true"` in its connection settings; and the one
+  `host:port` the driver dials is the bastion's own loopback (`127.0.0.1`, `::1`
+  or `localhost`), with no value ref on `host` that could replace it before the
+  driver dials. A URI (`use_uri`), a MongoDB host list or `mongodb+srv`, and
+  every driver that does not reach a host through a tunnel are refused, because
+  they can dial addresses outside the tunnel. **Redis is never eligible**: a
+  tunnelled connect probes the server's topology and, on a cluster, dials the node
+  addresses the server advertises, outside the tunnel, and the profile cannot prove
+  what the server will advertise. The exception does not verify TLS: the SSH
+  tunnel protects the hop to the bastion's loopback, but the database connection
+  itself uses whatever the profile asks for. The exception relaxes TLS only. It
+  never lets a driver open a listener: a profile that goes through an SSH tunnel is
+  also subject to the next section, and only a driver that can take a provided
+  stream is served through one. Those are PostgreSQL, MySQL, MariaDB, Redshift and SQL
+  Server, and they have the gate, so the daemon removes `egress_tunnel_loopback` from their profiles:
+  the waiver never applies to them and they connect only over verified TLS. No driver
+  takes the exception through a tunnel today.
+
+### Proxies and SSH tunnels without a local listener
+
+The daemon opens no TCP listener for an SSH tunnel or a proxy (the C6 row of the
+threat model, now enforced for SSH as well as for proxies). On a shared host a
+port on `127.0.0.1` is a door any local uid, an agent's included, could use to
+reach the database past the read-only flag, the environment rules, typed
+confirmation, approvals and audit. Instead the daemon hands the driver a
+connected stream to the database and the driver runs its whole protocol over it,
+TLS included, with the certificate verified against the real database host name:
+the hop only relays bytes.
+
+- **Which drivers.** A profile that names a proxy or an SSH tunnel is served only on
+  a driver that runs over a provided stream (`PROVIDED_STREAM` in its capabilities):
+  PostgreSQL, MySQL, MariaDB, Redshift and SQL Server. Every other driver is refused with
+  `egress_unverifiable` naming the driver and the drivers that are served, instead of
+  opening a listener. A profile that names both a proxy and a tunnel is refused as
+  ambiguous: which hop applies first and which one verifies the other is not
+  something the daemon guesses.
+- **Proxies.** HTTP CONNECT and SOCKS5, with no authentication or Basic /
+  username-and-password authentication. The proxy row is read from the daemon's own
+  database and its password from the encrypted store (`proxy_secret`); a locked
+  store refuses with `secrets_locked` before the proxy is dialled. The whole
+  handshake is bounded (15 s), header lines and counts are capped, SOCKS5 sends host
+  names for the proxy to resolve, and the answer is trusted for nothing but "the
+  tunnel is open": a non-2xx answer, a redirect, bad credentials (without echoing
+  them) and an NTLM or Negotiate challenge are refused with their reason. `no_proxy`
+  is honoured: a target it matches connects directly, with the proxy taken out of
+  the profile. A disabled proxy is refused, never connected around. **HTTPS proxies
+  are refused**: the stream a driver gets is a connected socket, and TLS to the proxy
+  itself cannot be part of one.
+- **SSH tunnels.** The stream is a `direct-tcpip` channel through a session whose
+  host key is the pinned one (`ssh_host_key_pin`) or one already recorded; a key is
+  never trusted on first use. The channel is bridged onto one end of a socket pair
+  inside the daemon, so there is no port and no forwarding thread bound to one. A
+  password or key passphrase comes from the store (`ssh_secret`).
+- **Cancel.** A cancel request (the PostgreSQL and Redshift cancel packet, MySQL's
+  `KILL QUERY`, SQL Server's `KILL <spid>` connection) opens its own stream through the
+  same hop and is verified the same way; so does a SQL Server reconnect.
+- **Audit.** Every hop writes a `connection` row, `egress_hop`, naming who asked (the
+  operator's uid or the agent's client id), the profile, the target and the hop's
+  address. It never carries a proxy login, a password or a key. The row gates the
+  connection: when it cannot be written within its deadline, the connect is refused
+  and the hop is closed, so no connection is made that the audit trail does not know.
+- **No listener, checked.** `dbflux_core::own_listening_tcp_sockets` lists the
+  listening sockets a process holds from the kernel's table; the daemon's tests
+  compare it before and after a connect through a proxy, a tunnel and a cancel.
+- **The desktop is unchanged.** Its connections keep opening the loopback tunnel
+  and proxy listener they always did; this applies to the daemon only.
+
+PostgreSQL, Redshift and MySQL/MariaDB run over a provided stream through patched
+copies of the `postgres` 0.19.14 and `mysql` 28.0.0 crates under `vendor/` (about 40 and
+130 added lines; see each `VENDOR.md`), because the published crates only dial their own
+socket; Redshift uses the same `postgres` copy. The patches are meant to be replaced by
+an upstream entry point. SQL Server needs no patch: the `tiberius` client takes any
+stream, so the driver hands it the provided one with the real host name for the
+certificate check. Through a stream, a SQL Server named instance (found with the SQL
+Browser over UDP) and an ADO.NET or JDBC connection string are refused, because neither
+names the one host and port the stream leads to; give the TCP port, a `sqlserver://`
+URL or the host and port fields.
+
+### Copying a profile with an SSH tunnel
+
+A copy carries an inline SSH tunnel (host, port and user), never a reference to a
+tunnel profile or an alias into the desktop's SSH config. The bastion's host key
+travels as the connection setting `ssh_host_key_pin`, a `SHA256:<base64>`
+fingerprint as `ssh-keygen -lf` prints it. The copy frame's existing
+`bastion_host_key` field, sent beside the profile, is accepted too and is stored
+as the same setting; the frame did not change. The copy validates the pin with
+the parser the drivers use when they connect: a malformed pin, two different pins
+(one in the setting, one beside the profile), or a pin on a profile with no tunnel
+refuses the copy with `forbidden_reference`, naming the key. A pin for a driver
+that does not enforce it (every driver but PostgreSQL, MySQL, MariaDB, Redshift and SQL
+Server) is refused too, because it would be reported as verified while nothing checks it.
+This holds for the setting under every driver, not only the five that enforce it.
+Strict egress leaves the pin as it is.
+
+A pinned copy whose pin matches a bastion key different from the one the daemon
+has recorded for that bastion replaces the recorded key. The record is shared with
+the other, unpinned profiles of the same bastion, so they connect against the new
+key from then on; this is the key-rotation design, not a side effect.
+
+The daemon never trusts a host key on first use. A tunnel with a pin connects
+only to a bastion presenting that key. A tunnel copied without a pin is accepted,
+but its connections are refused for an unknown host, so it connects only when the
+daemon's own known-hosts file already holds the bastion's key.
+
+### Copying a profile that uses a saved tunnel or proxy
+
+On the desktop a connection can reference a saved SSH tunnel profile or a saved
+proxy profile. The daemon has no such objects to reference, so a client that
+declared `copy_inline_access` sends them with the copy, and the daemon keeps them
+with the profile it stores. `copy_profile` takes two more optional fields:
+
+```json
+{"op": "copy_profile", "profile": {…}, "secrets": [{"field": "ssh_secret", "value": "…"}],
+ "bastion_host_key": "SHA256:…",
+ "ssh_tunnel_profile": {"id": "…", "name": "…", "config": {…}, "save_secret": true},
+ "proxy_profile": {"id": "…", "name": "…", "kind": "Socks5", "host": "…", "port": 1080,
+                   "auth": {"Basic": {"username": "…"}}, "no_proxy": null, "enabled": true}}
+```
+
+Each must be the profile the copied connection references (by its access kind, its
+config or its proxy id); a carried profile nothing references, or one with another
+id, is refused, and so is a reference to a saved profile that was not carried
+(`forbidden_reference`, naming the id and the field to send it in). Everything else
+a profile can reference stays refused with its own reason: an auth profile, managed
+access, and every environment, dotenv, file, secret-provider and parameter ref,
+each naming its field.
+
+- **SSH tunnel.** It becomes the copy's own inline tunnel, so it meets every rule
+  an inline tunnel meets: an alias into the desktop's SSH config is refused, a
+  password tunnel needs its password as the `ssh_secret` entry (kept in the
+  encrypted store, never a value ref), `bastion_host_key` is checked by the SSH
+  layer's parser, and the copy goes through strict egress like any other. A driver
+  with no tunnel slot refuses it.
+- **Proxy.** It is validated (a usable host, a port, enabled — a proxy that is
+  disabled on the desktop means "connect directly", so it is refused — and a
+  well-formed user name and no-proxy list) and stored in the daemon's own proxy
+  profiles under a fresh id that the copy references. A proxy that authenticates
+  needs its password as the `proxy_secret` entry, kept in the store. The copy
+  completes. The daemon dials through it without a local listener (see
+  [Proxies and SSH tunnels without a local listener](#proxies-and-ssh-tunnels-without-a-local-listener)),
+  on a driver that can take a provided stream; a profile of another driver
+  answers `egress_unverifiable` on its first statement, and the agent socket
+  refuses it the same way, instead of connecting directly and skipping the hop.
+
+A client that did not declare the capability and sends either field gets
+`not_supported`; its copy of a profile that references a saved profile gets the
+refusal it always got. The copy is audited, undone when its audit row cannot be
+written (the proxy row included), and its values are zeroized like any other.
+
+### Copying the files a connection names by path
+
+A connection can name files by path: the private key of an SSH tunnel, and the root
+CA, client certificate and client key of a PostgreSQL or MySQL/MariaDB connection.
+On the desktop those are paths on the desktop, which mean nothing on the machine,
+so the copy carries the **content** and the machine never keeps a path of the
+desktop.
+
+`copy_profile` has no new field. Each file arrives as a secret in `secrets`, named
+after its kind:
+
+| Secret name | Profile field it replaces |
+|---|---|
+| `ssh_private_key` | the inline SSH tunnel's `key_path` (a tunnel that authenticates with a key) |
+| `tls_root_ca` | `ssl_root_cert_path` |
+| `tls_client_cert` | `ssl_client_cert_path` |
+| `tls_client_key` | `ssl_client_key_path` |
+
+```json
+{"op": "copy_profile", "profile": {…},
+ "secrets": [{"field": "tls_root_ca", "value": "-----BEGIN CERTIFICATE-----\n…"}]}
+```
+
+- **The content.** It must be PEM text (it starts with a `-----BEGIN` line), not
+  empty and at most 64 KiB, the store's limit for one entry; anything else refuses
+  the copy, naming the secret and never quoting it. A secret for a file the profile
+  has no place for (a key for a password tunnel, a CA for a driver without TLS
+  files) is refused too.
+- **The stored profile.** The path is removed and the profile keeps a store
+  reference under the secret's name, like every other secret of the copy, bound to
+  the new profile id. `store_status` counts such a profile in `unavailable_profiles`
+  while the store is locked, and unlocking changes nothing else.
+- **The desktop.** The copy dialog reads each file when it opens: bounded to 64 KiB,
+  as text, off the foreground. A file that cannot be read, is too large or is not PEM
+  text blocks the copy and the refusal names the field, the path and the reason;
+  nothing is sent. **What travels** has one row per file. Paths of the desktop are
+  not sent.
+- **A file on the machine.** An operator can point a profile at a file that already
+  lives on the machine by sending the path in the profile and **no** secret of that
+  kind. The daemon keeps the path only when the file is a regular file owned by root
+  or by the daemon's user, not writable by its group or by others, in a directory
+  with the same ownership and no group or other write, and (for a private key, which
+  is `ssh_private_key` and `tls_client_key`) not accessible to its group or to others;
+  the path must be absolute. Otherwise the copy is refused with the reason, naming the
+  field. The same check runs again at every connect, because the file can change. A
+  VM's own `/etc/dbflux/pg-tls/ca.crt` passes when root owns it and it is mode 0644.
+  The desktop dialog has no control for this choice yet (a new control needs an
+  approved artboard); the protocol and `dbflux_machine_link` support it.
+- **A URI profile.** A connection URI that names a file parameter (`sslrootcert`,
+  `sslcert`, `sslkey`, `ssl-ca`, `ssl-cert`, `ssl-key`, `tlsCAFile`,
+  `tlsCertificateKeyFile`) hides a path inside a string, so the copy is refused;
+  copy the connection in host and port mode.
+
+**At connect.** The daemon reads the content from the store only for a profile that
+references it, so a locked store refuses only the profiles that need it
+(`secrets_locked`). How each consumer receives it:
+
+| Content | Consumer | Delivered |
+|---|---|---|
+| `ssh_private_key` | the SSH layer, `userauth_pubkey_memory` | in memory; no file is ever written, and nothing else is offered (no agent, no default key files) |
+| `tls_root_ca`, `tls_client_cert`, `tls_client_key` | the PostgreSQL and MySQL drivers | as a path: both drivers take file paths (the MySQL driver rereads them at every connect and cancel), so the content is written for the life of the connection |
+
+The files are written to a directory on tmpfs, so a private key never reaches the
+disk: `/run/dbflux-carried`, or the `carried_directory` of `daemon.toml`. The unit has
+no `RuntimeDirectory=` (the socket directory `/run/dbflux` stays root-owned, mode
+0711) and its `PrivateTmp=yes` puts `/tmp` on the disk on Debian, so
+`packaging/systemd/dbflux-server.tmpfiles.conf` declares the directory
+(`d /run/dbflux-carried 0700 dbflux dbflux -`). `systemd-tmpfiles` creates it at every
+boot; `scripts/setup-headless-server.sh` and the Nix package install the file, and the
+script creates the directory at once. The unit lists it in `ReadWritePaths=` because
+`ProtectSystem=strict` makes `/run` read-only.
+
+The daemon never creates the directory, changes its mode or falls back to another
+place. It checks the directory at start and before every write: if it is missing,
+is not a directory (a link is refused) owned by the daemon's user, or is accessible
+to group or others, a connection that needs carried files is refused with the reason
+and nothing is written; connections that need none are unaffected. Each connection
+has its own 0700 directory inside it and each file is 0600. The connection holds a
+dialer that owns them: the files are overwritten and removed when the connection
+closes or a connect fails, and the daemon removes everything under the directory
+when it starts, before it serves anything, never following a link. Such a connection
+dials its database itself and hands the driver the stream (`direct` in the hop's
+route) so that the dialer lives as long as the connection; the driver still verifies
+TLS against the real host.
+
+The content is a `SecretString`/`SecretValue`: it is zeroized, never in a log record,
+an audit row, an error or a `Debug` rendering.
+
+### The store's status
+
+`store_status`, advertised as `store_status`, tells the desktop what an unlock
+prompt and its notices need without sending a passphrase:
+
+```json
+{"op": "store_status"}
+{"id": 7, "type": "store_status", "state": "locked",
+ "started_at_epoch_ms": 1765843200000, "unavailable_profiles": 3, "agent_calls_refused": 12}
+```
+
+- `state` is `locked`, `unlocked` or `not_initialized` (no store file: `dbflux-server
+  store init` has not run).
+- `started_at_epoch_ms` is when the daemon started; the desktop shows "restarted N ago"
+  from it, which is how an operator learns the daemon restarted and the store is locked
+  again.
+- `unavailable_profiles` counts the profiles that need the store to connect (a value
+  that resolves through it, an inline tunnel that authenticates with a password, or a
+  proxy, whose password is kept in the store) while it is not unlocked; it is `0` once it
+  is. A locked store cannot say whether a proxy has a password, so every profile that
+  names a proxy is counted.
+- `agent_calls_refused` counts, since the daemon started, the resolutions the agent
+  socket asked of the store and was refused because it was locked or missing. It is a
+  count and names no agent and no call. A call that needs several entries counts each
+  one the store refused.
+
+A refused unlock tells a client that declared `store_status` how it stands. Instead
+of an `error`, the daemon answers `unlock_refused`:
+
+```json
+{"id": 9, "type": "unlock_refused", "code": "wrong_passphrase", "message": "…",
+ "attempts_left": 2, "retry_after_ms": 0}
+```
+
+`code` is `wrong_passphrase` or `unlock_throttled`. `attempts_left` is how many wrong
+passphrases remain before the uid has to wait (the first three are free; `0` once the
+wait has started), and `retry_after_ms` is how long until an attempt is checked again
+(`0` while attempts are free). Both are the daemon's own throttle, so the desktop shows
+them and never counts for itself. A client that did not declare the capability gets the
+`error` reply it always got, and `store_status` itself is refused with `not_supported`
+on its connection.
+
+### Push events
+
+A connection that declares `push_events` in its `hello` is sent unsolicited `event`
+frames, so the desktop learns that an approval arrived or was decided, and that the
+store was unlocked or locked again, without polling. An event has `"type": "event"` and
+**no `id`**, so it can never be taken for the reply to a request; a client reads every
+frame, answers the ones with an `id` by id, and hands the rest to its event stream:
+
+```json
+{"type":"event","sequence":3,"lost":0,"event":"approval_pending",
+ "approval":{"pending_id":"…","actor_id":"…","connection_id":"…","tool_id":"update_records",
+             "classification":"Write","status":"pending","created_at_epoch_ms":1765843200000}}
+```
+
+| `event` | When | Payload |
+|---|---|---|
+| `approval_pending` | An agent's call was queued for approval. | `approval`: the summary `list_pending_approvals` reports. |
+| `approval_decided` | A pending execution was approved or rejected, by this operator, another connection or another process. | `approval`, with `status` `approved` or `rejected`. |
+| `approval_expired` | A pending execution reached its deadline undecided. | `approval`. |
+| `store_status_changed` | The store's state or a counter of `store_status` changed. | `state`, `unavailable_profiles`, `agent_calls_refused`. |
+
+- **No secret.** An event carries only a summary that a request can read: ids, the tool,
+  its classification and its status. It never carries a statement, a plan, a value, a
+  rejection reason or an agent's arguments. `get_pending_approval` is the call that
+  returns the redacted plan.
+- **Order.** `sequence` counts the events queued for this connection from 1, and the
+  events arrive in that order. The hello reply is always the first frame. Approvals
+  that were already pending at the hello are not announced: subscribe first (declare
+  the capability), then call `list_pending_approvals` and `store_status`, and treat an
+  event for something the list already shows as a repeat.
+- **A slow client.** Each connection has its own queue of 64 events. When it is full
+  the **oldest** event is dropped and counted; the connection is never closed for being
+  slow. `lost` on every frame is the total dropped for that connection, and a gap in
+  `sequence` marks where. A client that sees `lost` grow, or a gap, reads the approvals
+  and the store's status again. The desktop client delivers events on a bounded stream
+  of its own and reports how many a lagging consumer missed.
+- **Timing.** The daemon reads the approval store and the store's status about once a
+  second while any connection wants events (it stops when none does), and at once after
+  a decision or an unlock the operator channel made itself. An approval queued and
+  expired between two reads is never announced, since a list never shows it either.
+  `store_status_changed` is sent when the state or a counter differs from the last one
+  sent, so a burst of refused agent calls is one event per read, not one per call.
+- **Who gets them.** Only connections that declared `push_events`; every other client
+  is sent exactly the frames it was before. A frame that does not fit the 16 MiB cap
+  closes the connection (an event is a summary, so this is a bug, not a case).
+
+### The detail of a pending approval
+
+`list_pending_approvals` gives a summary. `get_pending_approval`, advertised as
+`approval_detail`, gives what an operator needs to decide one:
+
+```json
+{"op": "get_pending_approval", "pending_id": "…"}
+{"id": 11, "type": "pending_approval_detail", "detail": {
+  "approval": {…the summary…}, "expires_at_epoch_ms": null,
+  "client": {"id": "agent-a", "label": "Claude on the build box"},
+  "connection": {"id": "…", "profile_name": "shop-prod", "driver": "postgres", "environment": "production"},
+  "rule": {"kind": "policy", "policy_ids": ["ask-before-delete"], "summary": "…"},
+  "runs_as": "app", "transaction_mode": "single_statement",
+  "plan": {"language": "sql", "text": "DELETE FROM \"orders\" WHERE …",
+           "arguments": {…redacted…}, "redactions": 1},
+  "estimate": {"status": "available", "rows": 214, "exact": true, "method": "count"},
+  "sample": {"status": "available", "columns": ["id", "status"], "rows": [[…]],
+             "truncated": true, "redacted_columns": []}}}
+```
+
+- **`rule`** says why the call was queued: `policy` names the policies assigned to the
+  client that ask for approval of this tool and class, `environment` says the profile's
+  environment rule requires it, `unknown` says neither does any more (the rules changed
+  after the call was queued). `client.label` is the name the client is registered under.
+- **`connection.environment`** is the profile's built-in environment by its id:
+  `development`, `staging` or `production`, and `null` when the profile has none.
+- **`plan.language`** names the grammar of `plan.text` by the editor mode of the
+  driver's query language: `sql`, `javascript`, `plaintext`, `cypher`, `lua`,
+  `python` or `bash`. A plan with text always carries it (a `truncate_table` plan is
+  in the connection's own language); a plan without text has no language and shows
+  its `arguments`.
+- **`runs_as`** is the database user the profile connects as, by the driver's own account
+  of its configuration, and `null` when the profile names none. `transaction_mode` is
+  `single_statement` for the tools that run one statement in the database's own implicit
+  transaction (inserts, updates, upserts, deletes, truncate, drops and the DDL tools) and
+  `unknown` for any other.
+- **`plan.arguments`** are the tool's arguments with every sensitive value replaced by
+  `[REDACTED]`, and `redactions` counts them. One rule decides, the audit log's
+  (`dbflux_audit::redaction`): a key is sensitive when its name contains `password`,
+  `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key`, `credential`,
+  `authorization` and the like, whatever its case or separators (`db_password`, `apiToken`,
+  `X-Api-Key`), at any depth, in a `set`, a `where` or anywhere else. In text (a raw SQL
+  `query`, a command line, a connection string) the quoted literal after `PASSWORD`,
+  `IDENTIFIED BY`, `SECRET` or `TOKEN`, a `key = 'value'` or `key=value` with such a name,
+  a `--password value` flag, URL credentials, and long hex and base64 strings are replaced
+  too, strings inside arrays included. **`plan.text`** is the statement the tool would run,
+  planned by the connection's driver from those redacted arguments and redacted again by the
+  same rule (those replacements count in `redactions` too); it is `null` when the daemon
+  cannot plan it for this tool or driver.
+- **A decided execution** (approved, rejected or consumed) has nothing left to decide: it
+  answers `pending_not_found` and no read reaches a database.
+- **`estimate` and `sample`** are computed on the daemon, read-only: a `count` of the rows
+  the call's predicate selects, and up to 5 of those rows (at most 24 columns, text cells
+  cut at 200 characters and redacted as text, bytes shown by size; columns whose names are
+  sensitive by the same rule read `[REDACTED]` and are listed in `redacted_columns`). Both are reads under
+  `ReadOnlyEnforcement::Required`, so the database itself refuses a write while they run, and
+  a driver that cannot enforce that is never asked. **The pending statement itself is never
+  executed**: only planning and these two reads reach the connection. They are bounded to
+  20 seconds in all.
+- **What it covers.** `delete_records`, `update_records` and `truncate_table` on a
+  relational connection. For every other tool, and whenever the daemon cannot do a part
+  read-only, that part is `{"status": "unavailable", "reason": "…"}` and says why: the tool
+  has no preview here, the connection is not a profile of this daemon, the driver cannot
+  enforce read-only, the store is locked (`secrets_locked`), the profile goes through a
+  proxy or tunnel it cannot give a stream (`egress_unverifiable`), the connection failed, the
+  driver is not relational. The
+  daemon never fills a part in with a guess.
+
+The call is rate limited like any other operation, and **audited before it returns**: an
+`operator_approval_detail_read` row names the pending execution, the tool, the connection,
+who asked, whether the estimate and the sample were available and how many rows the sample
+holds, and never a value; a row that cannot be written within its bound answers
+`audit_unavailable` and returns no detail, so the operator never sees rows the audit
+trail does not know about. An unknown or malformed id answers `pending_not_found`; a
+client that did not declare the capability is refused with `not_supported`.
+
+### Operator statements
+
+A statement through the operator channel follows the profile's read-only flag, its
+environment rule and the dangerous-query check, in the same order as the headless
+commands. Two things can stand between the statement and the database that the
+operator can answer, and the rest are refusals nothing answers:
+
+- **A typed confirmation** is what the environment rule "typed confirmation" and a
+  dangerous statement (such as `DELETE` without `WHERE`) ask for. See "Typed
+  confirmation" below.
+- **No confirmation changes** a read-only profile (`read_only`), an environment that
+  refuses mutations or destructive statements (`environment_refused`), an
+  environment that requires an approval (`confirmation_required`, with no challenge:
+  a typed phrase is not an approval and the operator channel does not grant
+  approvals), or a read on a driver that cannot enforce read-only execution
+  (`read_only_unenforceable`). These are answered the same with or without a
+  confirmation attached.
+
+For SQL the refusal comes before any connection is made. For other languages
+(MongoDB) the environment rule is checked first, but a dangerous statement is judged
+by the driver's language service after the connection opens, so the tunnel and
+database session are used before the refusal; nothing runs.
+
+A read runs where the database itself refuses writes. A driver that cannot enforce
+that is refused for reads with `read_only_unenforceable`, naming the driver.
+
+### Typed confirmation
+
+A client that declares `typed_confirmation` is offered a way to run a statement the
+rules would otherwise refuse for a confirmation. The daemon decides everything; the
+client only answers.
+
+1. The statement is sent without a confirmation. The daemon refuses it with
+   `confirmation_required` and a `confirmation` challenge in the error:
+   `token` (128 random bits), `phrase` (the profile's name, which the operator must
+   type), `reasons` (`environment_confirm_typed`, `dangerous:<kind>`) and
+   `expires_in_ms` (120 s).
+2. The client shows the reasons and asks the operator to type the phrase, then sends
+   the same `execute_statement` with `confirmation: {token, phrase}`.
+3. The daemon recomputes the rules itself, from the statement, the profile and the
+   environment (nothing about the statement's class or the profile's rules is read
+   from the client), and looks the token up **in that session's store, removing it
+   whatever follows**: a token is single-use, so a wrong phrase, a guess or a replay
+   costs it. It accepts only a token that has not expired, was issued for exactly
+   this statement (a SHA-256 over the profile and every field of the request) and a
+   phrase equal to the profile's current name, byte for byte.
+4. A refused confirmation answers `confirmation_refused`, the statement does not run,
+   and the error carries a fresh challenge when the statement can still be confirmed.
+5. The reasons the daemon finds once the connection is open (the driver's own
+   dangerous-query detection, a higher classification) must be covered by what the
+   operator was shown. If the statement grew a requirement, it is challenged again
+   with the whole set.
+
+A session keeps at most 8 unspent challenges and drops the oldest. A client that did
+not declare the capability is never offered a challenge, gets the refusal it always
+got, and a confirmation it sends anyway is refused.
+
+Every statement row in the audit log names what confirmation did in
+`details_json.confirmation`: `not_required`, `challenge_issued` (the refusal that
+issued a challenge), `confirmed` (the execution), or `refused:<why>` (`unknown_or_used`,
+`expired`, `statement_mismatch`, `wrong_phrase`, `not_declared`). The token and the
+typed phrase are never written.
+
+**Codes are the contract; messages are informational.** A client must branch on the `code` field of an error (`confirmation_required`, `confirmation_refused`, `cursor_not_found`, …) and never on its `message`. Messages may be reworded between releases. In particular, a client that did not declare `typed_confirmation` still receives `confirmation_required` for a statement that needs a typed confirmation or an approval, but the message text is now different from earlier builds. Show it to the operator, but do not parse it.
+
+**A confirmation on a statement that needs none is refused.** If a request carries a `confirmation` but the daemon's own rules say the statement needs none, the daemon answers `confirmation_refused` and does not run the statement. The token is spent, and the refusal is audited. A client sends a confirmation only in reply to a `confirmation_required` challenge for that exact statement.
+
+### Profile listing
+
+`list_profiles` answers one summary per profile: `id`, `name`, `driver`,
+`environment`, `read_only` and `secret_source`, and never a secret value. A summary
+also carries `driver_metadata`, the driver's own metadata on this daemon: its
+category, query language, capabilities and the rest of what a local connection reads
+from its driver. It describes the driver, not the profile, and holds no secret. A
+desktop that needs to know what a remote connection can do (a document store, a
+key-value store, which grid actions exist) reads it from there instead of guessing
+from the driver id. The field is absent when the daemon does not have the profile's
+driver, and from daemons that predate it.
+
+### The hello
+
+The first frame of a connection is a `hello`. It carries no `sequence` and no
+`session_nonce`, and every field of it is read strictly:
+
+```json
+{"id":1,"op":"hello","protocol_version":2,"client_name":"my-tool","capabilities":["sessions","approvals"]}
+```
+
+- `protocol_version` must be 2; another version is answered `version_mismatch` and
+  the connection closes.
+- **`client_name` is required.** A hello without it is not a valid request: the
+  daemon answers `protocol_violation` (the message names the missing field
+  `client_name`) and closes the connection. It is a label for the daemon's log; at
+  most 64 printable characters of it are kept.
+- `capabilities` is optional and defaults to none.
+
+The reply carries the `session_nonce`. Every later frame must carry it as
+`session_nonce`, with a `sequence` that starts at 1 and rises by exactly 1.
+
+A frame that breaks these rules — a repeated or skipped `sequence`, a
+`session_nonce` that is missing, empty or another session's, a second `hello`, an
+operation before the hello, a frame that is not a request — is answered
+`protocol_violation` and the connection closes. Each refusal also writes an audit
+row, `operator_protocol_violation` (category System, outcome failure, actor
+`operator-uid-<uid>`), whose details name the rule (`sequence_replayed`,
+`sequence_skipped`, `wrong_session_nonce`, `missing_session_nonce`,
+`missing_sequence`, `hello_again`, `before_hello`, `invalid_frame`) and the
+connection; the frame itself is never recorded. The row is written before the
+refusal is sent. A peer that reconnects in a loop cannot flood the trail: each uid
+writes at most 5 rows per rule per 60 seconds, the rest are counted, and the count
+is written as one aggregated row (`suppressed` in its details) when the window
+closes or the daemon stops.
+
+### Operator protocol capabilities
+
+The operator protocol is version 2 and stays so: new features are added as new
+operations and optional fields, never by changing a shape a version-2 peer already
+sends. The daemon's `hello` reply lists what it can do in `capabilities`, and a
+client uses a feature only when the daemon advertised it. The desktop client
+(`OperatorClient::request`) enforces that: an operation that needs a capability the
+daemon did not advertise fails locally with `CapabilityUnavailable` and nothing is
+written, because a daemon that does not know an operation answers by closing the
+connection.
+
+A peer newer than this build can list a capability this build does not know. It
+reads as `unknown` instead of failing the `hello`, so a `hello` from a newer peer
+still parses; `unknown` is never advertised and no operation needs it.
+
+| Capability | Adds |
+|---|---|
+| `sessions`, `copy_profile`, `approvals`, `audit`, `unlock` | The operations of the first version-2 daemons. |
+| `schema_granular` | `list_databases`, `schema_for_database` and `table_details`. |
+| `result_paging` | A statement's rows come back a page at a time, with `fetch_page` for the rest. |
+| `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
+| `driver_tunnel` | `driver_request` carries one request of the driver protocol to the session's connection. |
+| `store_status` | `store_status`, and `unlock_refused` replies with the attempts left and the wait. |
+| `approval_detail` | `get_pending_approval`: the redacted plan of a pending execution, its rule, what it runs as, and a read-only estimate and sample of the rows it touches. |
+| `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
+| `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
+| `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
+
+### Administering a connection
+
+A client that declares `profile_admin` can remove a connection from the machine and
+replace one of its stored credentials. The desktop sends one request and the machine
+decides; every refusal says why and applies nothing.
+
+`profile_impact {profile_id}` reads what a removal or a replacement would touch and
+changes nothing: the connection's name, driver and environment, the executions
+waiting for a person on it, the agents a policy assignment binds to it (with their
+roles, policies and whether one asks for approval), the credentials it carries
+(`stored` is `null` while the store is locked, and `detail` names the database user
+and host or the tunnel user and host, never a value), the inline tunnel's host, how
+many operator sessions are open on it, and, for a production connection, the
+challenge to type its name against.
+
+`remove_profile {profile_id, confirmation?}` deletes the connection and what is
+stored for it. In this order:
+
+1. A **production** connection needs its name typed. The daemon issues the challenge
+   (a single-use token bound to the protocol connection and the connection, the
+   connection's name as the phrase, `production_removal` as the reason, 120 s) in
+   `profile_impact` or in the refusal that asks for it (`confirmation_required`), and
+   checks the answer itself: a wrong phrase, another connection's token, a replay or
+   an expired token answers `confirmation_refused` with a fresh challenge, and the
+   token is spent. A client that did not declare `typed_confirmation` can never remove
+   a production connection. Other environments need no phrase.
+2. Pending approvals refuse the removal: the reply is `removal_refused` with code
+   `approvals_pending` and the pending calls. The check is made again under the
+   profile registry's write lock, at the moment of removal.
+3. A locked store refuses it with `secrets_locked` (`store_not_initialized` when
+   there is no store) when the connection holds stored credentials; a connection that
+   holds none is removed whatever the store's state.
+4. The audit row (`operator_remove_profile`, with the uid, the connection and the ids
+   of the agents bound to it, never a value) is written **before anything is
+   deleted**; a row that cannot be written answers `audit_unavailable` and applies
+   nothing.
+5. The profile row and the saved proxy row only this connection used are deleted,
+   then every store entry of the connection. A store that cannot sync its directory
+   leaves the removal in place with a `warning`; a store that cannot be written after
+   the row is gone says which credentials remain (and writes a second audit row)
+   so they can be removed with `dbflux-server store remove`.
+6. The connection's operator sessions and every agent's sessions on it are closed,
+   and `profile_removed` is pushed.
+
+Policy assignments are **reported, never edited**: an assignment to the removed
+connection stays and matches nothing, so the agents bound to it are refused on their
+next call because the connection no longer exists. The reply carries how many there
+were (`agents_bound`).
+
+`replace_secret {profile_id, kind, value, second_value?}` overwrites one credential.
+The kinds are `database_password`, `tunnel_password`, `tunnel_private_key` (key text;
+`second_value` is its passphrase, and a key sent without one removes the old key's),
+`proxy_password` and `tls_client_certificate` (`value` is the certificate and
+`second_value` its key, written together in one publication). Only kinds the
+connection carries are accepted (`secret_not_carried`): a database password the
+connection reads from the store, a tunnel with that authentication method, a saved
+proxy with authentication, and key and certificate content the connection reads from
+the store. A value of the wrong shape (empty, a key that is not PEM, an OpenSSH key
+for TLS, a certificate without its key) answers `invalid_request` naming the rule and
+never quoting the value. A locked store answers `secrets_locked`. The audit row
+(`operator_replace_secret`) is written before the store, names the kind and carries no
+value, length or text of one; the value is held in zeroizing strings from the frame to
+the store and appears in no log, audit row, error or event. After the store is written,
+the connection's operator sessions and every agent's sessions on it are closed, so the
+next connection resolves the new value; calls waiting for approval resolve it when they
+run. `secret_replaced` is pushed with the kind only.
+
+`profile_removed {profile_id}` and `secret_replaced {profile_id, kind}` are push
+events for the other desktops linked to the machine; they carry no name and no value.
+
+### The driver tunnel
+
+`execute_statement` and the schema calls serve a relational SQL client. A linked
+machine serves every driver it has, with the same calls a local connection makes,
+because `driver_request` carries the driver protocol's own request and response
+types (`DriverRequestBody` and `DriverResponseBody`, the types an external driver
+host speaks): statements, schema, browsing and counting tables and collections,
+explain and describe, row and document edits, key-value operations, code
+generation, and the root sections of object stores with their item actions. It is
+advertised as `driver_tunnel`, and a connection uses it only when its client
+declared the capability in its `hello`; a client that did not declare it gets
+`not_supported` and sees nothing else change. Everything that existed before is
+kept: the tunnel adds an operation and a reply, and the older operations are a
+subset of it.
+
+```json
+{"id": 9, "sequence": 8, "session_nonce": "…", "op": "driver_request",
+ "session_id": "…", "body": {"KvKeyCount": {"keyspace": null}}}
+```
+
+```json
+{"id": 9, "type": "driver_response", "body": {"KvKeyCountResult": {"count": 7}},
+ "classification": "Read", "environment": "allow"}
+```
+
+`body` is the JSON form of the driver protocol's request, and the reply's `body` is
+its response. A failure of the driver itself (a missing table, a driver without the
+call) is a `DriverResponseBody::Error` inside a `driver_response`, with the driver
+protocol's own error codes; a refusal by the daemon's rules is an operator `error`
+with one of the codes below, as for every other operation. `classification` and
+`environment` say what the daemon rated the request at and what the profile's
+environment decided, as in a statement reply.
+
+**The daemon classifies every request itself.** Nothing about a request's class, or
+whether it only reads, is taken from the client; the class comes from the request
+kind and, for text, from the language's classifier and the driver's own language
+service. The classifier has no default for a request kind it does not know, so a
+request kind the driver protocol gains later is not served until the daemon is
+taught what it is.
+
+| Request | Treated as |
+|---|---|
+| `Ping`, `Schema`, `ListDatabases`, `SchemaForDatabase`, `TableDetails`, `ViewDetails`, `SchemaTypes`, `SchemaIndexes`, `SchemaForeignKeys`, `SchemaColumns`, `ActiveDatabase`, `SetActiveDatabase`, `PlanSemantic`, `CodeGenerators`, `GenerateCode`, `RootSections` | Metadata: no row of data is read or written, no audit row. `SetActiveDatabase` moves the session's own connection and no other. Code generators write text from a table's description and run nothing. |
+| `BrowseTable`, `CountTable`, `BrowseCollection`, `CountCollection`, `DescribeTable`, `Explain`, `RootSectionItems`, `KvScanKeys`, `KvGetKey`, `KvExistsKey`, `KvKeyType`, `KvKeyTtl`, `KvBulkGet`, `KvKeyCount` | Read, audited as `operator_driver_request` with `details_json.request_kind`. |
+| `Execute`, `ExecuteWithHandle` | Rated by the language's classifier exactly as `execute_statement` rates the text, and audited as a statement. |
+| `Hello`, `OpenSession` | Never open anything. `Hello` answers the driver's description (kind, metadata, form definition) and `OpenSession` the session's own facts, with the operator session's id as the session id. An `OpenSession` that carries a profile or a secret is `invalid_request`: a tunnel cannot switch the session to another profile. |
+| `CloseSession` | `invalid_request`; close the operator session with `close_session`. |
+| `Cancel`, `CancelActive`, `CleanupAfterCancel` | The session's own cancel, answered at once on the cancel bucket. |
+
+A read that carries raw SQL the driver splices into a query of its own (the `filter`
+of `BrowseTable` and `CountTable`, the `query` of `Explain`) is rated at the higher
+of a read and what the text itself is, by the shared classifier. A text classifier
+cannot see a write hidden in a function call, so the text runs where the database
+itself refuses writes, as a statement the rules let run as a read does: a driver
+that enforces read-only execution is asked to, and the enforcement is the daemon's
+to set, never the client's (it is not part of the request on the wire). A driver
+that cannot enforce it is refused with `read_only_unenforceable` when the profile's
+rules gate writes (the read-only flag, or an environment rule that confirms,
+approves, blocks or refuses a change), because the text could write without the
+confirmation, approval or block the rules ask for; where writes are allowed the text
+runs as it is. An explained query is also refused when it holds more than one
+statement. The structured form of the same requests, which carries no raw SQL, is
+not affected.
+
+**Requests that change data meet the rules of a statement.** Every request that can
+write goes through the one gate `execute_statement` uses: the profile's read-only
+flag, the environment's decision at the request's class, the dangerous-request check,
+the typed confirmation and, where the driver rates text, the driver's own language
+service. The same refusals no confirmation changes apply (`read_only`,
+`environment_refused`, `confirmation_required` without a challenge when the
+environment requires an approval), the same challenge is issued for what a typed
+confirmation can answer, and the request runs only when it is sent again with
+`confirmation: {token, phrase}`. The token is bound to the exact request, every field
+of it and the profile (a tunnelled statement has the identity `execute_statement`
+gives the same statement), so a token issued for one key, row or document is refused
+for another, and it is single-use. A client that did not declare `typed_confirmation`
+gets the refusal and never a challenge. Rate limits, the cap on sessions and the cap on
+requests in flight apply as to every other operation.
+
+| Request | Class | Dangerous when |
+|---|---|---|
+| `InsertRow`, `InsertRowV2`, `UpdateRow`, `UpdateRowV2` | Write | an update's row identity names no column (`dangerous:update_no_where`), or a cell is a raw SQL expression (`dangerous:raw_expression_in_set`) |
+| `DeleteRow` | Destructive | the identity names no column (`dangerous:delete_no_where`) |
+| `InsertDocument`, `UpdateDocument` | Write | an `updateMany` has an empty filter (`dangerous:mongo_update_many`) |
+| `DeleteDocument` | Destructive | a `deleteMany` has an empty filter (`dangerous:mongo_delete_many`) |
+| `KvSetKey`, `KvExpireKey`, `KvPersistKey`, `KvRenameKey`, `KvHashSet`, `KvListSet`, `KvListPush`, `KvSetAdd`, `KvZSetAdd`, `KvStreamAdd` | Write | |
+| `KvDeleteKey`, `KvHashDelete`, `KvListRemove`, `KvSetRemove`, `KvZSetRemove`, `KvStreamDelete` | Destructive | |
+| `ExecuteRootSectionAction` | the `classification` the driver declares for that action | |
+| `Execute`, `ExecuteWithHandle`, `Explain` with a `query`, a raw `filter` | what the shared classifier and the driver's language service rate the text at, never below a read | whatever the dangerous-query detection finds in the text |
+
+A root section action is rated by what the driver declares for it, so its connection
+opens before the rules are checked. An action or section the driver does not
+declare, and a row identity whose columns and values do not pair up, cannot be rated:
+the request is refused with `unclassifiable_request` and runs nothing, never guessed
+at. Every request that reads data or changes it is a row of the audit log
+(`operator_driver_request`, with `details_json.request_kind`, `classification`,
+`environment` and `confirmation`; a tunnelled statement is a statement row), including
+the refusals and the challenges, and neither the token, the phrase nor the request's
+contents are written.
+
+**Results are paged like a statement's.** The driver protocol's `QueryChunk` is never
+sent: the rows of an `Execute*` or a browse come in the `driver_response`'s body as
+`ExecuteResultSets`, `ExecuteWithHandleResultSets` or `BrowseResultSets`, and a client
+that declared `result_paging` gets the first page with a `page` and fetches the rest
+with `fetch_page`. Without paging, a statement keeps its 500-row clamp, and a reply
+that would not fit the 16 MiB frame is replaced by `response_too_large`.
+
+### Granular schema calls
+
+`browse_schema` returns the whole server's snapshot in one frame, which a server
+with many databases or tables cannot always fit. With `schema_granular` a client
+asks for one node at a time, as a sidebar expands it. All three run on the
+session's connection, which opens on first use like any other call of the session:
+
+| Operation | Request fields | Reply |
+|---|---|---|
+| `list_databases` | `session_id` | `databases`: each `name` and `is_current`. |
+| `schema_for_database` | `session_id`, `database` | `database_schema`: the schema's tables and views, without column details. |
+| `table_details` | `session_id`, `database`, optional `schema`, `table` | `table_details`: the table's `columns`, `indexes` and `foreign_keys`. |
+
+They are reads that touch no row of data and, like `browse_schema`, write no audit
+row; the request rate limit applies to them as to every other operation. An unknown
+database, schema or table answers `object_not_found`, a driver without the call
+answers `not_supported`, and an empty, NUL-containing or over-512-byte name is
+`invalid_request` before the driver is reached. Whatever the operation, a reply
+larger than the 16 MiB frame cap is never sent: it is replaced by
+`response_too_large` with the same id and the connection stays open, so ask for one
+database or one table instead. `browse_schema` is unchanged.
+
+### Paged results
+
+Without paging, a statement's result is cut at 500 rows and the cut is only a
+`rows_truncated` flag. A client that declares `result_paging` in its `hello` gets
+every row the daemon keeps, a page at a time, and the cut, when there is one, is
+reported explicitly. The daemon turns the feature on for a connection only when
+that connection's client declared it, so a client that predates it keeps the 500-row
+clamp and a reply without a `page`.
+
+How it works: **the statement runs once.** The daemon asks the driver for up to
+10,000 rows, answers the first page, and keeps the rest in the session behind a
+cursor. It never runs the statement again for a later page, because a second run can
+see different rows or repeat a write, and only some drivers have a cursor that stays
+valid between calls.
+
+- **The page.** The request's `limit` is the page size, clamped to 500 (500 when
+  absent). A page also stops at 4 MiB of serialized rows, so a page of wide rows holds
+  fewer, and a single row wider than that goes out alone. The reply's `page` says
+  where the page sits: `page_size`, `rows_in_page`, `rows_before`, `rows_retained`
+  (the rows the result has after the cap), `truncated_at_hard_cap` and `next_cursor`.
+  The reply of a result that fits one page carries a `page` with no cursor.
+- **The hard cap.** One result keeps at most 10,000 rows and 8 MiB of serialized
+  rows. When the result is longer, or the driver says it dropped rows,
+  `truncated_at_hard_cap` is true on every page: the statement may have more rows
+  than the daemon holds. A result of exactly 10,000 rows reports it too, because the
+  driver was asked for no more. `truncated_by` names the limit that cut it, and is
+  present exactly when `truncated_at_hard_cap` is true: `rows` (the 10,000-row cap,
+  reached or exceeded), `bytes` (the 8 MiB cap, reached first) or `driver` (the driver
+  dropped rows below both caps). It is sent only to clients that declared
+  `result_paging`, like the rest of `page`; a client must not guess a cause when it
+  is absent. Only the first result set of a batch is paged; the
+  others come back cut to the page size with their `rows_truncated` set.
+- **Cursors.** `next_cursor` is 128 random bits, opaque, and works only on the
+  session that ran the statement. `fetch_page` (`session_id`, `cursor`) answers
+  `page_fetched` with `rows` and a `page`, and spends the cursor: the page's own
+  `next_cursor` is the next one. A cursor that was already used, has expired (5
+  minutes after it was issued), was dropped, or never existed all answer
+  `cursor_not_found`, the same for every cause. A session's next statement, closing
+  the session, and the end of its connection (including the idle timeout) drop its
+  cursors.
+- **Bounds.** A session keeps at most 4 results (more than one only when its
+  statements run at the same time) and all sessions together keep at most 128 MiB.
+  A result that does not fit still delivers its first page, with no `next_cursor` and
+  `cursor_unavailable` set to `too_many_cursors` or `memory_budget`, so the missing
+  rows are never silent.
+
+Fetching a page is not a statement: it writes no audit row, because the statement
+that produced the rows was audited, and it draws on the same request rate limit.
+
+**Retained-result budget.** Rows kept behind cursors share one daemon-wide budget of 128 MiB. Each operator connection may hold at most its share of it: the budget divided by `max_connections_per_uid`, the cap on concurrent operator connections. One connection (one desktop's sessions) therefore cannot starve another connection of the same operator, and every admitted connection can always keep a cursor. When a result does not fit, either in the daemon budget or in the connection's share, its first page is still delivered, with `cursor_unavailable: "memory_budget"` and no `next_cursor`. Cursors expire after 300 s. Their bytes are returned when a cursor is fetched, dropped by the session's next statement, or released when its session or connection closes. When a new result does not fit, the daemon first drops the expired cursors of every session and tries once more, so an idle session cannot keep budget that nobody can use. A larger `max_connections_per_uid` means a smaller share per connection.
+
+### Limits and error codes
+
+| Code | Meaning |
+|---|---|
+| `confirmation_required` | The statement needs a typed confirmation (the error carries a challenge for a client that declared `typed_confirmation`), or needs an approval, which no confirmation replaces. |
+| `confirmation_refused` | The confirmation sent was refused and the statement did not run; its token is spent. |
+| `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. The message names only the routes that serve that driver: the bastion-loopback SSH tunnel only for a driver that can run over a provided stream, and otherwise that no route serves it in this build. |
+| `protocol_violation` | The frame broke the protocol (see [The hello](#the-hello)); the connection closes and the refusal is audited. |
+| `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
+| `too_many_statements` | 32 statements already in flight on the connection. |
+| `too_many_sessions` | 8 open sessions on the connection, or 16 for the uid. |
+| `rate_limited` | The uid's request bucket is empty; the connection stays open. |
+| `unlock_throttled` | The uid is waiting out an unlock backoff. |
+| `audit_unavailable` | The action's audit row could not be written within 6 s: a copy, unlock, approval or rejection is reported failed (an approval or rejection stays applied). A statement or driver request is different, see [A statement that ran without its audit row](#a-statement-that-ran-without-its-audit-row). |
+| `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |
+| `not_supported` | The driver does not implement the granular schema call. |
+| `invalid_request` | A name in a granular schema call is empty, contains NUL or is over 512 bytes, or a replacement's value has the wrong shape. |
+| `approvals_pending` | Executions are waiting for a person on the connection; answered as `removal_refused` with the list. |
+| `secret_not_carried` | The connection does not carry the kind of credential `replace_secret` named. |
+| `unclassifiable_request` | A tunnelled request the daemon cannot rate (a root section action the driver does not declare, a row identity that does not pair its columns and values); nothing ran. |
+| `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, an HTTPS proxy, or not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
+| `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
+| `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
+
+Requests are limited per uid with a token bucket of 100 requests that refills at
+50 per second. Cancelling a statement draws on a bucket of its own, 10 cancels
+refilling at 5 per second, so a uid that spent its request allowance can still stop
+the statement it is running. The wait a `rate_limited` reply advertises is rounded
+up to a whole millisecond, so a retry after it finds a token.
+
+Copy and unlock are audited first or they do not stand, each in its own
+order. An unlock verifies the passphrase, writes its audit row, and only then
+installs the store's keys, so a row that cannot be written leaves the store as it
+was. A copy publishes its store entries and profile row first, then writes its audit
+row within the bound, and is undone (entries and row removed, nothing registered)
+when the row cannot be written. A rollback that itself fails says so in the reply,
+names the copied profile's id and what remained, because that copy can come back
+at the next start. The same holds when the profile save itself fails and the removal of the
+store entries then fails: the reply says the copy failed and that its secret entries may
+remain under the profile id (remove them from the secret store; `dbflux-server store` has no remove command yet), and an error audit row
+records the failed rollback. The whole copy, its audit row and its rollback run to their end
+even if the connection that asked for it goes away meanwhile.
+
+A copy whose store write was applied but could not be made durable — the store file
+was replaced and syncing its directory then failed — is kept, not undone: the new
+content is in place. The reply is still `profile_copied`, with an added `warning`
+field saying the copy may not survive a crash (the field is absent for a durable copy,
+so clients that predate it are unaffected), and the audit row is a warning with
+`"durable": false` in its details. If the daemon's host crashed before the
+directory was synced, first check whether the profile exists. When it does not, copy it
+again, so the profile is not duplicated. When it does, check that each secret it needs
+is in the store, because the profile row can survive a store replacement that was lost,
+and restore any missing entry under the existing profile id with `store set`.
+
+An approval or rejection cannot be taken back. When its audit row cannot be
+written the reply is `audit_unavailable` and says the decision was applied but not
+audited; the decision stays applied. When the decision does not finish within the
+6 s bound, the reply says it may or may not have been applied and recorded.
+
+A copy refused because the store is locked or missing is audited like any
+other refusal. A statement that
+started is audited even if its connection ends while it runs: the connection's end
+sends the driver's own cancel, but never drops the row. A copy interrupted between the
+store batch and the profile save removes the batch.
+
+#### A statement that ran without its audit row
+
+A statement or driver request has already run when its audit row is written, so
+the reply cannot say it did not run. When the row cannot be written within the 6 s
+bound, the reply is the statement's own — its result, or its own error — with one
+more top-level key, `audit_unavailable`, holding a message that says the action
+ran and is not in the audit trail:
+
+```json
+{"id":7,"type":"statement_executed","results":{...},"classification":"Read","environment":"allow","audit_unavailable":"the statement ran, but its audit row could not be written: ...; it is not in the audit trail"}
+```
+
+The key is absent when the row was written, so a frame without it is audited. An
+older client that reads only the fields it knows ignores the key and still gets the
+result; a client should show the message to its operator, because the action is
+not in the trail. It is also logged as a warning. A reply that is replaced because
+it exceeds the frame cap (`response_too_large`) carries the key too.
+
+## The agent socket
+
+Agents reach the daemon through `dbflux-agent`, the forced command of their SSH key,
+which forwards MCP to the agent socket. Every limit below is enforced by the daemon,
+per kernel-attested peer uid. Every refusal is audited, except a connection
+closed for silence, which is only logged.
+
+- **First byte.** A connection that has not sent a byte within 5 seconds is closed
+  and takes no connection slot. The daemon logs it once per refusal window.
+  `dbflux-agent` prints `the daemon … closed the connection before replying` and
+  exits with code 1.
+- **Pending connections.** A uid may hold at most 8 connections that have not yet
+  sent their first byte. The ninth is closed at accept and audited as
+  `per_uid_pending_cap`, so silent connects cannot exhaust descriptors.
+- **Sessions.** A uid may hold the configured number of connections that have spoken
+  (`DaemonLimits::new`); the next one is closed and audited as
+  `per_uid_connection_cap`. A connection that is silent for the idle timeout is
+  closed. The timeout is per connection, so a tool call that runs longer than it
+  without any byte moving ends the session. The sessions the agent opened survive in
+  the daemon, but `dbflux-agent` does not reconnect once it has started forwarding: it
+  exits, and the MCP client has to start a new agent connection to reach them again.
+- **Frame size.** One MCP frame may carry at most 16 MiB; a larger one ends the
+  connection.
+- **Request rate.** Every frame a uid sends takes a token from its bucket: a burst of
+  100, refilling at 50 per second. The bucket belongs to the uid, not the connection,
+  so reconnecting does not refill it. A request over the rate is not run: the peer
+  gets a JSON-RPC error with code `-32600` and `error.data.code` set to
+  `rate_limited` (with `burst` and `refill_per_second`), and the connection stays
+  open. A client that half-closes its side still receives the reply to a request
+  that was refused. Refusal replies waiting for a slow peer are held to 1 MiB per
+  connection; a refused request whose id is larger than that closes the connection.
+  A frame cut off by a read error, such as one past the size cap, is not charged.
+  A notification over the rate is dropped. Each refusal is audited as
+  `request_rate_limited`, with at most five rows per minute per uid and one aggregate
+  row for the rest.
+- **Audit queue.** Refusal, cap and escalation rows are written by a single task
+  behind a queue of 256 rows, so a wedged audit database cannot stop the daemon from
+  accepting a legitimate peer. If the queue fills, the newest rows are dropped,
+  counted and logged; the next row that finds room is preceded by one
+  `system_audit_rows_dropped` row with the count, and a count still unreported at
+  shutdown is written then.
+- **Shutdown.** `DaemonServer::shutdown` writes the pending aggregate rows, closes
+  the queue, waits for every queued row to be written and then writes the aggregate
+  of any rows the full queue dropped, all inside one bound; if the bound passes, the
+  number of rows lost is logged. `accept_peers` calls it when it ends by
+  itself, and `dbflux-server daemon` calls it in its teardown after a signal,
+  once the connections and client sessions have stopped.
+
+## Deployment
+
+The daemon runs only under systemd, started by its two sockets, as the
+unprivileged `dbflux` user. Nothing an agent or the desktop can reach ever starts
+it, creates its sockets or replaces its binary. The files for this live in
+`packaging/systemd/` (units), `packaging/headless/` (examples) and
+`scripts/setup-headless-server.sh` (setup).
+
+### What the setup creates
+
+| Item | Value |
+|---|---|
+| Daemon user | `dbflux`, no login shell, state in `/var/lib/dbflux` (mode 0700): `dbflux.db` and `store.db` |
+| Agent group | `dbflux-agents`; each agent is its own user `dbflux-agent-<name>`, a member of it |
+| Operator | user `dbflux-operator` in group `dbflux-operator`; its uid is `operator_uid` in the configuration |
+| Socket directory | `/run/dbflux`, mode 0711, root:root, created by systemd |
+| Agent socket | `/run/dbflux/agent.sock`, mode 0660, owner `dbflux`, group `dbflux-agents` |
+| Operator socket | `/run/dbflux/operator.sock`, mode 0660, owner `dbflux`, group `dbflux-operator` |
+| Binaries | `/usr/lib/dbflux/dbflux-server` and `dbflux-agent`, root-owned |
+| Digest file | `/etc/dbflux/dbflux.sha256`, root-owned: the digests of both binaries |
+| Configuration | `/etc/dbflux/daemon.toml`, root:dbflux, mode 0640 |
+
+The daemon checks the owner, group and mode of both inherited sockets and refuses
+to start when they differ (see [Startup refusals](#startup-refusals)).
+`scripts/test_headless_packaging.py` fails when a unit and the daemon's constants
+disagree.
+
+### Install
+
+There are two ways to get the two binaries onto the server. Both end in the same
+script, run as root, and both are checked before anything is installed.
+
+**From a release (signed).** Each stable and rc release, and the nightly when its
+signing key is configured, publishes `dbflux-server-linux-x86_64`,
+`dbflux-server-linux-aarch64`, `dbflux-agent-linux-x86_64` and
+`dbflux-agent-linux-aarch64`, a `SHA256SUMS` file listing all four, and
+`SHA256SUMS.asc`, its detached GPG signature. The binaries are built on Ubuntu
+22.04 (glibc 2.35) like the desktop packages. The signature is made with a
+dedicated signing subkey; its public key is committed to the repository at
+`packaging/keys/dbflux-release-signing.asc` (see [Release](RELEASE.md) for the
+fingerprint and how the key is rotated or revoked).
+
+You need `gpg` and `gpgv` on the server (Debian and Ubuntu: `apt install gnupg
+gpgv`). Download the two binaries for your architecture, `SHA256SUMS` and
+`SHA256SUMS.asc` into one directory, take the setup script and the public key
+from a checkout of the same release tag, and check the key's fingerprint against
+the one in [Release](RELEASE.md) before you trust it:
+
+```bash
+gpg --show-keys --fingerprint packaging/keys/dbflux-release-signing.asc
+```
+
+Then, as root:
+
+```bash
+scripts/setup-headless-server.sh \
+  --server-binary ./dbflux-server-linux-x86_64 \
+  --agent-binary  ./dbflux-agent-linux-x86_64 \
+  --sha256sums ./SHA256SUMS \
+  --signing-key-fingerprint <fingerprint from the release page> \
+  --operator-key ./operator.pub --operator-from 203.0.113.7 \
+  --agent claude=./claude.pub --agent-from 198.51.100.0/24
+```
+
+The script copies `SHA256SUMS` and `SHA256SUMS.asc` to a private scratch
+directory, checks the signature with `gpgv` against the public key (converted
+into a throwaway keyring: your own GnuPG home is never touched), then runs
+`sha256sum --check --ignore-missing` on the two binaries against the signed file,
+and refuses on any failure: no signature, an invalid or wrong-key signature, a
+`SHA256SUMS` that was edited, a binary that was changed, or a binary the release
+does not list. `--signing-key-fingerprint` additionally requires the signature to
+come from that signing subkey (or its primary key); without it any key in the
+committed file is accepted. While the maintainer has not yet committed the
+public key the script refuses with a message saying where it belongs. Add
+`--verify-only` to check a download without root and without installing
+anything. The digests it takes from the signed file are the ones it writes to
+`/etc/dbflux/dbflux.sha256`.
+
+**Built from source (digest only).** Build the binaries yourself (see
+[Build](#build)), compute their digests on the machine that built them, and pass
+them:
+
+```bash
+sha256sum ./dbflux-server ./dbflux-agent
+scripts/setup-headless-server.sh \
+  --server-binary ./dbflux-server --server-sha256 <hex> \
+  --agent-binary  ./dbflux-agent  --agent-sha256  <hex> \
+  --operator-key ./operator.pub --operator-from 203.0.113.7 \
+  --agent claude=./claude.pub --agent-from 198.51.100.0/24
+```
+
+There is no signature on this path: the digest is the one you computed yourself.
+
+**What each check protects.** The signature proves that the maintainers' signing
+key vouched for `SHA256SUMS`, so a binary swapped on the download mirror, in
+transit or in a release asset by someone without the key cannot match it, and
+neither can a `SHA256SUMS` edited to fit. It does not protect against a
+compromised signing key (revoke it, see [Release](RELEASE.md)), against a public
+key you fetched from the same place as the artifacts and never compared, or
+against a bug in a correctly signed release. A digest you computed yourself only
+detects a change made after you computed it: it says nothing about where the
+binary came from. In both cases the digest is then written to the root-owned
+`/etc/dbflux/dbflux.sha256`, which the unit checks at every start (see
+[The units](#the-units)), so a binary replaced on the server later stops the
+daemon from starting.
+
+Running it again is safe: it never overwrites `daemon.toml` or a store, replaces a
+key file only when the key changed, and creates users, groups and directories only
+when they are missing. To add an agent, run it again with one more `--agent`; to
+update, run it again with the new release's binaries and `SHA256SUMS` (or digests), then
+`systemctl restart dbflux-server.service`. A running daemon reads its agents and
+trusted clients once, at start, so after a run that adds or changes an agent,
+restart the unit and unlock the store again; the script says so when a
+registration changed and stays quiet on an unchanged rerun. It does not remove an agent: delete the
+user and its `[[agents]]` entry by hand.
+
+An agent name is at most 19 lowercase letters, digits and hyphens, so that
+`dbflux-agent-NAME` stays within the 32-byte login limit of `useradd`. Each public
+key is also parsed with `ssh-keygen -l`, so a truncated key is refused before
+anything is installed (the script needs the OpenSSH client for this).
+
+A key needs a source: `--operator-key` without `--operator-from` and `--agent`
+without `--agent-from` are refused, because a key with no `from=` works from
+anywhere. A pattern that matches every address is refused the same way, with
+"not a plain address pattern": a bare `*`, a wildcard-only form such as `*.*`,
+a zero-length prefix such as `0.0.0.0/0` or `::/0`, and a list with no positive
+entry. Give the address or network the key is used from.
+
+One public key belongs to one account. The script refuses the same key material
+(the key itself, not its comment or options) for `--operator-key` and any
+`--agent`, for two agents, and for a key that is already installed for another
+account, because an agent host that held the operator's key could log in as the
+operator and approve its own executions. The script creates the operator and each agent as a system user with a
+root-owned home, so the account cannot rewrite its own forced command, and an
+unlocked account with no usable password (`*`), because sshd rejects a locked one
+even for a key. The script asks for the store passphrase on a terminal. Without
+one (`--skip-store-init`, or no terminal) and no store exists yet, it prints the
+exact command to run, and it does **not** enable the sockets: socket activation
+would start a daemon with no store to unlock at the first connection. It prints
+the `store init` command and the `systemctl enable --now` command to run after it,
+and running the script again once the store exists enables them. `--no-enable`
+leaves the sockets alone in every case.
+
+Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
+`daemon.toml`; the daemon refuses a configuration with no agent. When the user was
+deleted and created again, the entry keeps its client id and takes the new uid.
+The same id must also be a trusted client in the daemon's governance settings, or
+governance denies every call of the agent: the script registers it with
+`dbflux-server trust-client add` as the `dbflux` user (see [Trusted
+clients](#trusted-clients)). Once the sockets are enabled (which needs a store) the first connection starts the daemon, which starts with the store
+locked: unlock it from the desktop (see [Unlocking the store](#unlocking-the-store)).
+
+#### What the digest protects
+
+The digest file `/etc/dbflux/dbflux.sha256` is root-owned and the unit checks it
+before every start (`ExecStartPre=`), so a binary in `/usr/lib/dbflux` that was
+replaced or truncated after the install keeps the daemon from starting. That is
+all it protects:
+
+- It protects against **tampering after install**: a process or user that can
+  write the binary but not the root-owned digest file.
+- It does **not** vouch for where the binary came from. For a release, the GPG
+  signature on `SHA256SUMS` does that before the digest is written (see
+  [Install](#install)); for a binary you built, the digest is only the one you
+  computed, so compute it on the machine that built it.
+- It does **not** protect against root, who can replace the binary and the digest
+  file together, or against a compromised build.
+
+### Trusted clients
+
+The daemon derives an agent's client id from its uid, and governance then admits
+only a client id that is a trusted client in `dbflux.db`. The desktop adds one in
+Settings → MCP → Clients; a host with no desktop uses `trust-client`, which writes
+the same row and records it in the audit log as a `config_create`,
+`config_update` or `config_delete` event on object type `trusted_client`.
+
+```bash
+runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
+    /usr/lib/dbflux/dbflux-server trust-client add claude --name "Claude agent"
+runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
+    /usr/lib/dbflux/dbflux-server trust-client list
+runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
+    /usr/lib/dbflux/dbflux-server trust-client remove claude
+```
+
+`add` takes the client id, which is the `client_id` of the agent's `[[agents]]`
+entry, and `--name` (default: the id). It is safe to run again: an id that is
+already registered with that name changes nothing and writes no audit row, and a
+different `--name` renames it. `list` prints `client-id<TAB>active|inactive<TAB>name`
+per line. `remove` exits 2 when the id is not registered. A client id with
+whitespace or control characters is refused before anything is written.
+
+Registering the id only makes it a trusted client. What it may do on a connection
+is that connection's governance binding, as on the desktop.
+
+Run it as the `dbflux` user with `XDG_DATA_HOME=/var/lib`, the value the unit
+sets, so it opens the daemon's own database; it prints that path. It refuses to run
+as root, which would leave a root-owned `dbflux.db` the daemon could not open.
+
+It can run while the daemon is up: SQLite in WAL mode lets the two processes
+share the file, and a write waits up to five seconds for the other's. What the
+daemon does not do is notice the change. It reads its trusted clients when it
+starts, so a client added or removed while it runs takes effect at its next start:
+`systemctl restart dbflux-server.service`, then unlock the store again. A change
+whose audit row cannot be written is undone and reported as an error.
+
+### The units
+
+`dbflux-server-agent.socket` and `dbflux-server-operator.socket` are two units
+because a socket unit gives every `ListenStream=` the same user, group and mode,
+and the two sockets have different groups. Both name `dbflux-server.service` and
+the descriptor names `agent` and `operator` the daemon tells them apart by.
+`dbflux-server.service` runs the daemon as `dbflux` with:
+
+- `ExecStartPre=` checking `/etc/dbflux/dbflux.sha256`: the unit does not start
+  when a binary no longer hashes to the value in the root-owned file. The command
+  has no `-` prefix, so its failure stops the unit;
+- `TimeoutStopSec=90s`: the daemon's teardown is bounded stage by stage (four
+  stages of up to 10 s and an audit drain of up to 15 s, 55 s in all, plus a
+  refusal-row write of up to 6 s), and systemd must not kill it halfway through
+  writing its audit trail;
+- `LimitMEMLOCK=16M`: the daemon locks the pages that hold the store's key in
+  memory (see [Swap and locked memory](#swap-and-locked-memory)), and with no
+  capability the limit is its whole budget;
+- `LimitCORE=0`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=`,
+  `ProtectSystem=strict` with `StateDirectory=` as the only writable place,
+  `PrivateTmp=`, `ProtectHome=`, `PrivateDevices=`, `MemoryDenyWriteExecute=yes`,
+  a system-call allowlist and the kernel-protection set;
+- `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`: unix for the sockets, inet
+  for the databases it reaches.
+
+Two things are absent on purpose. The unit has no `PrivateUsers=`, which would
+remap the uids `SO_PEERCRED` reports and break the uid-to-client-id mapping, and
+no `InaccessiblePaths=`: the embedded engines run in a separate worker, never in
+this unit. Every directive carries a comment naming the security-design row it
+enforces. `systemd-analyze security --offline=true` rates the unit 1.4 (OK).
+
+On NixOS and with the Nix package, `nix build .#dbflux-server` also installs the
+units under `lib/systemd/system` and the examples under `share/dbflux`. The units
+there point into the store, and the digest file is generated from the binary in
+the same output, after the build's own fixup (reference removal, stripping, rpath
+shrinking), so the check holds for the store's immutable, root-owned copy.
+`sha256sum --check --strict result/share/dbflux/dbflux.sha256` verifies it.
+The agent forwarder is the separate `dbflux-agent` package.
+
+### Unlock with a physical TPM (optional)
+
+A VPS skips this: every VPS, one with a vTPM included, starts locked and is
+unlocked from the desktop. On a machine whose TPM you control physically, seal the
+passphrase and install the drop-in:
+
+```bash
+systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 \
+    --name=dbflux-store.passphrase - /etc/dbflux/dbflux-store.passphrase.cred
+install -D -m 0644 packaging/systemd/physical-tpm.conf.example \
+    /etc/systemd/system/dbflux-server.service.d/physical-tpm.conf
+systemctl daemon-reload
+```
+
+`--tpm2-pcrs=7` binds the credential to the Secure Boot state: without a PCR
+policy the TPM unseals it on any boot state, so a replaced kernel or boot chain
+could still read the passphrase. Then add `auto_unlock = "physical-tpm"` to
+`daemon.toml` as a top-level key, before the first `[[agents]]` table (at the end
+of the file it would belong to the last agent, and the daemon would refuse to
+start), and restart the unit. The
+drop-in uses `LoadCredentialEncrypted=` only; the default unit carries no
+credential, and a credential without the declaration stops the daemon.
+
+### SSH keys
+
+Both templates are in `packaging/headless/`. Every key is `restrict` with no pty
+and no forwarding, is limited to a source with `from=`, and runs one forced command
+by absolute path. An agent's key runs `dbflux-agent`, which carries no client id:
+the daemon derives it from the agent user's uid.
+
+The operator's key runs the same forwarder against the operator socket, which is
+what `--socket` is for. The unlock passphrase passes through that process, so the
+forwarder marks itself non-dumpable (`PR_SET_DUMPABLE=0`) and sets the core-file
+limit to zero before it connects, and exits 1 if the kernel refuses either:
+
+```text
+restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,from="203.0.113.7",command="/usr/lib/dbflux/dbflux-agent --socket /run/dbflux/operator.sock" ssh-ed25519 AAAA...
+```
+
+The desktop's machine link has no code in this version, so this is the command it
+will be given: the forwarder checks, before it writes a byte, that the socket sits
+in a root-owned directory and that the peer's kernel uid is the socket's owner,
+which is the daemon. When the link ships with its own bridge command, this line is
+the one to change, and nothing else in the deployment.
+
+Set `PasswordAuthentication no` for these users in `sshd_config`, or in a `Match
+User dbflux-agent-*,dbflux-operator` block. A hardware-backed key (`sk-ssh-ed25519`)
+suits the operator, because the link keeps one connection open for the session.
+
+### Checks
+
+```bash
+systemctl status dbflux-server-agent.socket dbflux-server-operator.socket
+stat -c '%a %U:%G %n' /run/dbflux /run/dbflux/*.sock
+systemd-analyze security dbflux-server.service
+```
+
+The `stat` line should read `711 root:root /run/dbflux`, `660 dbflux:dbflux-agents`
+for the agent socket and `660 dbflux:dbflux-operator` for the operator socket.
+
+## Linking a machine from the desktop
+
+The desktop reaches a daemon's operator socket over SSH. The `dbflux_machine_link`
+crate is the core of that link: the machine records, the pinned host key, the `ssh`
+bridge and one supervised connection per machine. It has no window code; the
+sidebar section and dialogs described in "In the sidebar" below sit on top of it, and
+"Querying through a link" describes the connections a machine's profiles become.
+Copying a connection to a machine, unlocking its secrets and its approvals are not in
+the desktop yet.
+
+### In the sidebar
+
+Once a machine is linked, the Connections tree shows your local connections under a
+**This computer** group and each machine as a row below it, with the state its link
+reports. **Link a machine**, the link button in the sidebar header or the add menu, opens the wizard:
+
+1. **Machine**: name, host, port, user, an optional identity file and the operator
+   socket (`/run/dbflux/operator.sock` by default). A field the core refuses is
+   marked with the core's own message. There is no jump host, and no field to edit
+   a machine later: to change one, unlink it and link it again.
+2. **Host key**: DBFlux asks the server for its `ssh-ed25519` key without
+   credentials and shows the fingerprint. Read the fingerprint on the server's
+   console (`ssh-keygen -lf` on its host key file), type it into the field and
+   choose **Pin host key and link**. A fingerprint that differs, or is not a
+   `SHA256:` fingerprint, writes nothing and the key is asked for again.
+
+Nothing is stored until the pin is: the record is saved in the same step as the pin
+and its keyring copy, so Back, Cancel, Esc, a failed scan and a wrong fingerprint
+leave nothing behind. A machine whose record exists without a pin (one linked by an
+earlier build) shows as *not enrolled*, with **Enroll** to open the host key step.
+
+Every enrolled machine connects when the app starts, and each row shows what its
+link reports. A row that has something to say or a button to offer carries a block
+under it; the same actions are in the row's menu (right click, the **⋯** button
+or `m`), which is how the keyboard reaches them, and Enter runs the action the state
+asks for:
+
+| Row | Link state | Offers |
+|---|---|---|
+| not enrolled | no pin | Enroll, Unlink |
+| connecting, attempt N | connecting | menu: Disconnect, Unlink |
+| connected, `vX.Y.Z` | connected | menu: Disconnect, Unlink |
+| disconnected | link closed | Connect, Unlink |
+| unreachable | unreachable, with the reason and `attempt N · retry in S s` | Unlink; menu: Connect (restarts the backoff) |
+| host key changed | pin mismatch, host key refused | Details, Unlink |
+| no ed25519 key | the server offers no Ed25519 host key | Unlink |
+| keyring locked | the OS keyring is unavailable | Check again, Unlink |
+| pin altered | pin file and keyring copy disagree | Details, Unlink |
+| pin file unsafe | the pin file is not private, unreadable, malformed or disagrees with the record | Check again, Unlink |
+
+Red states (unreachable, host key changed, pin altered, pin file unsafe) mean the
+link failed or the key or the pin may be hostile; amber states (not enrolled, no
+ed25519 key, keyring locked) mean the machine waits for something you can do. The
+unreachable countdown follows the scheduled retry. **Details** opens a
+dialog with no retry and no override: the link stays stopped until the machine is
+unlinked. There is no retry button on an unreachable machine because the retry is
+already scheduled.
+
+**Unlink machine…** asks first. It removes the record, the pinned host key and its
+keyring copy; the connections, secrets and audit on the machine are not touched.
+If the pin file or the record cannot be removed the machine stays linked and the
+dialog shows the error and offers **Try again**. Linking the machine again is a new
+enrollment, which is also how a changed server key is accepted.
+
+### Querying through a link
+
+When a machine's link connects, DBFlux asks it for its profiles (`list_profiles`)
+and lists them under the machine's row, with the driver's logo and the environment
+tag of each. They are the machine's connections, not copies: they are opened,
+refreshed and closed from the desktop, and edited, moved and deleted on the machine,
+so their menu offers only **Connect**, **Disconnect** and **Refresh**. The list is
+read again each time the link reconnects, and a profile exists on the desktop only
+while the machine lists it: it is never saved, and its id on the desktop is derived
+from the machine and the machine's own id together, so it cannot collide with a local
+connection or another machine's. A machine that cannot list its profiles keeps its
+version and its green dot, and a block under its row shows what it answered
+(`list_profiles failed: …`) with **Check again**, which asks once more; nothing
+retries by itself.
+
+**A remote connection has everything a local one of the same driver has.** The
+machine tunnels the driver protocol (§ The driver tunnel), so the desktop's
+connection to a remote profile is the driver protocol's own client over the link,
+for every driver the machine has: the connections tree opens as a local one does
+(databases, tables and views with their columns, indexes and foreign keys, types
+and routines, collections, keys, buckets and other root sections), and the data
+grid, the document and key editors and the object browsers read, edit and run
+actions through the machine. Nothing runs on this computer. What a profile's driver
+is and can do comes from `driver_metadata` in its summary; a machine that sends none
+falls back to the driver this desktop has registered under the same id, and a
+profile with neither says that the machine did not describe the driver when you
+connect. Dashboards, instance metrics, bulk import and the other features the
+driver protocol has no request for are not offered on a remote connection.
+
+A query tab bound to such a connection says where it runs without taking any room
+above the editor: the machine is a muted segment at the end of the connection chip
+in the context bar (`shop-prod PROD | vps-agents`), and the status bar's connection
+chip carries the same segment. Hovering the segment, or focusing the chip with the
+keyboard, shows "Runs on <machine>. Queries, schema and results travel over SSH from
+<machine>. Nothing runs on this computer." The segment stays muted while the link is
+healthy, turns red with "unreachable" when the machine cannot be reached, and amber
+with "locked" when the machine waits for the keyring to be unlocked, the colours the
+machine's row has in the sidebar. A screen reader announces the chip as one control
+named by the connection, its environment and the machine ("shop-prod, Production, on
+vps-agents"). The machine applies the profile's own rules, read-only and environment
+included, and the desktop does not apply its own environment rules a second time.
+
+**Confirmations.** Everything the machine would refuse until the operator confirms it
+is answered with a challenge: a dangerous statement, an environment that asks for a
+typed confirmation, and every write that can change data (a row or document edit, a
+key write, a bucket action). The desktop shows one dialog for all of them, the
+dangerous-statement dialog with the machine's reasons and a line saying where the
+phrase is checked ("Confirmed on <machine>…"); typing the profile's name sends the
+same request again with the machine's token, and declining sends nothing. The machine
+checks everything again; a wrong or expired confirmation runs nothing and a refused
+one asks again. A request the machine refuses outright, such as one on a read-only
+profile, or one that needs an approval, shows the machine's own message; approvals
+are decided in the approvals document (§ Approvals from a machine).
+
+**Results.** They arrive a page at a time. The desktop fetches the pages it needs
+(`fetch_page`) up to the row limit the editor asks for, and scrolling to the end of a
+limited result loads the next rows, with the footer naming the range and the machine
+("Loading rows 501–1,000 from vps-agents…"). The machine keeps at most 10,000 rows
+(or 8 MiB) of one result: a result cut there says so in its footer ("Stopped at
+10,000 rows on vps-agents — refine the query to see the rest"; the byte wording is
+shown only when the machine's `truncated_by` is `bytes`, and a cut the database made
+below the caps reads as a row stop at the rows kept), and a result the
+machine had no room to keep past its first page says why ("Only the first 500 rows
+are available — vps-agents could not keep more pages (memory budget)…"). The protocol
+has no ping, so the latency shown beside a connection is a database listing. A server
+older than the `driver_tunnel`, `result_paging` and `typed_confirmation` capabilities
+has to be updated first.
+
+### Copying a connection to a machine
+
+**Copy to machine…** in a local connection's menu (shown once a machine is linked)
+opens a dialog with the machines as destinations, each in the state its link
+reports (connected with its version, connecting, unreachable with the retry
+countdown, host key changed, keyring locked, not enrolled, disconnected) and the
+action that fixes it (**Unlock…**, **Check again**, **Enroll…**, **Connect**). A
+machine can be picked when it is connected and takes copies; one whose store is
+locked can be picked too, but the dialog then says the copy is refused until the
+store is unlocked and offers **Unlock**. A server that does not advertise
+`copy_profile`, or has no store, cannot be picked.
+
+The preview is computed on this computer from the connection and what it references.
+**What travels** lists the connection, its TLS mode (a mode that does not verify the
+server warns, because the machine refuses it when it connects), the password, a saved
+SSH tunnel and a saved proxy (sent inline with `copy_inline_access`, their passwords
+as the `ssh_secret` and `proxy_secret` entries of the store), one row per SSH key or
+TLS file the connection names by path (its content goes into the store; see
+[Copying the files a connection names by path](#copying-the-files-a-connection-names-by-path))
+and the bastion's host key as this computer recorded it. **What stays** lists hooks and Lua scripts: a copy
+never carries them. A connection that reads an environment variable, a dotenv file,
+a file, a secret or parameter provider, an auth profile, managed access or an SSH
+config alias, or whose host is this computer's loopback without a tunnel, is blocked,
+and each refusal names the field and where it reads from; **Open connection settings**
+fixes it. The name on the machine can differ from the local one; the local connection
+is never renamed or moved.
+
+What only the machine can know comes back as its answer: `secrets_locked` (the dialog
+offers **Unlock**), `driver_unavailable` (the machine's own message says which drivers
+it serves), `audit_unavailable` (the machine undid the copy; nothing was copied) and a
+`warning` on a copy whose store directory could not be synced (shown as a warning
+toast). A copy that succeeds reloads the machine's profiles.
+
+### Unlocking a machine's store
+
+A machine starts with its store locked after every restart. Its row shows **locked**
+with how long ago it restarted and how many connections wait; **Unlock** in its
+block, or **Unlock secrets…** in its menu, opens the passphrase prompt. Every number
+on the prompt comes from the machine: a wrong passphrase reports the `attempts_left`
+of the `unlock_refused` reply, a throttle counts the button down from
+`retry_after_ms`, and the desktop counts nothing itself. A right passphrase the
+machine could not audit is refused with `audit_unavailable` and nothing is applied.
+The prompt follows the store's pushed status: a store unlocked elsewhere closes it,
+and a machine with no store says how to create one (`dbflux-server store init`) and
+turns into the unlock prompt when the store appears. The passphrase field is a secret
+input, hidden from UI automation.
+
+### Removing a connection and replacing its secrets
+
+A connection of a machine has **Replace secret…** and **Remove from machine…** in its
+row menu, connected or not, when the machine advertises `profile_admin`. Both open a
+dialog that first asks the machine what the operation touches (`profile_impact`).
+
+**Remove from machine…** lists what is removed on the machine (the connection, its
+stored secrets, the inline tunnel only it uses), what is not touched (the database,
+other connections, any copy on this computer, audit rows already written) and what it
+affects: pending approvals (they refuse the removal, and the refusal lists them with
+**Open approvals**), the agents bound by policy (their next call is refused; the policy
+is not edited), the audit row, and that it cannot be undone from here. A production
+connection also asks for its name: the button stays off until what is typed is exactly
+the name, and the machine checks it again. The request keeps running if the dialog is
+closed; the row is dimmed with "removing" until the machine answers, the result is a
+notification, and the row leaves the tree when the machine confirms. Every other
+connection of the machine's list reloads when any desktop removes one.
+
+**Replace secret…** lists the five kinds with what each belongs to and whether the
+machine stores it, never a value, and offers the ones the connection carries. The value
+is typed once in a secret input (key and certificate content in multi-line ones). Its
+shape is checked on this computer with the machine's own rules before anything is sent.
+The inputs are cleared the moment the request is sent, so a refused replacement
+(`secrets_locked`, `audit_unavailable`, an unreachable machine) keeps nothing of the
+value and the operator enters it again. Open sessions on the connection are closed,
+agents' included, and the next connection uses the new value.
+
+### Approvals from a machine
+
+The MCP approvals document merges this computer's pending calls with those of every
+linked machine, oldest first, each row tagged with where it waits. A machine reports
+its list when its link connects and pushes each approval and each decision after that
+(`push_events`), so the list is live and a follower that fell behind reads it again.
+Chips under the count narrow it to one source (also in the pane actions menu); a
+machine out of reach says so on its chip and keeps its last known rows, with
+**Approve** and **Reject** off until the link is back. Selecting a machine's call
+reads `get_pending_approval`: the client, the machine and its link, the connection
+and environment, the rule that queued the call, the rows it would touch as the machine
+estimated them read-only, the database user it runs as, the transaction, the plan with
+secrets redacted by the machine, and a sample of the affected rows. **Approve** sends
+`approve_execution` and **Reject** sends `reject_execution` with the typed reason; the
+agent's call runs once when it retries. A decision the machine could not audit stays on
+screen with the explanation and is not sent twice; a call someone else decided first
+(`pending_not_found`) says so and leaves the list. Once a machine is linked the view
+has no refresh button: nothing polls.
+
+### Machine records
+
+A linked machine is stored in `dbflux.db` (`cfg_linked_machines`) with a display
+name, the SSH destination (user, host and port), an optional identity file, the path
+of the operator socket on the server (`/run/dbflux/operator.sock` by default) and
+the fingerprint the user confirmed. A record holds no key and no secret. Every field
+that reaches the `ssh` command line is validated when it is saved and again when it
+is read: a host or user that `ssh` could read as an option, and a socket path with
+anything but letters, digits, `/`, `.`, `-` and `_`, are refused. An identity file
+must be an absolute path without `%`, `$`, quotes, a backslash, `#` or control
+characters, because OpenSSH expands or interprets them (`%d`, `${HOME}`) and the
+file it opens could differ from the one the record names; a space is fine.
+
+### Enrolling the host key
+
+A machine cannot connect until its host key is pinned, and nothing pins a key
+except the enrollment flow:
+
+1. The desktop fetches the server's `ssh-ed25519` host key with `ssh-keyscan`,
+   which sends no credentials, and shows its fingerprint. Nothing is written.
+2. Compare that fingerprint with the one `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
+   prints on the server, read from the hoster's console or another channel you
+   already trust. Do not read it over an SSH session to that server: it is not
+   pinned yet, so it proves nothing.
+3. Confirm by giving the fingerprint back. Only then is the pin written. A
+   fingerprint that differs from the one shown, and one that is not a `SHA256:`
+   fingerprint, write nothing. So does a machine edited before the confirmation
+   starts; an edit that lands while the pin is being written is not detected, and
+   a changed host then fails the next connection as a pin mismatch, which is
+   fixed by unlinking and enrolling again.
+
+There is no trust on first use: connecting never records a key, and a refusal never
+edits the pin. Only `ssh-ed25519` host keys are accepted.
+
+### Where the pin lives
+
+The pin is an OpenSSH `known_hosts` file with exactly one line, in a private
+directory of the desktop's data directory: mode `0600` in a `0700` directory, owned
+by the user, a regular file and never a symlink. `ssh` reads it through
+`UserKnownHostsFile`. A second copy lives in the desktop's OS keyring: the SHA-256 of
+the file. Before every connection attempt the desktop checks the file's type, mode
+and owner, that its digest equals the keyring copy, and that its key has the
+fingerprint recorded for the machine. A missing keyring entry, an unavailable
+keyring, a digest that differs and a file that does not match the record all refuse
+the connection and show the machine as *pin mismatch*. An attacker who can rewrite
+both the file and the keyring entry is not stopped; this protects against a process
+that can write only the file. The directories above the pin directory must not be
+writable by group or others (a sticky directory such as `/tmp` is accepted), and the
+pin directory's own path is held to the same character rules as an identity file,
+checked when the desktop is set up. On Windows the mode and owner check does not
+apply.
+
+`ssh` does not read the stored file. Once every check passes, the desktop writes
+exactly the bytes it verified to a new `0600` file in a new `0700` directory inside
+the pin directory and gives `ssh` that path, removing it when the attempt ends. A
+process that swaps the stored file between the check and the moment `ssh` opens it
+changes nothing `ssh` sees. Both paths reach `ssh` quoted
+(`-o 'UserKnownHostsFile="…"'`), which keeps a directory with a space, as on macOS,
+one file instead of the whitespace-separated list OpenSSH would split it into.
+
+Only `ssh-ed25519` is accepted. A server whose `sshd` offers no Ed25519 host key
+makes `ssh` fail with "no matching host key type found"; the machine then shows as
+*pin mismatch* with a message to enable an Ed25519 `HostKey` and enroll again,
+rather than retrying forever as unreachable.
+
+Unlinking removes the pin file, then the record, then the keyring copy. If the
+keyring refuses the last step the machine is still gone and the failure is logged;
+the leftover is a digest under the old machine's id that nothing reuses.
+
+A server key that changes is a hard stop: the link does not retry. To accept a new
+key, unlink the machine and enroll it again after comparing the new fingerprint.
+Enrollment never replaces an existing pin.
+
+### The ssh command
+
+The bridge runs `ssh -F /dev/null -T` and sets every option explicitly, so nothing
+in the user's SSH configuration file changes it. The environment is cleared down
+to a short allowlist, and what remains still matters: `PATH` selects the `ssh`
+executable, and `HOME` and `SSH_AUTH_SOCK` decide which identities and agent it
+can use:
+
+```
+BatchMode=yes  StrictHostKeyChecking=yes  UserKnownHostsFile=<the pin file>
+GlobalKnownHostsFile=/dev/null  KnownHostsCommand=none  HostKeyAlgorithms=ssh-ed25519
+UpdateHostKeys=no  CheckHostIP=no  VerifyHostKeyDNS=no  HashKnownHosts=no
+ControlMaster=no  ControlPath=none  ProxyCommand=none  ProxyJump=none
+ForwardAgent=no  ForwardX11=no  ClearAllForwardings=yes  PermitLocalCommand=no
+PasswordAuthentication=no  KbdInteractiveAuthentication=no  RequestTTY=no
+ServerAliveInterval=15  ServerAliveCountMax=3  ConnectTimeout=10  LogLevel=ERROR
+HostName, Port and User from the machine record
+```
+
+`ssh` runs with a cleared environment: only `PATH`, `HOME`, `USER`, `LOGNAME`,
+`SSH_AUTH_SOCK` and `XDG_RUNTIME_DIR` pass, so an agent (and a FIDO2 key in it)
+works and an `SSH_ASKPASS` or `LD_PRELOAD` does not. There are no jump hosts:
+OpenSSH applies command-line options to the destination only, never to a jump host,
+so a hop could not be held to the pin. The remote command is
+`dbflux-agent --socket <socket path>`. The server's `authorized_keys` forced command
+decides what runs, whatever the client sends, and for the operator's key it must be
+`dbflux-agent --socket /run/dbflux/operator.sock`.
+
+### One connection, with backoff
+
+Each machine has one long-lived connection. It carries the operator protocol over
+the `ssh` process's stdio: a `hello` naming protocol version 2, then every request
+with the session nonce the server issued and the next number of a sequence that
+starts at 1. A server that speaks another version is refused, not negotiated with;
+frames are capped at 16 MiB and a reply nobody asked for ends the connection. The
+connection never re-authenticates on idle: the desktop sends a cheap read
+(`list_pending_approvals`) every 5 minutes, a third of the daemon's default 15-minute
+idle timeout, and drops a connection that does not answer it within 30 seconds. While
+another request is waiting the 30 seconds are not enforced, because the probe may be
+answered after it; the probe then waits until it is answered, its own request timeout
+passes, or the connection ends. The interval must stay below the daemon's
+`idle_timeout_seconds`. A daemon with a shorter timeout needs `MachineLinks` built with
+`LinkConfig::for_daemon_idle_timeout`. `MachineLinks::production` uses the 5-minute
+default, and the desktop uses it.
+Once a request has been sent, a reply that does not arrive within 5 minutes fails it
+with a timeout while the connection stays open; time spent waiting to send the
+request is not part of those 5 minutes. The server is not told to cancel it, so it may still run, and
+its late reply is discarded: before retrying a write, check whether it took effect.
+
+The state the UI subscribes to is one of:
+
+| State | Meaning |
+|---|---|
+| connecting | Dialing; the attempt number counts tries since the last healthy connection. |
+| connected | Handshake done; the server version and capabilities are known. |
+| unreachable | Not reachable, with the reason (`ssh` failed with its output, the handshake failed, a connection was lost) and when the next attempt starts. |
+| pin mismatch | The pin cannot be trusted or `ssh` refused the server's key. No retry. |
+
+The retry delay doubles from 1 s to 60 s. A connection that lasted 30 s starts the
+schedule over. Text from the server or from `ssh` shown in a state is reduced to
+printable ASCII and truncated.

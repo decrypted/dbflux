@@ -2,9 +2,12 @@ use crate::app::{AppStateChanged, AppStateEntity};
 use crate::ui::document::{TabManager, TabManagerEvent};
 use crate::ui::icons::AppIcon;
 use dbflux_components::composites::StatusChip;
-use dbflux_components::primitives::{Icon, Status, StatusIndicator, Text};
+use dbflux_components::primitives::{
+    EnvTag, Icon, Status, StatusIndicator, Text, environment_tone_badge,
+};
 use dbflux_components::tokens::ShellMetrics;
 use dbflux_core::{TaskKind, TaskManager, TaskSnapshot, TaskStatus};
+use dbflux_ui_base::connection_context::{is_production, machine_segment, production_ring};
 use dbflux_ui_document::StatusSegment;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -22,6 +25,9 @@ pub struct StatusBar {
     tab_manager: Entity<TabManager>,
     /// 100 ms notify loop that keeps the elapsed time of running tasks live.
     _timer: Option<Task<()>>,
+    /// Redraws the connection chip when the link of the machine the active
+    /// connection runs on changes state.
+    machine_watch: Option<(String, Task<()>)>,
 }
 
 impl EventEmitter<ToggleTasksPanel> for StatusBar {}
@@ -54,7 +60,8 @@ impl StatusBar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.subscribe(&app_state, |_this, _, _: &AppStateChanged, cx| {
+        cx.subscribe(&app_state, |this, _, _: &AppStateChanged, cx| {
+            this.sync_machine_watch(cx);
             cx.notify();
         })
         .detach();
@@ -72,11 +79,46 @@ impl StatusBar {
             Self::timer_loop(this, cx).await;
         });
 
-        Self {
+        let mut status_bar = Self {
             app_state,
             tab_manager,
             _timer: Some(timer),
+            machine_watch: None,
+        };
+        status_bar.sync_machine_watch(cx);
+        status_bar
+    }
+
+    /// Follows the link of the machine the active connection runs on, so a
+    /// failing link is visible on the chip without any other event.
+    fn sync_machine_watch(&mut self, cx: &mut Context<Self>) {
+        let machine_id = self
+            .app_state
+            .read(cx)
+            .active_connection()
+            .and_then(|connection| connection.profile.runtime.origin.as_ref())
+            .map(|origin| origin.machine_id.clone());
+
+        if self.machine_watch.as_ref().map(|(id, _)| id) == machine_id.as_ref() {
+            return;
         }
+        self.machine_watch = None;
+
+        let Some(machine_id) = machine_id else {
+            return;
+        };
+        let Some(mut watch) = self.app_state.read(cx).watch_machine_health(&machine_id) else {
+            return;
+        };
+
+        let task = cx.spawn(async move |this, cx| {
+            while watch.changed().await {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
+        self.machine_watch = Some((machine_id, task));
     }
 
     async fn timer_loop(this: WeakEntity<Self>, cx: &mut AsyncApp) {
@@ -243,7 +285,13 @@ impl StatusBar {
         StatusChip::new(id).clickable(clickable).build(cx)
     }
 
+    /// Calls waiting for a person: this computer's MCP ones and those the
+    /// linked machines hold.
     fn pending_approvals_count(&self, cx: &App) -> usize {
+        self.local_pending_approvals_count(cx) + self.app_state.read(cx).machine_approvals.count()
+    }
+
+    fn local_pending_approvals_count(&self, cx: &App) -> usize {
         #[cfg(feature = "mcp")]
         {
             match self.app_state.read(cx).cached_mcp_pending_executions() {
@@ -278,7 +326,18 @@ impl StatusBar {
 
         let metadata = connection.connection.metadata();
         let icon = AppIcon::for_driver(metadata.icon, metadata.category);
-        let accent = Self::connection_accent(connection.profile.environment(), theme);
+        let environment = connection
+            .profile
+            .environment_ref()
+            .and_then(|reference| app_state.environment_catalog().definition(reference));
+        let accent = Self::connection_accent(environment, theme);
+
+        let origin = connection.profile.runtime.origin.clone();
+        let production = environment.is_some_and(is_production);
+        let health = origin
+            .as_ref()
+            .map(|origin| app_state.machine_health(&origin.machine_id))
+            .unwrap_or_default();
 
         StatusChip::new("status-bar-connection")
             .tone(accent)
@@ -290,19 +349,27 @@ impl StatusBar {
                     .color(accent),
             )
             .child(connection.profile.name.clone())
+            .when_some(environment, |chip, definition| {
+                chip.child(EnvTag::for_definition(definition))
+            })
+            .when_some(origin, |chip, origin| {
+                chip.child(machine_segment(&origin.machine_name, health))
+            })
+            .when(production, |chip| {
+                chip.child(production_ring("status-bar-production-ring", cx))
+            })
             .into_any_element()
     }
 
-    /// Color of the connection chip: danger for a production connection,
-    /// success otherwise.
+    /// Color of the connection chip: the text color of the environment's
+    /// tone, success for a connection without an environment.
     fn connection_accent(
-        environment: Option<dbflux_core::ConnectionEnvironment>,
+        environment: Option<&dbflux_core::EnvironmentDefinition>,
         theme: &gpui_component::Theme,
     ) -> Hsla {
-        if environment == Some(dbflux_core::ConnectionEnvironment::Production) {
-            theme.danger
-        } else {
-            theme.success
+        match environment {
+            Some(definition) => environment_tone_badge(definition.tone).text_color(theme),
+            None => theme.success,
         }
     }
 
@@ -649,27 +716,55 @@ mod tests {
     }
 
     #[test]
-    fn connection_chip_turns_danger_only_for_production() {
-        let theme = gpui_component::Theme::default();
+    fn connection_chip_takes_the_tone_of_its_environment() {
+        use dbflux_core::{EnvironmentCatalog, EnvironmentDefinition, EnvironmentRef};
+        use dbflux_core::{EnvironmentRule, EnvironmentTone};
 
+        let theme = gpui_component::Theme::default();
+        let catalog = EnvironmentCatalog::default();
+        let built_in = |environment| {
+            catalog
+                .definition(EnvironmentRef::BuiltIn(environment))
+                .expect("built-in")
+        };
+
+        assert_eq!(StatusBar::connection_accent(None, &theme), theme.success);
         assert_eq!(
             StatusBar::connection_accent(
-                Some(dbflux_core::ConnectionEnvironment::Production),
+                Some(built_in(dbflux_core::ConnectionEnvironment::Production)),
                 &theme
             ),
             theme.danger
         );
+        assert_eq!(
+            StatusBar::connection_accent(
+                Some(built_in(dbflux_core::ConnectionEnvironment::Staging)),
+                &theme
+            ),
+            theme.warning
+        );
+        assert_eq!(
+            StatusBar::connection_accent(
+                Some(built_in(dbflux_core::ConnectionEnvironment::Development)),
+                &theme
+            ),
+            theme.info
+        );
 
-        for environment in [
-            None,
-            Some(dbflux_core::ConnectionEnvironment::Staging),
-            Some(dbflux_core::ConnectionEnvironment::Development),
-        ] {
-            assert_eq!(
-                StatusBar::connection_accent(environment, &theme),
-                theme.success
-            );
-        }
+        let custom = |tone| EnvironmentDefinition {
+            reference: EnvironmentRef::Custom(uuid::Uuid::nil()),
+            name: Some("qa".into()),
+            tone,
+            rule: EnvironmentRule::None,
+        };
+        assert_eq!(
+            StatusBar::connection_accent(Some(&custom(EnvironmentTone::Success)), &theme),
+            theme.success
+        );
+        assert_eq!(
+            StatusBar::connection_accent(Some(&custom(EnvironmentTone::Neutral)), &theme),
+            theme.muted_foreground
+        );
     }
 
     #[test]
@@ -736,6 +831,18 @@ mod tests {
     fn status_bar_window(
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::Entity<AppStateEntity>, &mut gpui::VisualTestContext) {
+        let (app_state, _, window) = status_bar_with_view(cx);
+
+        (app_state, window)
+    }
+
+    fn status_bar_with_view(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<AppStateEntity>,
+        gpui::Entity<StatusBar>,
+        &mut gpui::VisualTestContext,
+    ) {
         use gpui::AppContext as _;
 
         cx.update(dbflux_components::theme::init);
@@ -748,7 +855,7 @@ mod tests {
                 .expect("test app state")
             })
         });
-        let (_, window) = cx.add_window_view({
+        let (status_bar, window) = cx.add_window_view({
             let app_state = app_state.clone();
             move |window, cx| {
                 let tab_manager = cx.new(|_| TabManager::new());
@@ -756,7 +863,199 @@ mod tests {
             }
         });
 
-        (app_state, window)
+        (app_state, status_bar, window)
+    }
+
+    fn publish_machine_calls(
+        app_state: &gpui::Entity<AppStateEntity>,
+        window: &mut gpui::VisualTestContext,
+        machine_id: &str,
+        ids: &[&str],
+    ) {
+        let approvals = ids
+            .iter()
+            .map(|id| dbflux_ui_base::machine_approvals::MachineApproval {
+                machine_id: machine_id.to_string(),
+                machine_name: "vps-agents".to_string(),
+                pending_id: (*id).to_string(),
+                tool_id: "delete_records".to_string(),
+                actor_id: "claude".to_string(),
+                connection: "shop-eu".to_string(),
+                classification: "Destructive".to_string(),
+                created_at_epoch_ms: 1_700_000_000_000,
+                stale: false,
+            })
+            .collect();
+        app_state.update(window, |state, cx| {
+            state.publish_machine_approvals(machine_id, "vps-agents", false, approvals, cx)
+        });
+        window.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_approvals_chip_counts_the_calls_of_the_machines(cx: &mut gpui::TestAppContext) {
+        let (app_state, status_bar, window) = status_bar_with_view(cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("status-bar-approvals").is_none());
+
+        publish_machine_calls(&app_state, window, "m1", &["a", "b"]);
+
+        assert!(window.debug_bounds("status-bar-approvals").is_some());
+        let counted = window.update(|_, cx| status_bar.read(cx).pending_approvals_count(cx));
+        assert_eq!(counted, 2);
+
+        publish_machine_calls(&app_state, window, "m1", &["b"]);
+        let counted = window.update(|_, cx| status_bar.read(cx).pending_approvals_count(cx));
+        assert_eq!(counted, 1, "a decided call leaves the count");
+
+        publish_machine_calls(&app_state, window, "m1", &[]);
+        assert!(window.debug_bounds("status-bar-approvals").is_none());
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn the_approvals_chip_adds_local_and_machine_calls(cx: &mut gpui::TestAppContext) {
+        let (app_state, status_bar, window) = status_bar_with_view(cx);
+
+        app_state.update(window, |state, cx| {
+            state
+                .request_mcp_execution(
+                    "agent-a".to_string(),
+                    "conn-a".to_string(),
+                    "update".to_string(),
+                    serde_json::from_value(serde_json::json!("write")).expect("write"),
+                    serde_json::json!({ "table": "items" }),
+                )
+                .expect("queue a pending execution");
+            cx.emit(AppStateChanged);
+        });
+        window.run_until_parked();
+        let counted = window.update(|_, cx| status_bar.read(cx).pending_approvals_count(cx));
+        assert_eq!(counted, 1);
+
+        publish_machine_calls(&app_state, window, "m1", &["a", "b"]);
+
+        let counted = window.update(|_, cx| status_bar.read(cx).pending_approvals_count(cx));
+        assert_eq!(counted, 3);
+        assert!(window.debug_bounds("status-bar-approvals").is_some());
+    }
+
+    fn connect_fake(
+        app_state: &gpui::Entity<AppStateEntity>,
+        window: &mut gpui::VisualTestContext,
+        on_machine: bool,
+        production: bool,
+    ) {
+        let driver = dbflux_test_support::fake_driver::FakeDriver::new(dbflux_core::DbKind::SQLite);
+        let mut profile = dbflux_core::ConnectionProfile::new(
+            "shop-eu",
+            dbflux_core::DbConfig::SQLite {
+                path: ":memory:".into(),
+                connection_id: None,
+            },
+        );
+        if production {
+            profile.environment = Some(dbflux_core::ConnectionEnvironment::Production);
+        }
+        if on_machine {
+            profile.runtime.origin = Some(dbflux_core::ConnectionOrigin {
+                machine_id: "m1".to_string(),
+                machine_name: "vps-agents".to_string(),
+                profile_id: "p1".to_string(),
+            });
+        }
+        let connection = driver.connect_arc(&profile).expect("fake connection");
+        app_state.update(window, |state, cx| {
+            state.apply_connect_profile(
+                profile,
+                connection,
+                None,
+                None,
+                false,
+                dbflux_core::WritePrivilege::Unknown,
+            );
+            cx.emit(AppStateChanged);
+        });
+        window.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_connection_on_a_machine_shows_the_machine_inside_its_chip(cx: &mut gpui::TestAppContext) {
+        let (app_state, window) = status_bar_window(cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("dropdown-label-segment").is_none());
+
+        connect_fake(&app_state, window, true, false);
+
+        let chip = window
+            .debug_bounds("status-bar-connection")
+            .expect("the connection chip is drawn");
+        let machine = window
+            .debug_bounds("dropdown-label-segment")
+            .expect("the machine is a segment of the chip");
+
+        assert!(chip.contains(&machine.origin) && chip.contains(&machine.bottom_right()));
+        assert!(
+            window.debug_bounds("status-bar-machine").is_none(),
+            "the separate accent-filled machine chip is gone"
+        );
+    }
+
+    #[gpui::test]
+    fn a_local_connection_shows_no_machine(cx: &mut gpui::TestAppContext) {
+        let (app_state, window) = status_bar_window(cx);
+
+        connect_fake(&app_state, window, false, false);
+
+        assert!(window.debug_bounds("status-bar-connection").is_some());
+        assert!(window.debug_bounds("dropdown-label-segment").is_none());
+    }
+
+    #[gpui::test]
+    fn a_production_connection_is_ringed_and_a_development_one_is_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app_state, window) = status_bar_window(cx);
+        connect_fake(&app_state, window, false, false);
+        assert!(window.debug_bounds("status-bar-production-ring").is_none());
+
+        let (app_state, window) = status_bar_window(cx);
+        connect_fake(&app_state, window, true, true);
+        assert!(window.debug_bounds("status-bar-production-ring").is_some());
+    }
+
+    #[gpui::test]
+    fn a_machine_that_recovers_redraws_the_chip_without_its_state_word(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app_state, window) = status_bar_window(cx);
+        app_state.update(window, |state, _| {
+            state.pin_machine_link_state("m1", dbflux_app::machine_links::LinkState::Stopped);
+        });
+        connect_fake(&app_state, window, true, false);
+        let calm = window
+            .debug_bounds("dropdown-label-segment")
+            .expect("segment")
+            .size
+            .width;
+
+        app_state.update(window, |state, _| {
+            state.pin_machine_link_state(
+                "m1",
+                dbflux_app::machine_links::LinkState::Connecting { attempt: 1 },
+            );
+        });
+        window.run_until_parked();
+
+        let back = window
+            .debug_bounds("dropdown-label-segment")
+            .expect("segment")
+            .size
+            .width;
+        assert!(
+            back < calm,
+            "the state word leaves the chip when the machine recovers"
+        );
     }
 
     #[gpui::test]

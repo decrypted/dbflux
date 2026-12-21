@@ -73,8 +73,14 @@ fn the_cell_menu_lists_copy_as_markdown_with_the_copy_as_entries_after_copy(
 
     let ids: Vec<&str> = tree.iter().filter_map(|node| node.id.as_deref()).collect();
     assert_eq!(
-        ids[..4],
-        ["copy", "copy-as-csv", "copy-as-json", "copy-as-markdown"]
+        ids[..5],
+        [
+            "copy",
+            "copy-as-csv",
+            "copy-as-json",
+            "copy-as-sql-in-list",
+            "copy-as-markdown"
+        ]
     );
     let row = tree
         .iter()

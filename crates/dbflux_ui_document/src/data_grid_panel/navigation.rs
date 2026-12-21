@@ -948,11 +948,7 @@ impl DataGridPanel {
                 true
             }
             Command::ResultsCopyAsMarkdown => {
-                self.copy_to_clipboard_with_format(
-                    dbflux_export::ExportFormat::Markdown,
-                    window,
-                    cx,
-                );
+                self.copy_cells_as_markdown(window, cx);
                 true
             }
             Command::CycleDocumentView => {

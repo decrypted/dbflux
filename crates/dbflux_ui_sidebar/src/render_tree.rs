@@ -1,9 +1,11 @@
 use super::*;
 use crate::connection_failure::{ConnectionFailure, parse_failure_row_id};
+use crate::machines::model::{MachineAction, MachineRow, RowTone};
+use crate::machines::tree::{action_slice, detail_slices, parse_detail_row_id};
 use dbflux_components::controls::Button;
-use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::{Icon, Status, StatusIndicator, Text};
-use dbflux_components::tokens::{ChromeColors, ShellMetrics, TreeMetrics};
+use dbflux_components::icons::{AppIcon, DriverIconTone};
+use dbflux_components::primitives::{EnvTag, Icon, Status, StatusIndicator, Text};
+use dbflux_components::tokens::{ChromeColors, ShellMetrics, SyntaxColors, TreeMetrics};
 use gpui::FontWeight;
 use std::time::Duration;
 
@@ -81,6 +83,40 @@ fn is_counted_folder(node_kind: SchemaNodeKind) -> bool {
     )
 }
 
+/// Theme-derived colors a row draws with. Read from the theme when the row
+/// renders, never stored in [`TreeRenderParams`], so a row replayed or
+/// re-rendered after a theme change takes the new colors.
+pub(super) struct TreeColors {
+    pub line: Hsla,
+    pub teal: Hsla,
+    pub yellow: Hsla,
+    pub blue: Hsla,
+    pub purple: Hsla,
+    pub gray: Hsla,
+    pub orange: Hsla,
+    pub schema: Hsla,
+    pub green: Hsla,
+}
+
+impl TreeColors {
+    pub(super) fn for_current(cx: &App) -> Self {
+        let theme = cx.theme();
+        let syntax = SyntaxColors::for_current(cx);
+
+        Self {
+            line: tree_nav::tree_line_color(theme),
+            teal: syntax.table(),
+            yellow: syntax.view(),
+            blue: syntax.column(),
+            purple: syntax.type_item(),
+            gray: syntax.folder_dim(),
+            orange: syntax.database(),
+            schema: syntax.schema(),
+            green: theme.success,
+        }
+    }
+}
+
 pub(super) struct TreeRenderParams {
     pub connections: Vec<Uuid>,
     /// Tooltip text for profiles whose latest connect attempt failed.
@@ -89,12 +125,18 @@ pub(super) struct TreeRenderParams {
     pub failure_details: HashMap<Uuid, ConnectionFailure>,
     /// Profiles with a connect attempt in progress.
     pub connecting: HashSet<Uuid>,
+    /// Profiles of a linked machine whose removal or credential replacement
+    /// the machine has not answered yet (11, 12).
+    pub remote_busy: HashMap<Uuid, crate::machines::RemoteBusy>,
     /// Code-generation capabilities of each connected profile's driver.
     pub code_gen_capabilities: HashMap<Uuid, CodeGenCapabilities>,
     pub active_id: Option<Uuid>,
     pub profile_icons: HashMap<Uuid, AppIcon>,
-    /// Color of each profile's driver logo (`DriverIconTone`).
-    pub profile_icon_colors: HashMap<Uuid, Hsla>,
+    /// Tone of each profile's driver logo, resolved to a color when the row
+    /// draws so that a theme change needs no new params.
+    pub profile_icon_tones: HashMap<Uuid, DriverIconTone>,
+    /// Environment of each profile that has one, shown as a tag after its name.
+    pub profile_environments: HashMap<Uuid, dbflux_core::EnvironmentDefinition>,
     /// Round-trip latency of each connected profile, shown after its status
     /// diamond. A profile whose probe has not answered shows the diamond
     /// alone.
@@ -111,30 +153,72 @@ pub(super) struct TreeRenderParams {
     pub gutter_metadata: HashMap<String, GutterInfo>,
     /// Key count of each key-value database row, by tree item id.
     pub key_counts: HashMap<String, u64>,
-    pub line_color: Hsla,
-    pub color_teal: Hsla,
-    pub color_yellow: Hsla,
-    pub color_blue: Hsla,
-    pub color_purple: Hsla,
-    pub color_gray: Hsla,
-    pub color_orange: Hsla,
-    pub color_schema: Hsla,
-    pub color_green: Hsla,
+    /// What each linked machine's row and block show, by machine id.
+    pub machine_rows: HashMap<String, MachineRow>,
     /// Item ID of the currently hovered tree row. Used to show the ⋯ button
     /// only while a row is hovered.
     pub hovered_item_id: Option<SharedString>,
 }
 
+/// Whether the inline rename editor stands in for this row's label.
+pub(super) fn is_row_renamed(params: &TreeRenderParams, parsed_id: &Option<SchemaNodeId>) -> bool {
+    match parsed_id {
+        Some(SchemaNodeId::ConnectionFolder { node_id }) => {
+            params.editing_id.as_ref() == Some(node_id)
+        }
+        Some(SchemaNodeId::Profile { profile_id }) => {
+            params.editing_id.as_ref() == Some(profile_id)
+        }
+        Some(SchemaNodeId::ScriptFile { path }) => params
+            .editing_script_path
+            .as_ref()
+            .is_some_and(|p| p == std::path::Path::new(path)),
+        Some(SchemaNodeId::ScriptsFolder { path: Some(p) }) => params
+            .editing_script_path
+            .as_ref()
+            .is_some_and(|ep| ep == std::path::Path::new(p)),
+        _ => false,
+    }
+}
+
+/// What [`render_tree_item`] reads from a tree entry, without the entry's
+/// subtree: a cached row keeps one of these, and cloning the `TreeEntry`
+/// would copy every descendant of a folder.
+#[derive(Clone)]
+pub(crate) struct RowEntry {
+    pub(crate) id: SharedString,
+    pub(crate) label: SharedString,
+    pub(crate) depth: usize,
+    /// Derived from the item having children, which the snapshot drops.
+    pub(crate) is_folder: bool,
+    pub(crate) is_expanded: bool,
+    pub(crate) is_disabled: bool,
+}
+
+impl RowEntry {
+    pub(crate) fn from_tree_entry(entry: &gpui_component::tree::TreeEntry) -> Self {
+        let item = entry.item();
+
+        Self {
+            id: item.id.clone(),
+            label: item.label.clone(),
+            depth: entry.depth(),
+            is_folder: entry.is_folder(),
+            is_expanded: entry.is_expanded(),
+            is_disabled: entry.is_disabled(),
+        }
+    }
+}
+
 pub(super) fn render_tree_item(
     params: &TreeRenderParams,
     ix: usize,
-    entry: &gpui_component::tree::TreeEntry,
+    entry: &RowEntry,
     selected: bool,
     cx: &App,
 ) -> ListItem {
-    let item = entry.item();
-    let item_id = item.id.clone();
-    let depth = entry.depth();
+    let item_id = entry.id.clone();
+    let depth = entry.depth;
 
     // Loading placeholder rows. Two encodings exist:
     //   - new pattern: id ends with `_loading`
@@ -172,7 +256,11 @@ pub(super) fn render_tree_item(
     }
 
     if let Some((profile_id, slice)) = parse_failure_row_id(&item_id) {
-        return render_failure_slice(params, ix, profile_id, slice, entry.depth(), cx);
+        return render_failure_slice(params, ix, profile_id, slice, entry.depth, cx);
+    }
+
+    if let Some((machine_id, slice)) = parse_detail_row_id(&item_id) {
+        return render_machine_block_slice(params, ix, &machine_id, slice, entry.depth, cx);
     }
 
     let node_kind = parse_node_kind(&item_id);
@@ -200,9 +288,10 @@ pub(super) fn render_tree_item(
     );
 
     let theme = cx.theme();
+    let colors = TreeColors::for_current(cx);
     let indent_per_level = f32::from(dbflux_components::fonts::ui_px(cx, TreeMetrics::INDENT));
-    let is_folder = entry.is_folder();
-    let is_expanded = reads_expanded(node_kind, entry.is_expanded(), is_folder);
+    let is_folder = entry.is_folder;
+    let is_expanded = reads_expanded(node_kind, entry.is_expanded, is_folder);
 
     let needs_chevron = matches!(
         node_kind,
@@ -244,6 +333,8 @@ pub(super) fn render_tree_item(
                 | SchemaNodeKind::InstanceMetricsFolder
                 | SchemaNodeKind::InstanceInspectorsFolder
                 | SchemaNodeKind::InstanceFolder
+                | SchemaNodeKind::LocalGroup
+                | SchemaNodeKind::Machine
         ));
 
     let chevron_icon: Option<AppIcon> = if needs_chevron {
@@ -270,32 +361,55 @@ pub(super) fn render_tree_item(
         &params.profile_icons,
         is_connected,
         theme,
-        params,
-        &item.label,
+        &colors,
+        &entry.label,
     );
     let profile_id = match &parsed_id {
         Some(SchemaNodeId::Profile { profile_id }) => Some(*profile_id),
         _ => None,
     };
+    let environment_tag = profile_id
+        .and_then(|id| params.profile_environments.get(&id))
+        .map(EnvTag::for_definition);
+
+    let machine_row = match &parsed_id {
+        Some(SchemaNodeId::Machine { machine_id }) => params.machine_rows.get(machine_id),
+        _ => None,
+    };
 
     // Icons read muted, the driver logo keeps its tone, and the selected row
     // takes the tint (DSApp "Tree").
+    let dimmed = profile_id.is_some_and(|id| {
+        params
+            .machine_rows
+            .values()
+            .any(|machine| machine.dims_profile(id))
+    });
     let icon_color = if connect_failure.is_some() {
         theme.danger
+    } else if dimmed {
+        theme.muted_foreground
     } else if selected {
         ChromeColors::tint(theme)
-    } else if let Some(color) = profile_id.and_then(|id| params.profile_icon_colors.get(&id)) {
-        *color
+    } else if let Some(color) = profile_id.and_then(|id| params.profile_icon_tones.get(&id)) {
+        color.resolve(cx)
     } else {
         theme.muted_foreground
     };
 
     let label_color = if connect_failure.is_some() {
         theme.danger
+    } else if dimmed || machine_row.is_some_and(|row| row.is_dimmed()) {
+        theme.muted_foreground
+    } else if machine_row.is_some() {
+        theme.foreground
     } else if selected
         || matches!(
             node_kind,
-            SchemaNodeKind::Profile | SchemaNodeKind::ConnectionFolder
+            SchemaNodeKind::Profile
+                | SchemaNodeKind::ConnectionFolder
+                | SchemaNodeKind::Machine
+                | SchemaNodeKind::LocalGroup
         )
     {
         ChromeColors::strong(theme)
@@ -305,7 +419,7 @@ pub(super) fn render_tree_item(
 
     let (label_text, folder_count): (SharedString, Option<SharedString>) =
         if is_counted_folder(node_kind) {
-            let (name, count) = split_folder_count(&item.label);
+            let (name, count) = split_folder_count(&entry.label);
             (
                 SharedString::from(name.to_string()),
                 count.map(|count| SharedString::from(count.to_string())),
@@ -315,14 +429,15 @@ pub(super) fn render_tree_item(
                 .key_counts
                 .get(item_id.as_ref())
                 .map(|count| SharedString::from(crate::labels::compact_key_count(*count)));
-            (item.label.clone(), count)
+            (entry.label.clone(), count)
         } else {
-            (item.label.clone(), None)
+            (entry.label.clone(), None)
         };
 
+    let remote_busy = profile_id.and_then(|id| params.remote_busy.get(&id).copied());
     let is_connecting = profile_id.is_some_and(|id| params.connecting.contains(&id));
     let connecting_tooltip: Option<SharedString> = is_connecting
-        .then(|| SharedString::from(crate::labels::profile_connecting_label(&item.label)));
+        .then(|| SharedString::from(crate::labels::profile_connecting_label(&entry.label)));
 
     let connection_status: Option<(Status, Option<Duration>)> =
         profile_id.filter(|_| is_connected).map(|id| {
@@ -332,23 +447,15 @@ pub(super) fn render_tree_item(
             )
         });
 
-    let is_being_renamed = match &parsed_id {
-        Some(SchemaNodeId::ConnectionFolder { node_id }) => {
-            params.editing_id.as_ref() == Some(node_id)
-        }
-        Some(SchemaNodeId::Profile { profile_id }) => {
-            params.editing_id.as_ref() == Some(profile_id)
-        }
-        Some(SchemaNodeId::ScriptFile { path }) => params
-            .editing_script_path
-            .as_ref()
-            .is_some_and(|p| p == std::path::Path::new(path)),
-        Some(SchemaNodeId::ScriptsFolder { path: Some(p) }) => params
-            .editing_script_path
-            .as_ref()
-            .is_some_and(|ep| ep == std::path::Path::new(p)),
-        _ => false,
-    };
+    let machine_badge = machine_row.map(|row| MachineBadge {
+        status: machine_status(row.tone()),
+        text: SharedString::from(row.badge_text()),
+        glyph: row
+            .glyph()
+            .map(|icon| (icon, machine_tone_color(row.tone(), theme))),
+    });
+
+    let is_being_renamed = is_row_renamed(params, &parsed_id);
 
     let code_gen = parsed_id
         .as_ref()
@@ -375,7 +482,7 @@ pub(super) fn render_tree_item(
             info.depth,
             indent_per_level,
             TreeMetrics::ROW_HEIGHT,
-            params.line_color,
+            colors.line,
             false,
         )
     } else {
@@ -565,13 +672,15 @@ pub(super) fn render_tree_item(
                     )
                 })
                 .when(!is_being_renamed, |el| {
+                    let has_environment_tag = environment_tag.is_some();
                     let error_tooltip =
                         is_error_retry_row(item_id.as_ref()).then(|| label_text.clone());
 
                     el.child(
                         div()
                             .id(SharedString::from(format!("row-label-{item_id}")))
-                            .flex_1()
+                            .when(!has_environment_tag, |label| label.flex_1())
+                            .when(has_environment_tag, |label| label.flex_shrink_1().min_w_0())
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -589,6 +698,16 @@ pub(super) fn render_tree_item(
                                 label_color,
                             )),
                     )
+                    .when_some(environment_tag.clone(), |el, tag| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("row-environment-{item_id}")))
+                                .flex_none()
+                                .ml(TreeMetrics::GAP)
+                                .child(tag),
+                        )
+                        .child(div().flex_1())
+                    })
                 })
                 .when_some(folder_count, |el, count| {
                     el.child(
@@ -614,6 +733,43 @@ pub(super) fn render_tree_item(
                             .ml(TreeMetrics::GAP)
                             .text_size(TreeMetrics::META_FONT)
                             .child(indicator),
+                    )
+                })
+                .when_some(machine_badge, |el, badge| {
+                    let MachineBadge {
+                        status,
+                        text,
+                        glyph,
+                    } = badge;
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("machine-state-{item_id}")))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(ShellMetrics::ROW_STATUS_GAP)
+                            .ml(TreeMetrics::GAP)
+                            .text_size(TreeMetrics::META_FONT)
+                            .map(|badge| match glyph {
+                                // A word with its own glyph (06); only a connected
+                                // machine draws the status diamond.
+                                Some((icon, color)) => badge
+                                    .text_color(color)
+                                    .child(Icon::new(icon).size(TreeMetrics::CHEVRON).color(color))
+                                    .child(text),
+                                None => badge.child(StatusIndicator::new(status).label(text)),
+                            }),
+                    )
+                })
+                .when_some(remote_busy, |el, busy| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("remote-busy-{item_id}")))
+                            .flex_shrink_0()
+                            .ml(TreeMetrics::GAP)
+                            .text_size(ShellMetrics::ROW_STATUS_FONT)
+                            .text_color(theme.muted_foreground)
+                            .child(dbflux_i18n::t!(busy.label_key())),
                     )
                 })
                 .when_some(connecting_tooltip, |el, tooltip| {
@@ -690,7 +846,7 @@ pub(super) fn render_tree_item(
                         };
 
                         if let Some(node_id) = drag_node_id {
-                            let drag_label = item.label.to_string();
+                            let drag_label = entry.label.to_string();
                             let is_folder = node_kind == SchemaNodeKind::ConnectionFolder;
 
                             // Drag from selected item => drag whole selected set.
@@ -926,7 +1082,7 @@ pub(super) fn render_tree_item(
                         };
 
                         if let Some(path) = drag_path {
-                            let label = item.label.to_string();
+                            let label = entry.label.to_string();
                             let current_item_id = item_id.to_string();
                             let include_selected_set =
                                 params.multi_selection.contains(&current_item_id);
@@ -1367,6 +1523,194 @@ fn render_failure_slice(
     )
 }
 
+fn machine_status(tone: RowTone) -> Status {
+    match tone {
+        RowTone::Connected => Status::Connected,
+        RowTone::Busy => Status::Busy,
+        RowTone::Warning => Status::Warning,
+        RowTone::Danger => Status::Error,
+        RowTone::Idle => Status::Idle,
+    }
+}
+
+/// What follows a machine's name: its state's word, with its own glyph and
+/// tone (06) unless the machine is connected, which draws the status diamond.
+struct MachineBadge {
+    status: Status,
+    text: SharedString,
+    glyph: Option<(AppIcon, Hsla)>,
+}
+
+/// The color a machine's state reads in (06): red, amber, green, or the
+/// muted text color of the states that need nothing.
+fn machine_tone_color(tone: RowTone, theme: &gpui_component::Theme) -> Hsla {
+    match tone {
+        RowTone::Danger => theme.danger,
+        RowTone::Warning => theme.warning,
+        RowTone::Connected => theme.success,
+        RowTone::Busy | RowTone::Idle => theme.muted_foreground,
+    }
+}
+
+fn machine_block_element_id(machine_id: &str, slice: usize) -> String {
+    format!("machine-block-{machine_id}-{slice}")
+}
+
+/// One row-tall slice of the block under a machine: the link's own message
+/// and the buttons its state offers. The buttons run the same actions as the
+/// machine's menu, which is their keyboard path.
+fn render_machine_block_slice(
+    params: &TreeRenderParams,
+    ix: usize,
+    machine_id: &str,
+    slice: usize,
+    depth: usize,
+    cx: &App,
+) -> ListItem {
+    let theme = cx.theme();
+    let row_height = dbflux_components::fonts::ui_px(cx, TreeMetrics::ROW_HEIGHT);
+    let block_left = TreeMetrics::PADDING_X
+        + dbflux_components::fonts::ui_px(cx, TreeMetrics::INDENT) * depth as f32
+        + Spacing::SM;
+    let Some(row) = params.machine_rows.get(machine_id) else {
+        return ListItem::new(ix).h(row_height);
+    };
+
+    // Red and amber blocks wash in their tone; the quiet states wash in the
+    // text color and take the line color for their edge (06).
+    let (accent, wash) = match row.block_tone() {
+        RowTone::Danger | RowTone::Warning | RowTone::Connected => {
+            let accent = machine_tone_color(row.block_tone(), theme);
+            (accent, accent.opacity(ShellMetrics::FAILURE_ALPHA))
+        }
+        RowTone::Busy | RowTone::Idle => (theme.border, theme.foreground.opacity(0.04)),
+    };
+    let muted = theme.muted_foreground;
+
+    let lines: Vec<String> = row
+        .detail_text()
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let title_lines = row.detail_title_lines();
+    let strong = ChromeColors::strong(theme);
+
+    // The buttons live in the last entry of the block, alone: a block spans
+    // several entries and each draws its slice, so buttons drawn in every
+    // slice would be as many elements with the same place and the same name.
+    let buttons: Vec<Button> = if action_slice(row) == Some(slice) {
+        row.inline_actions()
+            .into_iter()
+            .map(|action: MachineAction| {
+                let sidebar = params.sidebar_entity.clone();
+                let target = machine_id.to_string();
+                let button = Button::new(
+                    SharedString::from(format!("machine-{}-{}", action.id(), machine_id)),
+                    dbflux_i18n::t!(action.label_key(false)),
+                )
+                .icon(action.icon())
+                .inline()
+                .tab_stop(false);
+                // The first action is the one the state asks for (06): Enroll
+                // is the primary; the rest are quiet.
+                let button = match action {
+                    MachineAction::Enroll => button.primary(),
+                    MachineAction::Unlink => button.ghost(),
+                    _ => button,
+                };
+                button.on_click(move |_, _, cx| {
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.run_machine_action(&target, action, cx);
+                    });
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let last_slice = detail_slices(row) - 1;
+    let text_left = block_left + ShellMetrics::FAILURE_EDGE + ShellMetrics::FAILURE_PADDING_X;
+    let text_right = ShellMetrics::FAILURE_MARGIN_RIGHT + ShellMetrics::FAILURE_PADDING_X;
+
+    // The wash and its edge cover every entry of the block, with the margins
+    // above the first and below the last.
+    let frame = div()
+        .absolute()
+        .top(if slice == 0 {
+            ShellMetrics::FAILURE_MARGIN_TOP
+        } else {
+            px(0.0)
+        })
+        .bottom(if slice == last_slice {
+            ShellMetrics::FAILURE_MARGIN_TOP
+        } else {
+            px(0.0)
+        })
+        .left(block_left)
+        .right(ShellMetrics::FAILURE_MARGIN_RIGHT)
+        .bg(wash)
+        .border_l(ShellMetrics::FAILURE_EDGE)
+        .border_color(accent);
+
+    let text = div()
+        .absolute()
+        .top(
+            ShellMetrics::FAILURE_MARGIN_TOP + ShellMetrics::FAILURE_PADDING_Y
+                - row_height * slice as f32,
+        )
+        .left(text_left)
+        .right(text_right)
+        .flex()
+        .flex_col()
+        .font_family(dbflux_components::fonts::editor_family(cx))
+        .text_size(ShellMetrics::FAILURE_FONT)
+        .line_height(ShellMetrics::FAILURE_LINE_HEIGHT)
+        .text_color(muted)
+        .children(lines.into_iter().enumerate().map(|(index, line)| {
+            if index < title_lines {
+                div()
+                    .text_color(strong)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(line)
+            } else {
+                div().child(line)
+            }
+        }));
+
+    let actions = (!buttons.is_empty()).then(|| {
+        div()
+            .absolute()
+            .top(px(0.0))
+            .h(row_height)
+            .left(text_left)
+            .right(text_right)
+            .flex()
+            .items_center()
+            .gap(ShellMetrics::FAILURE_ACTION_GAP)
+            .children(buttons)
+    });
+
+    let machine_id = machine_id.to_string();
+    ListItem::new(ix).h(row_height).p_0().child(
+        div()
+            .id(SharedString::from(machine_block_element_id(
+                &machine_id,
+                slice,
+            )))
+            .debug_selector({
+                let machine_id = machine_id.clone();
+                move || machine_block_element_id(&machine_id, slice)
+            })
+            .relative()
+            .w_full()
+            .h(row_height)
+            .overflow_hidden()
+            .child(frame)
+            .child(text)
+            .children(actions),
+    )
+}
+
 fn failure_slice_element_id(profile_id: Uuid, slice: usize) -> String {
     format!("connect-failure-{profile_id}-{slice}")
 }
@@ -1385,6 +1729,8 @@ pub(crate) fn icon_for_node_kind(
 ) -> Option<AppIcon> {
     match node_kind {
         SchemaNodeKind::ConnectionFolder => Some(AppIcon::Folder),
+        SchemaNodeKind::Machine => Some(AppIcon::Server),
+        SchemaNodeKind::LocalGroup => Some(AppIcon::Laptop),
         SchemaNodeKind::Profile => None, // icon comes from the driver's Icon, handled separately
         SchemaNodeKind::DatabasesFolder => Some(AppIcon::Database),
         SchemaNodeKind::Database => Some(AppIcon::Database),
@@ -1462,12 +1808,14 @@ fn resolve_node_icon(
     profile_icons: &HashMap<Uuid, AppIcon>,
     is_connected: bool,
     theme: &gpui_component::Theme,
-    params: &TreeRenderParams,
+    colors: &TreeColors,
     label: &str,
 ) -> (Option<AppIcon>, &'static str, Hsla) {
     match node_kind {
         SchemaNodeKind::ConnectionFolder => (Some(AppIcon::Folder), "", theme.muted_foreground),
-        SchemaNodeKind::DatabasesFolder => (Some(AppIcon::Database), "", params.color_orange),
+        SchemaNodeKind::Machine => (Some(AppIcon::Server), "", theme.muted_foreground),
+        SchemaNodeKind::LocalGroup => (Some(AppIcon::Laptop), "", theme.muted_foreground),
+        SchemaNodeKind::DatabasesFolder => (Some(AppIcon::Database), "", colors.orange),
         SchemaNodeKind::Profile => {
             let icon = parsed_id
                 .as_ref()
@@ -1475,7 +1823,7 @@ fn resolve_node_icon(
                 .and_then(|id| profile_icons.get(&id).copied());
 
             let color = if is_connected {
-                params.color_green
+                colors.green
             } else {
                 theme.muted_foreground
             };
@@ -1485,53 +1833,53 @@ fn resolve_node_icon(
             let unicode = "";
             (icon, unicode, color)
         }
-        SchemaNodeKind::Database => (Some(AppIcon::Database), "", params.color_orange),
+        SchemaNodeKind::Database => (Some(AppIcon::Database), "", colors.orange),
         SchemaNodeKind::EmptyDatabasesFolder => (Some(AppIcon::EyeOff), "", theme.input),
-        SchemaNodeKind::Schema => (Some(AppIcon::Layers), "", params.color_schema),
-        SchemaNodeKind::TablesFolder => (Some(AppIcon::Table), "", params.color_teal),
-        SchemaNodeKind::ViewsFolder => (Some(AppIcon::Eye), "", params.color_yellow),
-        SchemaNodeKind::TypesFolder => (Some(AppIcon::Braces), "", params.color_purple),
-        SchemaNodeKind::Table => (Some(AppIcon::Table), "", params.color_teal),
-        SchemaNodeKind::View => (Some(AppIcon::Eye), "", params.color_yellow),
-        SchemaNodeKind::CustomType => (Some(AppIcon::Braces), "", params.color_purple),
-        SchemaNodeKind::ColumnsFolder => (Some(AppIcon::Columns), "", params.color_blue),
+        SchemaNodeKind::Schema => (Some(AppIcon::Layers), "", colors.schema),
+        SchemaNodeKind::TablesFolder => (Some(AppIcon::Table), "", colors.teal),
+        SchemaNodeKind::ViewsFolder => (Some(AppIcon::Eye), "", colors.yellow),
+        SchemaNodeKind::TypesFolder => (Some(AppIcon::Braces), "", colors.purple),
+        SchemaNodeKind::Table => (Some(AppIcon::Table), "", colors.teal),
+        SchemaNodeKind::View => (Some(AppIcon::Eye), "", colors.yellow),
+        SchemaNodeKind::CustomType => (Some(AppIcon::Braces), "", colors.purple),
+        SchemaNodeKind::ColumnsFolder => (Some(AppIcon::Columns), "", colors.blue),
         SchemaNodeKind::IndexesFolder | SchemaNodeKind::SchemaIndexesFolder => {
-            (Some(AppIcon::Hash), "", params.color_purple)
+            (Some(AppIcon::Hash), "", colors.purple)
         }
         SchemaNodeKind::ForeignKeysFolder | SchemaNodeKind::SchemaForeignKeysFolder => {
-            (Some(AppIcon::KeyRound), "", params.color_orange)
+            (Some(AppIcon::KeyRound), "", colors.orange)
         }
-        SchemaNodeKind::RoutinesFolder => (Some(AppIcon::Parentheses), "", params.color_blue),
+        SchemaNodeKind::RoutinesFolder => (Some(AppIcon::Parentheses), "", colors.blue),
         SchemaNodeKind::Routine => {
             let icon = resolve_routine_kind_icon(label);
-            (Some(icon), "", params.color_blue)
+            (Some(icon), "", colors.blue)
         }
-        SchemaNodeKind::ConstraintsFolder => (Some(AppIcon::Lock), "", params.color_yellow),
+        SchemaNodeKind::ConstraintsFolder => (Some(AppIcon::Lock), "", colors.yellow),
         SchemaNodeKind::Column => {
             let icon = resolve_column_type_icon(label);
-            (Some(icon), "", params.color_blue)
+            (Some(icon), "", colors.blue)
         }
         SchemaNodeKind::Index | SchemaNodeKind::SchemaIndex => {
-            (Some(AppIcon::Hash), "", params.color_purple)
+            (Some(AppIcon::Hash), "", colors.purple)
         }
         SchemaNodeKind::ForeignKey | SchemaNodeKind::SchemaForeignKey => {
-            (Some(AppIcon::KeyRound), "", params.color_orange)
+            (Some(AppIcon::KeyRound), "", colors.orange)
         }
-        SchemaNodeKind::Constraint => (Some(AppIcon::Lock), "", params.color_yellow),
-        SchemaNodeKind::CollectionsFolder => (Some(AppIcon::Folder), "", params.color_teal),
-        SchemaNodeKind::Collection => (Some(AppIcon::Box), "", params.color_teal),
-        SchemaNodeKind::CollectionChild => (Some(AppIcon::ScrollText), "", params.color_teal),
+        SchemaNodeKind::Constraint => (Some(AppIcon::Lock), "", colors.yellow),
+        SchemaNodeKind::CollectionsFolder => (Some(AppIcon::Folder), "", colors.teal),
+        SchemaNodeKind::Collection => (Some(AppIcon::Box), "", colors.teal),
+        SchemaNodeKind::CollectionChild => (Some(AppIcon::ScrollText), "", colors.teal),
         SchemaNodeKind::DatabaseIndexesFolder | SchemaNodeKind::CollectionIndexesFolder => {
-            (Some(AppIcon::Hash), "", params.color_purple)
+            (Some(AppIcon::Hash), "", colors.purple)
         }
-        SchemaNodeKind::CollectionFieldsFolder => (Some(AppIcon::Columns), "", params.color_blue),
+        SchemaNodeKind::CollectionFieldsFolder => (Some(AppIcon::Columns), "", colors.blue),
         SchemaNodeKind::CollectionField => {
             let icon = resolve_collection_field_type_icon(label);
-            (Some(icon), "", params.color_blue)
+            (Some(icon), "", colors.blue)
         }
-        SchemaNodeKind::CollectionIndex => (Some(AppIcon::Hash), "", params.color_purple),
+        SchemaNodeKind::CollectionIndex => (Some(AppIcon::Hash), "", colors.purple),
         SchemaNodeKind::ScriptsFolder => (Some(AppIcon::Folder), "", theme.muted_foreground),
-        SchemaNodeKind::ScriptsRoot => (Some(AppIcon::HardDrive), "", params.color_purple),
+        SchemaNodeKind::ScriptsRoot => (Some(AppIcon::HardDrive), "", colors.purple),
         SchemaNodeKind::ScriptFile => {
             let icon = parsed_id
                 .as_ref()
@@ -1544,37 +1892,33 @@ fn resolve_node_icon(
                 .unwrap_or(AppIcon::ScrollText);
             (Some(icon), "", theme.muted_foreground)
         }
-        SchemaNodeKind::DependentsFolder => (Some(AppIcon::Link2), "", params.color_gray),
+        SchemaNodeKind::DependentsFolder => (Some(AppIcon::Link2), "", colors.gray),
         SchemaNodeKind::DependentItem => (Some(AppIcon::ExternalLink), "", theme.muted_foreground),
-        SchemaNodeKind::MetricsFolder => (Some(AppIcon::ChartSpline), "", params.color_orange),
-        SchemaNodeKind::MetricNamespaceFolder => (Some(AppIcon::Folder), "", params.color_orange),
-        SchemaNodeKind::MetricLeaf => (Some(AppIcon::ChartSpline), "", params.color_teal),
-        SchemaNodeKind::DashboardsFolder => {
-            (Some(AppIcon::ChartColumnBig), "", params.color_orange)
-        }
+        SchemaNodeKind::MetricsFolder => (Some(AppIcon::ChartSpline), "", colors.orange),
+        SchemaNodeKind::MetricNamespaceFolder => (Some(AppIcon::Folder), "", colors.orange),
+        SchemaNodeKind::MetricLeaf => (Some(AppIcon::ChartSpline), "", colors.teal),
+        SchemaNodeKind::DashboardsFolder => (Some(AppIcon::ChartColumnBig), "", colors.orange),
         SchemaNodeKind::DashboardItem => {
             (Some(AppIcon::ChartColumnBig), "", theme.muted_foreground)
         }
         SchemaNodeKind::RemoteDashboardsFolder => {
-            (Some(AppIcon::ChartColumnBig), "", params.color_orange)
+            (Some(AppIcon::ChartColumnBig), "", colors.orange)
         }
         SchemaNodeKind::RemoteDashboardItem => {
             (Some(AppIcon::ChartColumnBig), "", theme.muted_foreground)
         }
-        SchemaNodeKind::SavedChartsFolder => (Some(AppIcon::ChartArea), "", params.color_orange),
+        SchemaNodeKind::SavedChartsFolder => (Some(AppIcon::ChartArea), "", colors.orange),
         SchemaNodeKind::SavedChartItem => (Some(AppIcon::ChartArea), "", theme.muted_foreground),
-        SchemaNodeKind::InstanceMetricsFolder => {
-            (Some(AppIcon::ChartSpline), "", params.color_orange)
-        }
-        SchemaNodeKind::InstanceMetricLeaf => (Some(AppIcon::ChartSpline), "", params.color_teal),
+        SchemaNodeKind::InstanceMetricsFolder => (Some(AppIcon::ChartSpline), "", colors.orange),
+        SchemaNodeKind::InstanceMetricLeaf => (Some(AppIcon::ChartSpline), "", colors.teal),
         SchemaNodeKind::InstanceInspectorsFolder | SchemaNodeKind::InstanceFolder => {
-            (Some(AppIcon::Server), "", params.color_orange)
+            (Some(AppIcon::Server), "", colors.orange)
         }
-        SchemaNodeKind::InstanceInspectorLeaf => (Some(AppIcon::Server), "", params.color_teal),
-        SchemaNodeKind::InstanceOverviewLeaf => (Some(AppIcon::Layers), "", params.color_orange),
-        SchemaNodeKind::RootSectionItem => (Some(AppIcon::Box), "", params.color_teal),
-        SchemaNodeKind::RootSection => (Some(AppIcon::Box), "", params.color_orange),
-        SchemaNodeKind::SecretStore => (Some(AppIcon::Lock), "", params.color_orange),
+        SchemaNodeKind::InstanceInspectorLeaf => (Some(AppIcon::Server), "", colors.teal),
+        SchemaNodeKind::InstanceOverviewLeaf => (Some(AppIcon::Layers), "", colors.orange),
+        SchemaNodeKind::RootSectionItem => (Some(AppIcon::Box), "", colors.teal),
+        SchemaNodeKind::RootSection => (Some(AppIcon::Box), "", colors.orange),
+        SchemaNodeKind::SecretStore => (Some(AppIcon::Lock), "", colors.orange),
         SchemaNodeKind::SecretPath => (Some(AppIcon::Folder), "", theme.muted_foreground),
         _ => (None, "", theme.muted_foreground),
     }

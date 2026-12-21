@@ -873,6 +873,7 @@ impl Harness {
             mcp_enabled_by_default: true,
             profile_store_path: profile_database.clone(),
             closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ssh_tunnels: Default::default(),
             hooks_enabled: false,
             egress: dbflux_core::EgressMode::Daemon(None),
         };

@@ -78,6 +78,7 @@ pub(crate) fn create_test_state() -> ServerState {
         connection_setup_lock: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
         closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ssh_tunnels: Default::default(),
         secret_manager: Arc::new(dbflux_core::SecretManager::new(Box::new(
             dbflux_core::NoopSecretStore,
         ))),

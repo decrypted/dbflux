@@ -412,6 +412,7 @@ fn daemon_state_with_audit(audit_service: dbflux_audit::AuditService) -> ServerS
         mcp_enabled_by_default: true,
         profile_store_path: None,
         closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ssh_tunnels: Default::default(),
         hooks_enabled: true,
         egress: dbflux_core::EgressMode::Local,
     }

@@ -149,6 +149,26 @@ components:
     development: "Dev"
     staging: "Staging"
     production: "Prod"
+  environment_rule:
+    none: "Sin regla"
+    warn_only: "Solo advertir"
+    typed_confirmation: "Exigir confirmación escrita"
+    require_approval: "Exigir aprobación"
+    block_destructive: "Bloquear operaciones destructivas"
+    read_only: "Solo lectura"
+  environment_rule_hint:
+    none: "sin control adicional"
+    warn_only: "avisa y luego ejecuta"
+    typed_confirmation: "escribe el nombre de la conexión"
+    require_approval: "espera a una persona"
+    block_destructive: "las escrituras simples se ejecutan"
+    read_only: "solo lecturas"
+  environment_tone:
+    neutral: "Neutro"
+    info: "Info"
+    success: "Éxito"
+    warning: "Advertencia"
+    danger: "Peligro"
   value_panel:
     empty: Ninguna celda seleccionada
     error:
@@ -335,6 +355,12 @@ connection_manager:
     none: "Ninguno"
     help: "Indica a qué entorno apunta esta conexión."
     label: "Entorno"
+  safety_rule:
+    label: "Regla de seguridad"
+    inherit: "Usar la regla del entorno"
+    help: "%{environment} usa %{rule}. La regla de la conexión se suma a ella: para cada sentencia se aplica la más estricta de las dos."
+    help_no_rule: "%{environment} no tiene regla, así que solo se aplica la regla de la conexión."
+    help_no_environment: "Esta conexión no tiene entorno, así que solo se aplica la regla de la conexión."
   enter_as:
     uri: "URI de conexión"
     fields: "Campos"
@@ -1548,6 +1574,12 @@ document:
       dont_ask_again: No volver a preguntar
       cancel: Cancelar
       run_anyway: Ejecutar de todos modos
+      typed_title: "Confirmar cambio de datos"
+      typed_title_schema: "Confirmar cambio de esquema"
+      typed_body: "Esta sentencia modifica datos en %{connection}."
+      typed_label: "Escribe %{name} para confirmar"
+      typed_placeholder: "Nombre de la conexión"
+      typed_mismatch: "El texto no coincide con el nombre de la conexión."
       kind:
         delete_no_where:
           title: DELETE sin WHERE
@@ -1636,6 +1668,7 @@ document:
         connecting: "Conectando a la base de datos '%{database}', espera…"
         redis_flush_disabled: FLUSHALL / FLUSHDB está deshabilitado en la configuración
         read_only_profile: "El perfil de esta conexión está configurado como solo lectura. Aquí solo se ejecutan sentencias que leen datos."
+      result_tab_failed: falló
       result_title:
         query_failed: Consulta fallida
         script_failed: Script fallido
@@ -2634,6 +2667,66 @@ document:
       no_columns_selected: "No se eligió ninguna columna para leer."
       column_out_of_range: "La columna %{index} no existe. El archivo tiene %{count} columnas."
   governance:
+    machine:
+      status_pending: "%{count} pendientes"
+      subtitle: "llamadas retenidas para una persona, de este equipo y de las máquinas enlazadas"
+      live_one: "En vivo desde este equipo y 1 máquina"
+      live_other: "En vivo desde este equipo y %{count} máquinas"
+      this_computer: "Este equipo"
+      filter_local: "Mostrar solo este equipo"
+      filter_machine: "Mostrar solo %{machine}"
+      chip_unreachable: "%{machine} · inalcanzable"
+      pending_one_down: "Pendientes · %{count} · %{machine} no alcanzable"
+      pending_many_down: "Pendientes · %{count} · %{machines} máquinas no alcanzables"
+      new: "Nueva"
+      arrived: "llegó hace %{ago}"
+      last_seen: "vista por última vez hace %{ago}"
+      approve: "Aprobar"
+      approve_hint: "La llamada del agente se ejecuta una vez cuando la reintenta."
+      client: "Cliente"
+      client_id: "id de cliente %{id}"
+      machine: "Máquina"
+      connected_line: "conectada · v%{version}"
+      down_line: "no alcanzable"
+      policy: "Política"
+      rows_affected: "Filas afectadas"
+      rows_estimated: "%{rows} (estimado)"
+      rows_source: "estimado por %{machine}, solo lectura"
+      rows_unavailable: "no disponible"
+      runs_as: "Se ejecuta como"
+      runs_as_value: "%{user} en %{connection}"
+      runs_as_hint: "usuario de la base de datos en la máquina"
+      runs_as_unknown: "desconocido"
+      transaction: "Transacción"
+      tx_single: "una sola transacción"
+      tx_unknown: "desconocida"
+      plan_title: "Qué ejecutará"
+      plan_hint: "tal como lo tiene %{machine}, con los secretos ocultos"
+      plan_arguments_hint: "%{machine} no pudo escribir la sentencia; estos son los argumentos que tiene, con los secretos ocultos"
+      sample_title: "Muestra de filas afectadas"
+      sample_hint: "%{shown} de %{total}, leídas en una transacción de solo lectura en %{machine}"
+      sample_hint_all: "%{shown} filas, leídas en una transacción de solo lectura en %{machine}"
+      sample_unavailable: "sin muestra: %{reason}"
+      status_approved: "Aprobada"
+      status_rejected: "Rechazada"
+      status_elsewhere: "Decidida en otro lugar"
+      not_audited_title: "Decisión aplicada, auditoría no escrita"
+      not_audited_approve: "%{machine} aprobó %{tool} pero no pudo escribir la fila de auditoría (audit_unavailable). La decisión se mantiene: la próxima llamada idéntica del agente se ejecuta una vez. No vuelvas a aprobar."
+      not_audited_reject: "%{machine} rechazó %{tool} pero no pudo escribir la fila de auditoría (audit_unavailable). La decisión se mantiene: la llamada se rechaza. No vuelvas a rechazar."
+      not_audited_note: "La decisión no está en el registro de auditoría. Revisa la base de datos de auditoría de la máquina. Si %{machine} no respondió a tiempo, el elemento se actualiza cuando la máquina informe de lo que aplicó."
+      gone_title: "Ya decidida"
+      gone_body: "%{tool} ya no está pendiente en %{machine}. Alguien más la decidió desde otro escritorio, o caducó, antes de que llegara tu decisión (pending_not_found). Tu clic no cambió nada y el elemento sale de la lista."
+      unreachable_title: "%{machine} es inalcanzable"
+      unreachable_body: "%{detail}. Una decisión va a la máquina, así que Aprobar y Rechazar están desactivados hasta que vuelva el enlace. Las llamadas siguen retenidas en %{machine} y la lista se actualiza cuando se reconecta."
+      detail_loading: "Leyendo la llamada de %{machine}…"
+      detail_failed: "No se pudo leer la llamada de %{machine}"
+      decision_failed: "La decisión no se aplicó en %{machine}"
+      arrival_title: "Nueva aprobación de %{machine}"
+      arrival_body: "%{tool} en %{connection}, pedida por %{actor}. Ya está en la lista; la selección no se movió."
+      rejected_title: "%{tool} rechazada"
+      rejected_body: "%{machine} registró tu motivo y se lo envió a %{actor}. La decisión está en el registro de auditoría."
+      approved_title: "%{tool} aprobada"
+      approved_body: "%{machine} registró tu decisión. La llamada de %{actor} se ejecuta una vez cuando la reintente. La decisión está en el registro de auditoría."
     refresh: "Actualizar"
     no_pending: No hay ejecuciones pendientes
     execution_plan: "Qué va a ejecutar"
@@ -3751,6 +3844,8 @@ document:
         one: "%{count} fila agregada está incompleta y se excluirá de la consulta"
         many: "%{count} filas agregadas están incompletas y se excluirán de la consulta"
   schema_diff:
+    refusal:
+      table_alter: "%{table} no se puede modificar como se pidió: %{cause}"
     action:
       apply: "Aplicar…"
       compute_diff: Calcular diferencia
@@ -3762,9 +3857,18 @@ document:
     change:
       column_added: "Agregar columna %{name} %{type_name}"
       column_removed: "Eliminar columna %{name}"
+      column_renamed: "Renombrar columna %{from} a %{to}"
       default_dropped: "Eliminar el valor predeterminado de %{column}"
       default_set: "Establecer el valor predeterminado de %{column} en %{value}"
-      foreign_key_changed: Cambiar claves foráneas
+      check_added: "Agregar restricción check %{name}"
+      check_modified: "Cambiar restricción check %{name}"
+      check_removed: "Eliminar restricción check %{name}"
+      foreign_key_added: "Agregar clave foránea %{name}"
+      foreign_key_modified: "Cambiar clave foránea %{name}"
+      foreign_key_removed: "Eliminar clave foránea %{name}"
+      unique_added: "Agregar restricción única %{name}"
+      unique_modified: "Cambiar restricción única %{name}"
+      unique_removed: "Eliminar restricción única %{name}"
       index_added: "Agregar índice %{name}"
       index_removed: "Eliminar índice %{name}"
       not_null: "Hacer que %{column} sea NOT NULL"
@@ -3824,6 +3928,190 @@ document:
         create: Crear tabla
         drop: Eliminar tabla
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "Esta conexión es de solo lectura. No se permiten cambios de esquema."
+        not_relational: "La edición de esquema solo está disponible para bases de datos relacionales."
+        no_ddl: "Este driver no puede generar cambios de esquema."
+        constraints_existing: "Este driver no puede cambiar las restricciones de una tabla existente. Las tablas nuevas sí pueden declarar las suyas."
+        focused: "Las tablas se editan en el diagrama de esquema de toda la base de datos. Usa Diseñar esquema… o Editar estructura… para abrirlo."
+        columns_existing: "Este driver no puede agregar columnas a una tabla existente."
+        create_table: "Este driver no puede crear tablas."
+        select_table: "Selecciona una tabla primero."
+        rename_existing: "Este driver no puede renombrar una columna de una tabla existente."
+        alter_existing: "Este driver no puede cambiar el tipo, la nulabilidad ni el valor por defecto de una columna de una tabla existente."
+        drop_column_existing: "Este driver no puede eliminar una columna de una tabla existente."
+      bar:
+        add_table: "Agregar tabla"
+        add_column: "Agregar columna"
+        foreign_key: "Clave foránea…"
+        discard: "Descartar"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} cambio pendiente"
+          many: "%{count} cambios pendientes"
+        tables:
+          one: "%{count} tabla"
+          many: "%{count} tablas"
+        no_pending: "Sin cambios pendientes"
+        errors:
+          one: "%{count} error"
+          many: "%{count} errores"
+        loading: "Cargando detalles de las tablas…"
+        review: "Revisar cambios"
+        review_invalid: "Corrige los errores marcados antes de revisar."
+        errors_hint: "Haz clic para seleccionar la tabla afectada"
+      discard:
+        confirm:
+          one: "¿Descartar %{count} cambio pendiente?"
+          many: "¿Descartar %{count} cambios pendientes?"
+        cancel: "Cancelar"
+        confirm_button: "Descartar"
+      empty:
+        title: "Este esquema no tiene tablas"
+        create_first: "Crear la primera tabla"
+      fk:
+        hint_drag: "Suelta sobre una columna para crear la clave foránea · Esc cancela"
+        hint_source: "Elige la columna de origen · ↑↓ elegir · Enter confirmar · Esc cancelar"
+        hint_target: "Elige la columna de destino · ↑↓ elegir · Enter crear · Esc cancelar"
+        ok_primary_key: "%{from} = %{to} · %{column} es la clave primaria"
+        ok_unique: "%{from} = %{to} · %{column} es única"
+        err_type: "%{from} no coincide con %{to}. Cambia el tipo de la columna o elige otra."
+        err_not_unique: "%{table}.%{column} no es única. Una clave foránea debe referenciar la clave primaria o una columna única."
+        err_no_columns: "Elige al menos una columna."
+        err_count_mismatch: "La clave foránea tiene %{local} pero referencia %{referenced}."
+        count_columns_one: "1 columna"
+        count_columns_many: "%{count} columnas"
+      marker:
+        new: "NUEVA"
+        dropped: "ELIMINAR"
+        changed: "CAMBIADA"
+        renamed: "RENOMBRADA"
+        was: "era %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "No se pudieron cargar los detalles de las tablas: %{error}"
+        no_pending: "No hay cambios pendientes para revisar."
+        refresh_failed: "No se pudo recargar el esquema desde la base de datos: %{error}"
+        table_vanished: "La tabla %{table} ya no existe en la base de datos; recarga el esquema o descarta tus cambios"
+        connection_changed: "La conexión cambió desde la vista previa; revisa los cambios de nuevo"
+      review:
+        title: "Revisión"
+        changes:
+          one: "%{count} cambio"
+          many: "%{count} cambios"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} por aplicar"
+        unsupported: "%{count} no compatible"
+        group_by: "Agrupar por"
+        group_table: "Tabla"
+        group_order: "Orden de aplicación"
+        note: "Comparado con el esquema actual · los números son el orden de aplicación · todavía no se ejecutó nada"
+        new_table: "TABLA NUEVA"
+        drop_table: "ELIMINAR TABLA"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "Este cambio no forma parte del plan de aplicación."
+        rebuild_shared: "Forma parte de la reconstrucción de tabla indicada en el primer cambio de esta tabla."
+        driver_plan:
+          summary:
+            one: "Reconstruir la tabla %{table} · %{count} paso"
+            many: "Reconstruir la tabla %{table} · %{count} pasos"
+          note:
+            one: "-- %{table}: la reconstruye el controlador, %{count} paso ilustrativo (se lista en la revisión, no se ejecuta desde este script)"
+            many: "-- %{table}: la reconstruye el controlador, %{count} pasos ilustrativos (se listan en la revisión, no se ejecutan desde este script)"
+          rebuilt: "El controlador reconstruye esta tabla: crea una copia, mueve las filas y la sustituye."
+          show: "Mostrar el plan"
+          hide: "Ocultar el plan"
+        failure:
+          title: "La aplicación se detuvo a medias"
+          applied: "Aplicadas: %{tables}"
+          failed: "Con error: %{tables}"
+          not_attempted: "Sin intentar: %{tables}"
+          none: "ninguna"
+          counts: "Se aplicaron %{applied} de %{total} tablas. No se conocen los nombres de las tablas."
+        dependent:
+          badge: "DEPENDIENTE"
+          recreate: "Recrear la clave foránea %{name}"
+          drop: "Eliminar la clave foránea %{name}"
+          add: "Agregar la clave foránea %{name}"
+          why: "La agregó el planificador, no tú: otros cambios de este conjunto romperían esta clave foránea, así que se elimina primero y se crea de nuevo después."
+        blocked:
+          unsupported: "Aplicar no está disponible hasta revertir o editar los cambios no compatibles: %{reason}"
+          unsupported_title: "Este controlador no puede aplicar algunos de estos cambios"
+          unsupported_body: "Revierte o edita los cambios no compatibles para habilitar Aplicar. El motivo está en cada fila."
+          title: "Estos cambios no se pueden aplicar juntos"
+          footer: "Aplicar no está disponible hasta que se resuelva el problema de arriba."
+          summary: "El controlador rechazó una parte de este conjunto de cambios. No se ejecutó nada."
+          details: "Detalle del controlador"
+          changeset: "Estos cambios no se pueden aplicar juntos: %{reason}"
+        atomic: "Todas las sentencias se ejecutan en una transacción. Si una falla, no se aplica ninguna."
+        not_atomic: "No es atómico: si una sentencia falla, las anteriores quedan aplicadas."
+        destructive:
+          one: "%{count} cambio destructivo pide confirmación antes de ejecutarse."
+          many: "%{count} cambios destructivos piden confirmación antes de ejecutarse."
+        apply: "Aplicar…"
+        close: "Cerrar"
+        preparing: "Preparando los cambios…"
+        applying: "Aplicando %{count} sentencias DDL…"
+        refreshing: "Recargando el esquema desde la base de datos…"
+        failed_kept: "Las sentencias que se ejecutaron se conservaron. Los cambios que quedan se listan de nuevo abajo."
+        locked: "El diagrama está bloqueado mientras se ejecutan las sentencias."
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "Columnas"
+        constraints: "Restricciones"
+        add_constraint: "Agregar restricción"
+        locked:
+          cannot: "Las restricciones de una tabla existente aún no se pueden cambiar en %{driver}."
+          can: "Las columnas aún se pueden %{actions}."
+          added: "añadir"
+          renamed: "renombrar"
+          dropped: "eliminar"
+          join: "%{list} y %{last}"
+        footer: "Los cambios se preparan en el diagrama. Nada se ejecuta hasta Aplicar."
+        footer_canvas: "lienzo"
+        none: "ninguno"
+        revert: "Revertir"
+        drop: "Eliminar"
+        drop_note: "los datos de esta columna se eliminan"
+        drop_confirm: "¿Eliminar esta fila?"
+        col:
+          name: "Nombre"
+          type: "Tipo"
+          nullable: "Nulo"
+          default: "Defecto"
+          key: "Clave"
+        kind:
+          primary_key: "CLAVE PRIMARIA"
+          foreign_key: "CLAVE FORÁNEA"
+          unique: "ÚNICA"
+          check: "CHECK"
+        placeholder:
+          value: "Valor"
+        changes:
+          one: "%{count} cambio"
+          many: "%{count} cambios"
+        constraints_count:
+          one: "%{count} restricción"
+          many: "%{count} restricciones"
+        form:
+          name: "Nombre"
+          columns: "Columnas"
+          ref_table: "Tabla referenciada"
+          ref_columns: "Columnas referenciadas"
+          on_delete: "Al eliminar"
+          on_update: "Al actualizar"
+          expression: "Expresión"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "Clave foránea"
+          title_unique: "Restricción única"
+          title_check: "Restricción check"
+          hint_constraint: "restricción"
+          hint_this_table: "esta tabla"
+          hint_schema_table: "esquema.tabla"
+          stage_add: "Agregar restricción"
+          stage_change: "Preparar cambio"
     error:
       connection_unavailable: La conexión no existe o no está activa
       fetch_table_details_failed: "Error al obtener los detalles de la tabla: %{error}"
@@ -3850,6 +4138,10 @@ document:
       compact: Compacto
       left_right: De izquierda a derecha
       snowflake: Copo de nieve
+    find:
+      title: "Buscar tabla"
+      placeholder: "Busca una tabla por nombre…"
+      no_match: "Ninguna tabla coincide con \"%{query}\""
     menu:
       copy_as: Copiar como
       copy_as_dbml: Copiar como DBML
@@ -3880,6 +4172,8 @@ document:
       sql_copied: Esquema exportado como SQL (copiado al portapapeles)
       sql_failed: "Error al exportar como SQL: %{error}"
     toolbar:
+      mode_view: "Ver"
+      mode_edit: "Editar"
       arrange: Organizar
       counter: "%{tables} tablas · %{relations} relaciones"
       export: Exportar
@@ -4333,9 +4627,25 @@ dump_analysis:
   error:
     no_dialog: El selector de archivos no está disponible en este entorno.
     unsupported_extension: "Ningún controlador registrado puede analizar un archivo “.%{extension}”."
+environment_safety:
+  refused_read_only: "Esta conexión es de solo lectura según sus reglas de seguridad. Aquí solo se ejecutan sentencias que leen datos."
+  refused_destructive: "La regla de entorno de esta conexión bloquea las operaciones destructivas. La sentencia no se ejecutó."
+  queued: "La regla de entorno de esta conexión exige aprobación. La sentencia se puso en cola para aprobación y no se ejecutó. Ejecútala de nuevo cuando esté aprobada."
+  approval_requires_mcp: "La regla de entorno de esta conexión exige aprobación, que requiere la función MCP. La sentencia no se ejecutó."
+  approval_unavailable: "La regla de entorno de esta conexión exige aprobación, y esta acción no tiene un flujo de aprobación. La acción no se ejecutó."
+  warning: "El entorno de esta conexión tiene una regla de seguridad: esta sentencia modifica datos."
+  not_run_title: "Sentencia no ejecutada"
+  warning_title: "Regla de seguridad: %{rule}"
+  queued_title: "En cola para aprobación"
+  rule_line: "Regla: %{rule}"
+  confirmation_missing: "La regla de entorno de esta conexión exige confirmación escrita y esta sentencia no se confirmó. La sentencia no se ejecutó."
+  environment_rule_line: "Regla de %{environment}: %{rule}"
+  connection_rule_line: "Regla de la conexión: %{rule}"
+  no_rule_line: "%{environment} no tiene regla de seguridad."
 errors:
   action:
     view_in_audit: Ver en auditoría
+    diagnose: Diagnosticar
   correlation:
     detail: "Correlación: %{id}"
     clipboard: "%{summary}\nCorrelación: %{id}"
@@ -4359,6 +4669,7 @@ form:
     dynamic_auth_profile_required: Las fuentes de valores dinámicos requieren un perfil de autenticación. Selecciona uno en la pestaña Acceso.
     auth_profile_no_provider: "El perfil de autenticación seleccionado '%{name}' no tiene un proveedor registrado para fuentes de valores dinámicos."
     unknown_hook: "Hook de %{label} desconocido '%{token}'. Configúralo en Configuración > Hooks"
+    environment_not_found: "El entorno seleccionado ya no existe. Elige un entorno en la pestaña Principal."
   action:
     updating: Actualizando
     saving: Guardando
@@ -4372,6 +4683,7 @@ form:
     test_cleanup_warning: "%{primary_error} (advertencia de limpieza: %{cleanup_error})"
     detached_hook_cleanup_failed: "No se pudieron liberar las tareas de hook de prueba independientes para el perfil '%{profile_name}' (%{profile_id}); IDs de tarea con alcance [%{task_ids}]: %{error}"
     aws_credentials_missing: "No se pudieron resolver las credenciales de AWS para el perfil '%{name}'. Agrega las credenciales a ~/.aws/credentials (o usa variables de entorno / rol de IAM) y vuelve a intentarlo. DBFlux no almacena claves de acceso de AWS: las credenciales se leen directamente desde el SDK de AWS."
+    uri_only_options: "Para usar %{options}, mantén el modo URI de conexión. Elimina estas opciones para cambiar a Campos."
     pipeline_stage_failed: "Etapa de la canalización '%{stage}': %{source}"
   task:
     test_connection: "Probar conexión — %{name}"
@@ -4568,8 +4880,8 @@ modals:
   mutation_confirm:
     title: Confirmar mutación
     sample_unavailable: Vista previa de muestra no disponible
-    type_to_confirm_label: "Escribe el nombre de la tabla para confirmar:"
-    type_to_confirm_placeholder: Escribe el nombre de la tabla
+    type_to_confirm_label: "Escribe %{text} para confirmar:"
+    type_to_confirm_placeholder: "Escribe para confirmar"
     opt_in_label: Entiendo que esta operación modificará datos
     cancel: Cancelar
     confirm: Confirmar
@@ -4589,10 +4901,19 @@ modals:
     change:
       new_column: columna nueva
       removed: eliminada
+      renamed: renombrada
       type_changed: tipo modificado
       nullability_changed: nulabilidad modificada
       pk_changed: PK modificada
-      fk_changed: FK modificada
+      fk_added: "FK agregada"
+      fk_modified: "FK modificada"
+      fk_removed: "FK eliminada"
+      unique_added: "única agregada"
+      unique_modified: "única modificada"
+      unique_removed: "única eliminada"
+      check_added: "check agregada"
+      check_modified: "check modificada"
+      check_removed: "check eliminada"
       default_changed: valor por defecto modificado
       index_added: índice agregado
       index_removed: índice eliminado
@@ -4783,8 +5104,29 @@ palette:
       name: "Abrir acciones del panel…"
     analyze_dump_file:
       name: "Analizar volcado de base de datos…"
+    schema_toggle_edit:
+      name: "Esquema: Cambiar entre Ver y Editar"
+    schema_add_table:
+      name: "Esquema: Agregar tabla"
+    schema_add_column:
+      name: "Esquema: Agregar columna"
+    schema_foreign_key:
+      name: "Esquema: Crear clave foránea"
+    schema_rename_table:
+      name: "Esquema: Renombrar tabla"
+    schema_review_changes:
+      name: "Esquema: Revisar cambios"
+    schema_discard_changes:
+      name: "Esquema: Descartar cambios"
+    schema_design:
+      name: "Esquema: Diseñar esquema…"
+    schema_find_table:
+      name: "Esquema: Buscar tabla…"
+    schema_apply_changes:
+      name: "Esquema: Aplicar cambios…"
   category:
     editor: Editor
+    schema: Esquema
     tabs: Pestañas
     results: Resultados
     connections: Conexiones
@@ -5250,6 +5592,19 @@ settings:
       layout_left_right: Diseño izquierda-derecha
       layout_snowflake: Diseño copo de nieve
       layout_compact: Diseño compacto
+      schema_toggle_edit: Cambiar entre Ver y Editar
+      schema_add_table: Agregar tabla
+      schema_add_column: Agregar columna
+      schema_foreign_key: Crear clave foránea
+      schema_discard_changes: Descartar cambios de esquema
+      schema_design: "Diseñar esquema"
+      schema_find_table: "Buscar tabla"
+      schema_apply_changes: "Aplicar cambios del esquema"
+      schema_add_constraint: "Agregar restricción"
+      schema_rename_table: "Renombrar tabla"
+      schema_revert_row: "Revertir fila"
+      schema_review_changes: "Revisar cambios del esquema"
+      schema_review_group_by: "Agrupar la revisión por tabla u orden de aplicación"
       extend_select_left: Extender selección a la izquierda
       extend_select_right: Extender selección a la derecha
       move_to_row_start: Ir al inicio de la fila
@@ -5328,6 +5683,7 @@ settings:
       notifications: Notificaciones
       query_builder: "Constructor de consultas"
       document_builder: "Constructor de documentos"
+      schema_inspector: "Inspector de esquema"
       chart: "Gráfico"
       dashboard: "Panel de control"
       add_panel_picker: "Selector de panel"
@@ -5817,6 +6173,47 @@ settings:
       host_and_user_required: El host y el usuario son obligatorios
       save_failed: "No se pudieron guardar los perfiles de túnel SSH: %{error}"
       delete_failed: "No se pudo eliminar el perfil de túnel SSH: %{error}"
+      test_failed: "Falló la prueba del túnel SSH: %{error}"
+    host_key:
+      unknown_title: "Clave de host desconocida"
+      unknown_body: "Este host aún no está registrado. Compara esta huella por un canal en el que ya confíes — la consola del proveedor, no esta conexión — antes de confiar en el host."
+      presented_fingerprint: "Huella presentada"
+      trust: "Confiar en este host"
+      trust_hint: "Registra exactamente esta huella. Una clave que cambie antes de que hagas clic se rechaza."
+      changed_title: "La clave de host cambió"
+      changed_body: "Este host presentó una clave distinta de la registrada. Puede ser un servidor reconstruido, o alguien respondiendo en su lugar. DBFlux se detuvo antes de enviar las credenciales SSH o una consulta de base de datos."
+      recorded: "Registrada"
+      presented_now: "Presentada ahora"
+      mismatch: "no coincide"
+      attack_title: "Esto puede ser un ataque"
+      attack_body: "Aquí no hay acción de confianza. Si reconstruiste este host, elimina su clave en Claves de host registradas y prueba de nuevo para comparar la clave nueva. Si no lo hiciste, trata la conexión como interceptada."
+      trust_failed_title: "No se pudo confiar en este host"
+      trust_failed: "Falló la confianza en este host: %{error}"
+      open_settings: "Abrir Ajustes"
+      open_settings_hint: "Abre Túneles SSH en Claves de host registradas, donde puedes eliminar la clave anterior."
+    host_keys:
+      title: "Claves de host registradas"
+      hint: "Hosts en los que este equipo confía para túneles SSH. Al eliminar una clave, la próxima conexión rechaza el host hasta que vuelvas a confiar en él."
+      empty: "No hay claves de host registradas"
+      remove: "Eliminar"
+      remove_aria: "Eliminar la clave registrada de %{host}"
+      load_failed: "No se pudieron leer las claves de host registradas: %{error}"
+      remove_failed: "No se pudo eliminar la clave de host registrada: %{error}"
+      search_placeholder: "Buscar host, puerto o huella"
+      search_aria: "Buscar claves de host registradas"
+      count: "· %{total}"
+      count_filtered: "· %{shown} de %{total}"
+      thousands_separator: "."
+      count_aria: "%{total} claves de host registradas"
+      count_filtered_aria: "%{shown} de %{total} claves de host registradas"
+      clear_filter: "Quitar filtro"
+      no_match: "Ninguna clave de host registrada coincide con “%{query}”"
+      no_match_hint: "La búsqueda abarca el host, el puerto y la huella SHA256."
+      arrived_hint: "Filtrado por el host de la advertencia de clave cambiada. Elimina su clave y vuelve a probar el túnel para comparar la nueva huella."
+      sorted: "Ordenado por host y luego por puerto"
+      hint_move: "Mover"
+      hint_jump: "Saltar"
+      hint_remove: "Eliminar"
   proxies:
     group:
       authentication: "Autenticación"
@@ -5917,6 +6314,40 @@ settings:
       save_failed_copy: "No se pudo guardar: %{error}"
     toast:
       saved: Ajustes de auditoría guardados.
+  environments:
+    title: "Entornos"
+    subtitle: "Nombra dónde se ejecutan las conexiones y decide qué hace DBFlux antes de que un cambio las alcance."
+    built_in: "Integrados"
+    custom: "Personalizados"
+    column_tag: "Etiqueta"
+    column_name: "Nombre"
+    column_tone: "Tono"
+    column_rule: "Regla de seguridad"
+    built_in_badge: "Integrado"
+    built_in_locked: "Los entornos integrados no se pueden renombrar ni eliminar"
+    delete: "Eliminar entorno"
+    name_aria: "Nombre del entorno"
+    tone_aria: "Tono de %{name}"
+    rule_aria: "Regla de seguridad de %{name}"
+    empty_title: "Aún no hay entornos personalizados"
+    empty_body: "Añade uno abajo para conexiones que no sean Desarrollo, Staging o Producción, como QA o una demo."
+    add_title: "Añadir entorno"
+    name_label: "Nombre"
+    name_placeholder: "Por ejemplo, Preproducción"
+    name_help: "Se muestra como una etiqueta corta en pestañas, filas de la barra lateral y la barra de estado."
+    tone_label: "Tono"
+    tone_help: "Los tonos salen de la paleta de la aplicación, así las etiquetas se leen bien en oscuro y claro."
+    rule_label: "Regla de seguridad"
+    rule_help: "Se aplica a todas las conexiones de este entorno."
+    add_button: "Añadir entorno"
+    used_by_one: "%{name} lo usa 1 conexión."
+    used_by_many: "%{name} lo usan %{count} conexiones."
+    used_hint: "Muévelas a otro entorno antes de eliminarlo."
+    name_required: "Escribe un nombre para el entorno."
+    name_taken: "Ya existe un entorno llamado %{name}."
+    save_failed: "No se pudo guardar el entorno: %{error}"
+    delete_failed: "No se pudo eliminar el entorno: %{error}"
+    load_failed: "No se pudieron leer los entornos: %{error}"
   snippets:
     header:
       title: "Fragmentos"
@@ -5985,6 +6416,7 @@ settings:
     proxies: "Proxies"
     auth_profiles: "Perfiles de autenticación"
     connection: "Conexiones"
+    environments: "Entornos"
     hooks: Hooks
     drivers: Drivers
     services: "Servicios RPC"
@@ -6042,6 +6474,8 @@ sidebar:
     browse_event_streams: Explorar flujos de eventos
     view_schema: Ver esquema
     view_schema_diagram: Ver diagrama de esquema
+    edit_structure: "Editar estructura…"
+    design_schema: "Diseñar esquema…"
     view_relationships: Ver relaciones
     refresh: Actualizar
     generate_sql: Generar SQL
@@ -6056,12 +6490,16 @@ sidebar:
     drop_collection: Eliminar colección
     connect: Conectar
     retry_connect: Reintentar
+    diagnose: "Diagnosticar…"
     dismiss_error: Descartar error
     disconnect: Desconectar
     edit: Editar
     duplicate: Duplicar
     rename: Renombrar
     export_ellipsis: Exportar…
+    copy_to_machine: Copiar a una máquina…
+    replace_remote_secret: "Reemplazar secreto…"
+    remove_remote_profile: "Eliminar de la máquina…"
     import_ellipsis: Importar…
     compare_schema: Comparar esquema…
     move_to: Mover a
@@ -6651,6 +7089,8 @@ notifications:
     alert_body: "%{client} quiere ejecutar %{tool} (%{classification}) en %{connection}"
     alert_body_many: "%{count} solicitudes MCP esperan tu aprobación"
     meta: "%{connection} · %{client} · %{waiting}"
+    meta_machine: "%{machine} · %{connection} · %{client} · %{waiting}"
+    stale: "último estado conocido"
     review: Revisar
   update:
     meta: "%{channel} · tienes %{current} · revisado %{ago}"
@@ -6660,3 +7100,591 @@ notifications:
     later: Más tarde
   task:
     finished: "%{task} terminó"
+connection_diagnostics:
+  tab: "Diagnóstico"
+  badge_failed: "Falló"
+  action:
+    diagnose: "Diagnosticar"
+    stop: "Detener"
+    copy_markdown: "Copiar como Markdown"
+    run_again: "Ejecutar de nuevo"
+    go_to_authentication: "Ir a Autenticación"
+  copied: "Informe de diagnóstico copiado como Markdown"
+  group:
+    reach_server: "Llegar al servidor"
+    use_database: "Usar la base de datos"
+  title:
+    failed: "%{step} falló en el paso %{number} de 10"
+    passed: "Todas las comprobaciones compatibles pasaron"
+    stopped: "Diagnóstico detenido"
+    running: "Diagnosticando %{name}…"
+    degraded:
+      one: "Conectado, con 1 cosa que revisar"
+      many: "Conectado, con %{count} cosas que revisar"
+  idle:
+    title: "Aún no se ha ejecutado ningún diagnóstico"
+    body: "Diagnosticar revisa la configuración, la red, TLS, el inicio de sesión, los permisos y una consulta segura, paso a paso. Todas las comprobaciones son de solo lectura."
+  subtitle:
+    read_only: "las comprobaciones son de solo lectura"
+    unsupported:
+      one: "1 comprobación no está disponible para este driver"
+      many: "%{count} comprobaciones no están disponibles para este driver"
+    running: "Paso %{number} de 10 · cada comprobación es de solo lectura · Detener conserva los pasos terminados"
+  count:
+    passed: "%{count} correctas"
+    warning: "%{count} con aviso"
+    limited: "%{count} limitadas"
+    failed: "%{count} fallidas"
+    not_supported: "%{count} no compatibles"
+    skipped: "%{count} omitidas"
+    pending: "%{count} pendientes"
+  row:
+    running: "En curso…"
+  detail:
+    not_a_failure: "No es un fallo"
+  footnote: "No compatible y Omitida nunca hacen fallar un informe. Copiar como Markdown reemplaza contraseñas, tokens y credenciales en URI por [REDACTED]."
+  error:
+    interrupted: "El diagnóstico se detuvo de forma inesperada"
+    password_unreadable: "No se pudo leer la contraseña guardada del llavero del sistema (puede estar bloqueado). Desbloquéalo y vuelve a ejecutar el diagnóstico, o escribe la contraseña."
+  label:
+    title: "Diagnóstico de conexión"
+    profile: "Perfil"
+    driver: "Driver"
+    verdict: "Veredicto"
+    counts: "Comprobaciones"
+    total_duration: "Duración"
+    step: "Paso"
+    outcome: "Resultado"
+    summary: "Resumen"
+    duration: "Duración"
+    suggested_fix: "Solución sugerida"
+  step:
+    configuration: "Configuración"
+    dns: "DNS"
+    tunnel_and_proxy: "Túnel y proxy"
+    network_reachability: "Alcance de red"
+    tls: "TLS"
+    authentication: "Autenticación"
+    database_selection: "Selección de base de datos"
+    basic_permissions: "Permisos básicos"
+    metadata_access: "Acceso a metadatos"
+    safe_query: "Consulta segura"
+  outcome:
+    passed: "Correcta"
+    warning: "Aviso"
+    limited: "Limitada"
+    failed: "Fallida"
+    not_supported: "No compatible"
+    skipped: "Omitida"
+  verdict:
+    passed: "Correcto"
+    degraded: "Degradado"
+    failed: "Fallido"
+    stopped: "Detenido"
+  summary:
+    unknown: "desconocido"
+    configuration_valid: "La configuración es válida"
+    resolved: "Resuelto a %{addresses}"
+    no_tunnel_or_proxy: "Sin túnel ni proxy configurado"
+    tunnel_and_proxy_ready: "El túnel y el proxy están listos"
+    reachable: "Se alcanzó %{address} en %{latency}"
+    tls_negotiated: "%{version} con %{cipher}"
+    tls_not_used: "La conexión no está cifrada"
+    authenticated:
+      both: "Sesión iniciada como %{user} en el servidor %{server_version}"
+      user_only: "Sesión iniciada como %{user}"
+      version_only: "Sesión iniciada en el servidor %{server_version}"
+      neither: "Sesión iniciada"
+    database_selected: "Usando la base de datos %{database}"
+    privileges_writable: "%{user} puede escribir"
+    privileges_read_only: "%{user} es de solo lectura"
+    privileges_unknown: "No se pudieron determinar los privilegios de escritura"
+    metadata_listed:
+      one: "Se listó 1 objeto"
+      many: "Se listaron %{count} objetos"
+    query_answered: "La consulta respondió en %{latency}"
+    slow_response: "Respuesta lenta: %{latency}"
+    skipped_needs_sign_in: "Requiere un inicio de sesión correcto"
+    skipped_earlier_step_failed: "Un paso anterior falló"
+    skipped_cancelled: "Detenido antes de este paso"
+    not_supported_by_driver: "No compatible con este driver"
+    not_applicable: "No aplica a esta conexión"
+  fix:
+    check_configuration: "Revisa los ajustes de la conexión."
+    check_host_name: "Comprueba el nombre del host y la configuración de DNS."
+    check_network_path: "Comprueba el puerto, el firewall y que el servidor esté en ejecución."
+    check_tunnel_and_proxy: "Comprueba los ajustes del túnel SSH y del proxy."
+    check_tls_settings: "Comprueba el modo TLS y los certificados."
+    check_credentials: "Comprueba el nombre de usuario, la contraseña y el perfil de autenticación."
+    check_database_name: "Comprueba que la base de datos exista y sea accesible."
+    request_privileges: "Pide a un administrador que otorgue los privilegios que faltan."
+    retry_later: "Reintenta más tarde o comprueba la carga del servidor."
+machines:
+  editor:
+    runs_on: "Se ejecuta en %{machine}."
+    runs_on_detail: "Las consultas, el esquema y los resultados viajan por SSH desde %{machine}. Nada se ejecuta en este equipo."
+    on_machine: "en %{machine}"
+    state:
+      unreachable: "inaccesible"
+      keyring_locked: "bloqueado"
+  result:
+    footer:
+      stopped_at_rows: "Se detuvo en %{rows} filas en %{machine} — afina la consulta para ver el resto"
+      stopped_at_bytes: "Se detuvo en %{size} en %{machine} — afina la consulta para ver el resto"
+      first_page_only: "Solo están disponibles las primeras %{rows} filas — %{machine} no pudo conservar más páginas (%{reason}). Vuelve a ejecutar la consulta, o añade LIMIT / OFFSET, para ver más."
+      loading_rows: "Cargando filas %{from}–%{to} de %{machine}…"
+  profiles:
+    listing_failed: "No se pudieron listar los perfiles en %{machine}"
+    list_failed_detail: "list_profiles falló: %{cause}"
+    unexpected_reply: "La máquina respondió con algo que no es una lista de perfiles"
+  confirm:
+    confirmed_on: "Confirmado en %{machine}. La máquina comprueba la frase y la ejecuta una sola vez."
+    expired_title: "La confirmación venció"
+    expired_body: "%{machine} no recibió la frase a tiempo y no ejecutó la sentencia. Ejecútala de nuevo para que te lo pida otra vez."
+  group:
+    local: "Este equipo"
+  section:
+    link: "Enlazar una máquina"
+    load_failed: "No se pudieron leer las máquinas enlazadas"
+  row:
+    attempt: "intento %{attempt}"
+    attempt_retry: "intento %{attempt} · reintento en %{seconds} s"
+  state:
+    locked: "bloqueado"
+    no_store: "sin almacén"
+    not_enrolled: "sin inscribir"
+    connecting: "conectando"
+    disconnected: "desconectada"
+    unreachable: "inaccesible"
+    host_key_changed: "clave de host cambiada"
+    no_ed25519_key: "sin clave ed25519"
+    keyring_locked: "llavero bloqueado"
+    pin_altered: "fijación alterada"
+    pin_file_unsafe: "archivo de fijación inseguro"
+  hint:
+    not_enrolled: "clave de host aún sin fijar"
+    disconnected: "enlace cerrado"
+  action:
+    unlock: "Desbloquear"
+    enroll: "Inscribir"
+    connect: "Conectar"
+    disconnect: "Desconectar"
+    details: "Detalles"
+    check_again: "Comprobar de nuevo"
+    unlink: "Desenlazar"
+  menu:
+    unlock: "Desbloquear secretos…"
+    enroll: "Inscribir clave de host…"
+    connect: "Conectar"
+    disconnect: "Desconectar"
+    details: "Detalles…"
+    check_again: "Comprobar de nuevo"
+    unlink: "Desenlazar máquina…"
+  link:
+    title: "Enlazar una máquina"
+    step_machine: "Máquina"
+    step_host_key: "Clave de host"
+    name: "Nombre"
+    port: "Puerto"
+    host: "Host"
+    user: "Usuario"
+    identity: "Archivo de identidad (opcional)"
+    identity_hint: "Ruta absoluta. Si se indica, ssh ofrece solo esta clave. Los accesos por contraseña e interactivos por teclado están desactivados y ssh nunca pregunta."
+    socket: "Socket del operador en el servidor"
+    bridge_note: "El enlace ejecuta ssh -F /dev/null sin host de salto, sin reenvío de agente y sin comando local. No se envía nada al servidor hasta que su clave de host esté fijada."
+    cancel: "Cancelar"
+    read_key: "Leer la clave de host"
+    scan_kept_fields: "Los campos de nombre, usuario, archivo de identidad y socket están como los dejaste."
+  host_key:
+    title: "Clave de host de %{host}"
+    intro: "Compara esta huella con la que el servidor muestra en su propia consola y devuélvela abajo. No la leas por SSH a este servidor: aún no hay nada fijado, así que esa sesión no prueba nada."
+    console_label: "En la consola del servidor, desde el proveedor u otro canal en el que ya confíes"
+    copy_command: "Copiar comando"
+    presented: "Presentada por %{address} (ssh-keyscan, sin enviar credenciales)"
+    warning_title: "Léela en la consola, no desde esta máquina"
+    warning_body: "ssh-keyscan pregunta a quien responda en esa dirección. Fijar lo que muestra sin comparar fijaría a quien responda."
+    typed_label: "Huella que leíste en la consola"
+    typed_placeholder: "SHA256:…"
+    note: "La comparación es exacta. No se escribe nada hasta que coincida: ni la fijación, ni la copia del llavero, ni el registro de la máquina. Cerrar este diálogo no escribe nada."
+    fetching_title: "Pidiendo a %{address} su clave de host ssh-ed25519"
+    fetching_body: "ssh-keyscan no envía credenciales. Se rinde a los 15 segundos."
+    fetching_note: "No se escribe nada mientras se obtiene la clave."
+    back: "Atrás"
+    pin: "Fijar clave de host y enlazar"
+    nothing_written_title: "No se escribió nada"
+  changed:
+    title: "Clave de host cambiada: %{name}"
+    body: "El servidor no presentó la clave de host fijada para %{name}. DBFlux se detuvo antes de enviar credenciales, consultas o perfiles."
+    pinned_label: "Huella fijada, del registro de esta máquina"
+    hard_stop_title: "Sin reintento, sin accept-new, sin anulación"
+    hard_stop_body: "El enlace permanece detenido hasta que lo desenlaces."
+    advice: "Si reconstruiste o moviste este host, desenlaza la máquina e inscríbela de nuevo comparando la nueva huella en la consola. Si no lo hiciste, trata el VPS como comprometido: su usuario de DBFlux, su registro de auditoría y los secretos que guarda están afectados."
+    altered_title: "Fijación alterada: %{name}"
+    altered_body: "El archivo de fijación y su copia del llavero no coinciden, o el llavero no tiene copia. DBFlux se detuvo antes de enviar credenciales, consultas o perfiles."
+    altered_advice: "Alguien cambió la fijación fuera de la inscripción. Desenlaza la máquina e inscríbela de nuevo comparando la huella en la consola."
+    copy: "Copiar detalles"
+    close: "Cerrar"
+    unlink: "Desenlazar máquina"
+  admin:
+    affects_title: "Qué afecta"
+    cancel: "Cancelar"
+    close: "Cerrar"
+    loading: "Preguntando a la máquina qué toca esto…"
+    progress_note: "Cerrar este diálogo no detiene la eliminación. El resultado aparece como notificación y la fila sale de la barra lateral cuando la máquina lo confirma."
+    row_removing: "eliminando"
+    row_replacing: "reemplazando"
+    kind:
+      database_password:
+        short: "contraseña de la base de datos"
+        title: "Contraseña de la base de datos"
+      tunnel_password:
+        short: "contraseña del túnel SSH"
+        title: "Contraseña del túnel SSH"
+      tunnel_private_key:
+        short: "clave privada del túnel SSH"
+        title: "Clave privada del túnel SSH"
+      proxy_password:
+        short: "contraseña del proxy"
+        title: "Contraseña del proxy"
+      tls_client_certificate:
+        short: "certificado y clave de cliente TLS"
+        title: "Certificado y clave de cliente TLS"
+    refused:
+      check_again: "Comprobar de nuevo"
+      try_again: "Reintentar"
+      unlock: "Desbloquear %{machine}…"
+      gone: "La máquina ya no tiene esa conexión. Su lista se actualiza sola."
+      not_carried: "Esta conexión no tiene ese secreto."
+      not_supported: "Esta máquina no administra sus conexiones desde aquí. Actualiza su servidor."
+      other_title: "La máquina lo rechazó"
+      store_locked_cause: "El almacén de secretos de la máquina está bloqueado."
+      store_locked_title: "El almacén de secretos de %{machine} está bloqueado"
+      unreachable_title: "%{machine} no responde"
+    remove:
+      title: "¿Eliminar %{name} de %{machine}?"
+      lead: "%{name} se elimina en %{machine} junto con los secretos guardados para ella. Nada cambia en este equipo."
+      removed_title: "Se elimina en %{machine}"
+      removed_connection: "La conexión: %{name}, %{driver}"
+      removed_secrets: "Sus secretos guardados: %{kinds}"
+      removed_tunnel: "El túnel SSH en línea %{host}, que solo usa esta conexión"
+      kept_title: "No se toca"
+      kept_database: "La base de datos y todo lo que contiene"
+      kept_others: "Otras conexiones de la máquina y cualquier copia de %{name} en este equipo"
+      kept_audit: "Las filas de auditoría ya escritas sobre %{name}"
+      no_pending_title: "No hay aprobaciones pendientes en %{name}"
+      no_pending_body: "Se rechaza la eliminación mientras haya alguna pendiente, para que ninguna llamada espere en una conexión que ya no existe."
+      pending_title: "Aprobaciones pendientes en %{name}: %{count}"
+      pending_body: "La máquina rechaza la eliminación mientras esperan. Decídelas antes en las aprobaciones MCP."
+      no_agents_title: "Ningún agente está vinculado a %{name} por política"
+      no_agents_body: "Ninguna asignación de política nombra esta conexión."
+      agents_title: "Agentes vinculados a %{name} por política: %{count}"
+      agents_body: "%{agents}. Su próxima llamada se rechaza porque la conexión ya no existe. La política no se edita."
+      audited_title: "La eliminación se audita"
+      audited_body: "Quién la eliminó, cuándo y desde qué escritorio. Los valores secretos nunca llegan al registro."
+      undone_title: "No se puede deshacer desde aquí"
+      undone_body: "Para recuperar %{name}, cópiala de nuevo a %{machine} desde este equipo, lo que vuelve a escribir sus secretos. Sin una copia local, la conexión y sus secretos deben introducirse de nuevo."
+      type_name_label: "Escribe el nombre de la conexión para confirmar"
+      type_name_placeholder: "Escribe %{name}"
+      type_name_hint: "%{name} es una conexión de producción. Escribe su nombre exacto para habilitar Eliminar conexión."
+      name_refused: "Ese no es el nombre de la conexión. La máquina emitió un nuevo desafío: escríbelo de nuevo."
+      confirm: "Eliminar conexión"
+      removing: "Eliminando…"
+      progress_heading: "Eliminando %{name}…"
+      progress_title: "Pidiendo a %{machine} que elimine %{name}"
+      progress_body: "%{machine} escribe primero la eliminación en su registro de auditoría y luego borra la conexión y sus secretos. No se borra nada hasta que existe la fila de auditoría."
+      failed_title: "No se pudo eliminar %{name}"
+      still_there: "%{name} sigue en %{machine}. La conexión y sus secretos siguen en su sitio, así que puedes reintentar."
+      gone: "%{name} ya no está en %{machine}. No se eliminó nada."
+      refused_pending: "%{machine} rechazó la eliminación. Hay llamadas en espera de una persona en %{name} (%{count}); eliminarla ahora las dejaría esperando en una conexión que ya no existe. No se eliminó nada."
+      pending_line: "%{actor} · esperando %{waiting}"
+      pending_cause: "Hay aprobaciones pendientes en la conexión: %{count}."
+      pending_hint: "Apruébalas o recházalas en las aprobaciones MCP y vuelve a eliminar la conexión. La máquina lo comprueba de nuevo en el momento de la eliminación, así que la cuenta puede diferir de la confirmación."
+      open_approvals: "Abrir aprobaciones de %{machine}"
+      store_locked_body: "Eliminar una conexión borra sus secretos del almacén de la máquina, así que se rechaza hasta desbloquear el almacén (secrets_locked). No se eliminó nada."
+      audit_title: "No eliminada: no se pudo escribir la fila de auditoría"
+      audit_body: "%{machine} escribe la eliminación en su registro de auditoría antes de borrar nada, y no pudo (audit_unavailable). No se aplicó nada. Reintenta; si sigue fallando, revisa la base de datos de auditoría de la máquina."
+      unreachable_lead: "%{name} sigue en la máquina. No se le envió nada."
+      unreachable_body: "El enlace reintenta solo. Vuelve a eliminar la conexión cuando la máquina esté conectada."
+      unreachable_hint: "Si el enlace cae después de enviar la petición, la máquina puede haberla aplicado. El árbol de Conexiones muestra la verdad cuando vuelve el enlace; compruébalo antes de reintentar."
+      done_title: "Se eliminó %{name} de %{machine}"
+      done_body: "La conexión y sus secretos guardados están borrados. %{count} agentes vinculados a ella por política serán rechazados en su próxima llamada. La eliminación está en el registro de auditoría de la máquina."
+      done_body_one: "La conexión y sus secretos guardados están borrados. 1 agente vinculado a ella por política será rechazado en su próxima llamada. La eliminación está en el registro de auditoría de la máquina."
+      done_body_none: "La conexión y sus secretos guardados están borrados. La eliminación está en el registro de auditoría de la máquina."
+      durability_title: "Eliminada, pero puede no sobrevivir a una caída"
+      durability_body: "%{machine} aplicó la eliminación, pero no pudo sincronizar el directorio de su almacén en disco. Revisa el disco de la máquina."
+    replace:
+      title: "Reemplazar un secreto de %{name}"
+      lead: "Define un valor nuevo para un secreto de %{name} en %{machine}. El valor guardado no se muestra y no se puede leer."
+      stored: "guardado"
+      not_stored: "nada guardado"
+      unknown_stored: "almacén bloqueado"
+      not_set: "no definido en esta conexión"
+      absent: "esta conexión no lo tiene"
+      nothing_to_replace: "Esta conexión no tiene ningún secreto que se pueda reemplazar desde aquí."
+      new_password: "Contraseña nueva"
+      new_password_placeholder: "Escribe o pega la contraseña nueva"
+      new_key: "Clave privada nueva"
+      new_passphrase: "Frase de la clave (déjala vacía si no tiene)"
+      new_passphrase_placeholder: "Escribe o pega la frase de la clave"
+      show: "Mostrar el valor"
+      hide: "Ocultar el valor"
+      new_certificate: "Certificado de cliente nuevo"
+      new_tls_key: "Clave de cliente nueva"
+      confirm: "Reemplazar secreto"
+      replacing: "Reemplazando…"
+      no_pending_title: "No hay aprobaciones esperando en esta conexión"
+      no_pending_body: "No hay nada en espera de una persona, así que la próxima conexión usa el valor nuevo."
+      pending_title: "%{count} aprobaciones pendientes se ejecutan con el valor nuevo"
+      pending_title_one: "1 aprobación pendiente se ejecuta con el valor nuevo"
+      pending_body: "%{tools} en %{name} esperan a una persona. Cuando se aprueben, se conectan con lo que definas ahora."
+      agents_title: "Agentes vinculados por política: %{count}"
+      agents_body: "%{agents} conservan su acceso. La política no se edita; su próxima conexión usa el valor nuevo."
+      audited_title: "El reemplazo se audita, el valor no"
+      audited_body: "Quién reemplazó qué secreto, cuándo y desde qué escritorio. El valor anterior se sobrescribe y no se puede leer."
+      not_the_server_title: "Esto cambia lo que guarda DBFlux, no el servidor"
+      not_the_server_body: "El valor nuevo ya debe ser válido en la base de datos o el bastión. No se cambia allí, y uno incorrecto hace fallar la próxima conexión. Las sesiones abiertas de la conexión se cierran, también las de los agentes."
+      shape:
+        title: "No enviado: el valor tiene un formato incorrecto"
+        empty: "No se escribió nada."
+        certificate: "No es un certificado PEM. Debe empezar con -----BEGIN CERTIFICATE----- y terminar con su línea END. No se envió nada."
+        tls_key: "No es una clave PEM que un cliente TLS pueda usar. Debe empezar con -----BEGIN PRIVATE KEY----- (o la forma RSA o EC) y terminar con su línea END. No se envió nada."
+        private_key: "No es una clave privada PEM. Debe empezar con una línea -----BEGIN … PRIVATE KEY----- y terminar con su línea END. No se envió nada."
+        missing_key: "Un certificado se reemplaza junto con su clave. Pega también la clave. No se envió nada."
+        passphrase: "La frase está vacía. Omítela para una clave sin frase. No se envió nada."
+      progress_heading: "Reemplazando %{kind} de %{name}…"
+      progress_title: "Enviando %{kind} nuevo a %{machine}"
+      progress_body: "%{machine} escribe primero el reemplazo en su registro de auditoría y luego sobrescribe el valor guardado. El valor solo viaja por SSH."
+      progress_note: "Cerrar este diálogo no detiene el reemplazo. Este equipo olvidó el valor al enviarlo."
+      failed_title: "No se pudo reemplazar %{kind} de %{name}"
+      dropped: "El valor nuevo no se guardó y este equipo lo descartó. El valor anterior sigue en su sitio."
+      store_locked_body: "Reemplazar un secreto escribe en el almacén de la máquina, así que se rechaza hasta desbloquear el almacén (secrets_locked). Desbloquéalo y vuelve a reemplazar el valor."
+      audit_title: "No reemplazado: no se pudo escribir la fila de auditoría"
+      audit_body: "%{machine} escribe el reemplazo en su registro de auditoría antes de sobrescribir el secreto, y no pudo (audit_unavailable). El valor guardado no cambió. Reintenta; si sigue fallando, revisa la base de datos de auditoría de la máquina."
+      enter_again: "Introducir el valor de nuevo"
+      unreachable_lead: "No se envió nada a la máquina y este equipo descartó el valor nuevo."
+      unreachable_body: "El enlace reintenta solo. Vuelve a reemplazar el valor cuando la máquina esté conectada."
+      unreachable_hint: "Si el enlace cae después de enviar la petición, la máquina puede tener ya el valor nuevo. Reemplazar de nuevo con el mismo valor es inocuo."
+      done_title: "Se reemplazó %{kind} de %{name}"
+      done_body: "Guardado en %{machine}; el valor anterior ya no existe y no se puede leer. Las sesiones abiertas de la conexión se cerraron, así que la siguiente usa el valor nuevo. El reemplazo está en el registro de auditoría de la máquina; el valor no."
+      durability_title: "Reemplazado, pero puede no sobrevivir a una caída"
+      durability_body: "%{machine} aplicó el reemplazo, pero no pudo sincronizar el directorio de su almacén en disco. Revisa el disco de la máquina."
+  unlink:
+    title: "¿Desenlazar %{name}?"
+    intro: "La máquina desaparece del árbol de conexiones y su enlace se cierra."
+    removed_title: "Se elimina de este equipo"
+    removed_record: "El registro de la máquina: nombre, %{address}, usuario y ruta del socket"
+    removed_pin: "La clave de host fijada y su copia en el llavero del sistema"
+    kept_title: "No se toca"
+    kept: "Conexiones, secretos y auditoría en la propia máquina"
+    note_title: "Enlazarla de nuevo es una nueva inscripción"
+    note_body: "Volverás a comparar la huella de su clave de host en la consola. Así también se acepta una clave de servidor cambiada."
+    cancel: "Cancelar"
+    confirm: "Desenlazar máquina"
+    failed_title: "No se pudo desenlazar %{name}"
+    failed_body: "La máquina sigue enlazada. Su registro y su archivo de fijación siguen en su sitio, así que puedes reintentar."
+    failed_banner: "Falló el desenlace"
+    keyring_note: "Si solo no se puede eliminar la copia del llavero, la máquina queda desenlazada y el resto se registra en el log. Está guardado bajo el id de la propia máquina, que ningún enlace posterior reutiliza, así que no puede avalar nada."
+    close: "Cerrar"
+    retry: "Reintentar"
+  failure:
+    unavailable:
+      title: "Las máquinas enlazadas no están disponibles"
+    scan_failed:
+      title: "No se pudo leer la clave de host"
+      guidance: "Revisa el host y el puerto e inténtalo de nuevo. No se guardó nada."
+    no_ed25519:
+      title: "Sin clave de host Ed25519"
+      guidance: "Activa una HostKey Ed25519 en el sshd del servidor e inténtalo de nuevo."
+    keyscan_missing:
+      title: "No se pudo ejecutar ssh-keyscan"
+      guidance: "Instala el cliente OpenSSH e inténtalo de nuevo."
+    not_confirmed:
+      title: "La huella no se confirmó"
+      differs: "No cambió ninguna fijación, copia del llavero ni registro de máquina. Vuelve a leer la huella en la consola; si sigue difiriendo de la de arriba, algo distinto del servidor está respondiendo."
+      format: "Pega la línea SHA256: completa que imprimió ssh-keygen."
+    stale:
+      title: "Empieza la inscripción de nuevo"
+      guidance: "La huella mostrada puede pertenecer a otro destino."
+    already_enrolled:
+      title: "Ya inscrita"
+    unknown_machine:
+      title: "La máquina ya no existe"
+    not_enrolled:
+      title: "La máquina no está inscrita"
+    already_connected:
+      title: "La máquina ya tiene un enlace"
+    invalid:
+      title: "Se rechaza un campo"
+    pin_not_saved:
+      title: "No se pudo guardar la fijación"
+      keyring: "No se escribió nada: desbloquea el llavero e inténtalo de nuevo."
+      other: "No se escribió nada. Inténtalo de nuevo."
+    store:
+      title: "No se pudo guardar la máquina"
+      guidance: "No se escribió nada. Inténtalo de nuevo."
+  age:
+    seconds: "%{count} s"
+    minutes: "%{count} min"
+    hours: "%{count} h"
+    days: "%{count} d"
+  store:
+    locked_title: "secretos bloqueados"
+    locked_detail: "reiniciada hace %{ago} · %{waiting} esperando"
+    no_store_title: "sin almacén de secretos"
+    no_store_detail: "ejecuta dbflux-server store init en la máquina"
+  copy:
+    title: "Copiar %{name} a una máquina"
+    destination: "Máquina de destino"
+    no_machines: "Todavía no hay ninguna máquina enlazada. Enlaza una desde el árbol de Conexiones."
+    loading: "Leyendo la conexión y sus secretos de este equipo…"
+    missing: "Esta conexión ya no existe en este equipo."
+    name_label: "Nombre en la máquina"
+    name_hint: "Este equipo aplica el nombre antes de enviar la copia y la máquina lo guarda tal cual. El perfil de aquí conserva su propio nombre y se queda donde está."
+    travels: "Qué viaja"
+    would_travel: "Qué viajaría"
+    stays: "Qué se queda en este equipo"
+    profile_title: "Perfil de conexión"
+    tls_title: "TLS en la máquina"
+    tls_verified: "sslmode=%{mode}, lo que la máquina exige para %{driver}"
+    tls_unverified: "La máquina se conecta con TLS verificado; esta conexión usa sslmode=%{mode} aquí, así que allí se rechaza al conectar, nombrando el modo. Define sslmode=verify-full para copiar una conexión que funcione."
+    password_title: "Contraseña"
+    password_line: "al almacén de secretos de la máquina, ligada a este perfil"
+    file:
+      ssh_private_key: "Clave privada SSH"
+      tls_client_key: "Clave de cliente TLS"
+      tls_client_cert: "Certificado de cliente TLS"
+      tls_root_ca: "CA raíz TLS"
+    file_line: "%{path} · el contenido del archivo va al almacén de secretos de la máquina, ligado a este perfil; la ruta se queda aquí"
+    tunnel_title: "Túnel SSH guardado"
+    tunnel_line: "%{name} · %{endpoint} · incluido"
+    tunnel_line_secret: "%{name} · %{endpoint} · incluido, la contraseña va al almacén"
+    proxy_title: "Proxy guardado"
+    proxy_line: "%{name} · incluido"
+    proxy_line_credentials: "%{name} · incluido, las credenciales van al almacén"
+    bastion_title: "Clave de host del bastión"
+    bastion_pinned: "%{fingerprint} · la huella verificada"
+    bastion_missing: "este equipo no tiene registrada ninguna clave del bastión, así que no se fija nada; la máquina solo se conecta a un bastión en el que ya confía"
+    hooks_title: "Hooks"
+    hooks_one: "1 hook: una copia nunca lo lleva y la máquina nunca lo ejecuta"
+    hooks_other: "%{count} hooks: una copia nunca los lleva y la máquina nunca los ejecuta"
+    lua_title: "Lua"
+    lua_one: "1 script: misma regla, se queda aquí"
+    lua_other: "%{count} scripts: misma regla, se quedan aquí"
+    ready_title: "Lista para copiar"
+    ready_body: "Nada de esta conexión se lee de este equipo. La máquina vuelve a comprobar la copia cuando llega y la rechaza con un motivo si algo cambió."
+    blocked_one: "Un valor no puede cruzar el enlace"
+    blocked_other: "%{count} valores no pueden cruzar el enlace"
+    open_settings: "Abrir ajustes de la conexión"
+    locked_title: "El almacén de secretos de %{machine} está bloqueado"
+    locked_body: "Una copia escribe la contraseña y las credenciales del túnel y del proxy en el almacén de la máquina, así que se rechaza hasta que el almacén se desbloquee (secrets_locked). No se envió nada."
+    unlock: "Desbloquear %{machine}…"
+    driver_title: "%{machine} no puede servir %{driver} (driver_unavailable)"
+    driver_body: "Una máquina solo llega a una base de datos con TLS verificado, y %{driver} no tiene ningún modo que la máquina pueda verificar. La máquina rechazaría todas las sesiones de esta conexión, así que no acepta la copia. No se envió nada."
+    driver_served: "Hoy se sirven con TLS verificado: %{drivers}. Un túnel fijado al loopback del propio bastión es la única otra vía."
+    any_machine: "una máquina"
+    footer_note: "La copia viaja solo por SSH; ningún valor llega a un registro ni al detalle de una auditoría. Una máquina sirve una base de datos solo con TLS verificado (verify-full, o su equivalente de cadena más nombre de host), o mediante un túnel fijado al loopback del propio bastión. Las conexiones SQLite, DuckDB, Parquet y CSV no se pueden copiar: una máquina no tiene archivos locales que leer."
+    cancel: "Cancelar"
+    confirm: "Copiar conexión"
+    state:
+      secrets_locked: "secretos bloqueados"
+      no_store: "sin almacén de secretos"
+      cannot_receive: "no puede recibir copias"
+    reason:
+      secrets_locked: "el almacén de secretos está bloqueado; una copia escribe la contraseña en él"
+      no_store: "esta máquina no tiene almacén; ejecuta allí dbflux-server store init"
+      cannot_receive: "este servidor no anuncia copy_profile; actualízalo para copiar conexiones"
+      dialing: "intento %{attempt} · el enlace está marcando"
+      retry: "%{detail} · intento %{attempt} · reintento en %{seconds} s"
+    action:
+      unlock: "Desbloquear…"
+      enroll: "Registrar…"
+    refusal:
+      env:
+        title: "Variable de entorno para %{field}."
+        body: "Lee $%{key} del entorno de este equipo; una máquina no tiene acceso a él."
+      dotenv:
+        title: "Archivo dotenv para %{field}."
+        body: "Clave %{key} de %{path}, un archivo de este equipo."
+      file:
+        title: "Origen de valor de archivo para %{field}."
+        body: "%{path} es una ruta de este equipo. Una máquina solo acepta su propio almacén de secretos y los archivos de su directorio de credenciales de systemd."
+      secret_provider:
+        title: "Proveedor de secretos para %{field}."
+        body: "Proveedor %{provider}, localizador %{locator}: una máquina no lo comparte con este equipo."
+      parameter_provider:
+        title: "Proveedor de parámetros para %{field}."
+        body: "Proveedor %{provider}, nombre %{name}: una máquina no lo comparte con este equipo."
+      auth:
+        title: "Perfil de autenticación."
+        body: "%{name} es un perfil de este equipo; una máquina no puede iniciar sesión como tú."
+      managed:
+        title: "Acceso gestionado."
+        body: "Una máquina no ofrece acceso gestionado."
+      alias:
+        title: "Alias de la configuración SSH."
+        body: "El alias %{alias} vive en el ~/.ssh/config de este equipo; copia su host, puerto y usuario en la conexión."
+      loopback:
+        title: "Host %{host}."
+        body: "Esa dirección es este equipo, no la máquina. Copia una conexión que llegue a la base de datos por la red."
+      file_unreadable:
+        title: "Archivo para %{field}."
+        body: "%{path} no se puede leer en este equipo (%{reason}). Su contenido tiene que viajar con la copia, porque la ruta no significa nada en la máquina."
+      file_too_large:
+        title: "Archivo para %{field}."
+        body: "%{path} supera los %{limit} KiB que el almacén de la máquina guarda por archivo."
+      file_not_pem:
+        title: "Archivo para %{field}."
+        body: "%{path} no es texto PEM: un archivo de certificado o clave empieza con una línea -----BEGIN."
+    result:
+      copied_title: "%{profile} copiada a %{machine} como %{name}"
+      copied_with_secrets: "Guardado en el almacén de secretos de %{machine}: %{items}. Los hooks y Lua se quedaron aquí."
+      item_password: "la contraseña"
+      item_tunnel: "las credenciales del túnel SSH"
+      item_proxy: "las credenciales del proxy"
+      item_files: "los archivos de claves y certificados"
+      copied_plain: "Los hooks y Lua se quedaron aquí."
+      durability_title: "Copiada, pero puede no sobrevivir a un fallo"
+      durability_body: "%{machine} aplicó la copia y la conserva, pero no pudo sincronizar con el disco el directorio de su almacén. Revisa el disco de la máquina."
+      audit_title: "Copia no aplicada"
+      audit_body: "%{machine} no pudo escribir la fila de auditoría de la copia, así que la deshizo. No se copió nada. Inténtalo de nuevo; si sigue fallando, revisa la base de datos de auditoría de la máquina."
+      not_sent: "La copia no se envió"
+  unlock:
+    title: "Desbloquear %{machine}"
+    lead: "Desbloquea el almacén de secretos de %{machine} con su frase de paso."
+    lead_restarted: "%{machine} se reinició hace %{ago}, así que su almacén de secretos arrancó bloqueado. Un VPS nunca se desbloquea solo: eso exige un TPM físico que controles, y un vTPM no cuenta."
+    passphrase: "Frase de paso"
+    show: "Mostrar la frase de paso"
+    hide: "Ocultar la frase de paso"
+    wrong_none: "Frase de paso incorrecta. No quedan intentos: empieza una espera. El almacén sigue bloqueado."
+    wrong_one: "Frase de paso incorrecta. Queda %{count} intento antes de que empiece una espera. El almacén sigue bloqueado."
+    wrong_other: "Frase de paso incorrecta. Quedan %{count} intentos antes de que empiece una espera. El almacén sigue bloqueado."
+    throttled: "Demasiadas frases de paso incorrectas desde tu cuenta en %{machine}. Ese intento no se comprobó. Inténtalo de nuevo en %{seconds} s."
+    audit_title: "No se desbloqueó: no se pudo escribir la fila de auditoría"
+    audit_body: "La frase de paso era correcta, pero %{machine} escribe el desbloqueo en su registro de auditoría antes de abrir el almacén, y no pudo (audit_unavailable). El almacén sigue bloqueado y no se aplicó nada. Inténtalo de nuevo; si sigue fallando, revisa la base de datos de auditoría de la máquina."
+    failed_title: "No se pudo desbloquear %{machine}"
+    unavailable_one: "1 conexión sigue sin estar disponible"
+    unavailable_other: "%{count} conexiones siguen sin estar disponibles"
+    unavailable_body: "%{names} se reanudan en cuanto el almacén se abre."
+    unavailable_body_plain: "Se reanudan en cuanto el almacén se abre."
+    unavailable_none: "Ninguna conexión espera al almacén todavía"
+    unavailable_none_body: "Ninguna conexión de esta máquina guarda en él una contraseña, un secreto de túnel o una credencial de proxy. Las conexiones que copies y sí lo hagan esperarán mientras esté bloqueado."
+    names_and: "%{head} y %{last}"
+    agents_title: "Los agentes son rechazados mientras esté bloqueado"
+    agents_body: "Sus llamadas reciben secrets_locked, %{count} desde el reinicio, y se reanudan en su siguiente llamada después de que desbloquees."
+    memory_title: "La clave vive solo en memoria"
+    memory_body: "Derivada con Argon2id, guardada en memoria no volcable, nunca escrita en disco."
+    audit_note_title: "El desbloqueo se audita"
+    audit_note_body: "Quién desbloqueó, cuándo y desde qué máquina. El contenido del almacén no entra en el registro."
+    no_store_lead: "%{machine} todavía no tiene almacén de secretos, así que no hay nada que desbloquear. Créalo en la máquina y luego desbloquéalo desde aquí. Este aviso se actualiza cuando la máquina informa del almacén."
+    run_on: "Ejecuta en %{machine}"
+    copy_command: "Copiar comando"
+    no_store_banner: "Las conexiones que necesitan un secreto no pueden funcionar"
+    no_store_body: "%{names} siguen sin estar disponibles, y los agentes reciben store_not_initialized, hasta que exista un almacén y esté desbloqueado."
+    no_store_body_plain: "Siguen sin estar disponibles, y los agentes reciben store_not_initialized, hasta que exista un almacén y esté desbloqueado."
+    cancel: "Cancelar"
+    confirm: "Desbloquear"
+    confirm_wait: "Desbloquear en %{seconds} s"
+    done_title: "Secretos desbloqueados en %{machine}"
+    done_body: "%{count} conexiones vuelven a estar disponibles. Los agentes rechazados se reanudan en su siguiente llamada, bajo su propia política y aprobaciones."
+    done_body_one: "1 conexión vuelve a estar disponible. Los agentes rechazados se reanudan en su siguiente llamada, bajo su propia política y aprobaciones."
+    done_body_none: "Los agentes rechazados se reanudan en su siguiente llamada, bajo su propia política y aprobaciones."

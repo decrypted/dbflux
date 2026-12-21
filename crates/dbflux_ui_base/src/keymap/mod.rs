@@ -32,13 +32,13 @@ use dbflux_components::components::{data_table, document_tree};
 use dbflux_components::controls::{InputMoveDown, InputMoveUp, TriggerCompletion};
 use dbflux_components::key_contexts;
 use gpui::{
-    Action, App, DummyKeyboardMapper, Global, KeyBinding, KeyBindingContextPredicate,
-    KeyBindingMetaIndex, KeyContext, Keystroke, SharedString,
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, KeyContext,
+    Keystroke, SharedString,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 
 pub use dbflux_components::actions::RunCommand;
@@ -246,6 +246,15 @@ static EFFECTIVE_KEYMAP: LazyLock<RwLock<EffectiveKeymap>> = LazyLock::new(|| {
     })
 });
 
+static KEYMAP_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// A number that changes every time the effective keymap does. A surface that
+/// caches something it read from the keymap compares it to know the cache is
+/// stale, instead of resolving again on every frame.
+pub fn keymap_revision() -> u64 {
+    KEYMAP_REVISION.load(Ordering::Acquire)
+}
+
 /// The keymap in force: the defaults with the user's overrides applied and
 /// the leader placeholder resolved to the configured leader key.
 ///
@@ -301,6 +310,7 @@ fn install_keymap_overrides(overrides: KeymapOverrides) {
             .with_leader(&effective.leader),
     );
     effective.overrides = overrides;
+    KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Makes `leader` the key Vim leader bindings start with, and regenerates the
@@ -325,6 +335,7 @@ pub fn set_vim_leader(leader: KeyChord, cx: &mut App) {
                 .with_leader(&leader),
         );
         effective.leader = leader;
+        KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
     }
 
     refresh_derived_keybindings(cx);
@@ -376,6 +387,7 @@ impl Drop for KeymapStateTestGuard {
         effective.keymap = Arc::new(default_keymap().with_leader(&leader));
         effective.overrides = KeymapOverrides::new();
         effective.leader = leader;
+        KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -389,7 +401,7 @@ impl Drop for KeymapStateTestGuard {
 const DERIVED_BINDING_META: KeyBindingMetaIndex = KeyBindingMetaIndex(0xDBF1);
 
 #[derive(Default)]
-struct DerivedKeybindingSources(Vec<fn() -> Vec<KeyBinding>>);
+struct DerivedKeybindingSources(Vec<fn(&App) -> Vec<KeyBinding>>);
 
 impl Global for DerivedKeybindingSources {}
 
@@ -463,7 +475,7 @@ fn is_us_keyboard_layout(layout_id: &str) -> bool {
 /// Registers `source` as a producer of native GPUI bindings generated from
 /// the effective keymap, and binds what it produces now. Every registered
 /// producer runs again whenever the overrides change.
-pub fn register_derived_keybindings(source: fn() -> Vec<KeyBinding>, cx: &mut App) {
+pub fn register_derived_keybindings(source: fn(&App) -> Vec<KeyBinding>, cx: &mut App) {
     cx.default_global::<DerivedKeybindingSources>()
         .0
         .push(source);
@@ -478,7 +490,7 @@ fn refresh_derived_keybindings(cx: &mut App) {
 
     let derived: Vec<KeyBinding> = sources
         .iter()
-        .flat_map(|source| source())
+        .flat_map(|source| source(cx))
         .map(|binding| binding.with_meta(DERIVED_BINDING_META))
         .collect();
 
@@ -523,7 +535,7 @@ pub fn run_command_for(context: ContextId, command: Command) -> Option<RunComman
 /// A binding whose stored predicate does not parse is skipped with an
 /// error in the log: predicates are validated before they are saved, so this
 /// only happens to rows edited outside the app.
-pub fn keymap_keybindings() -> Vec<KeyBinding> {
+pub fn keymap_keybindings(cx: &App) -> Vec<KeyBinding> {
     let leader = vim_leader();
     let bindings: Vec<EffectiveBinding> = keymap_overrides()
         .effective_bindings(default_keymap())
@@ -534,7 +546,7 @@ pub fn keymap_keybindings() -> Vec<KeyBinding> {
         })
         .collect();
 
-    native_bindings(&bindings, US_KEYBOARD_LAYOUT.load(Ordering::Relaxed))
+    native_bindings(&bindings, US_KEYBOARD_LAYOUT.load(Ordering::Relaxed), cx)
 }
 
 /// `bindings` as native GPUI bindings, preceded by the copies of the global
@@ -542,7 +554,7 @@ pub fn keymap_keybindings() -> Vec<KeyBinding> {
 /// copies come first so that a root context's own binding on the same keys
 /// wins over them. With `is_us_layout`, each binding is also preceded by its
 /// Shift+digit symbol copy (see [`shifted_symbol_binding`]).
-fn native_bindings(bindings: &[EffectiveBinding], is_us_layout: bool) -> Vec<KeyBinding> {
+fn native_bindings(bindings: &[EffectiveBinding], is_us_layout: bool, cx: &App) -> Vec<KeyBinding> {
     let chords: Vec<EffectiveBinding> = bindings.iter().filter_map(global_chord_binding).collect();
 
     chords
@@ -555,7 +567,7 @@ fn native_bindings(bindings: &[EffectiveBinding], is_us_layout: bool) -> Vec<Key
                 .into_iter()
                 .chain([binding.clone()])
         })
-        .filter_map(|binding| native_binding(&binding))
+        .filter_map(|binding| native_binding(&binding, cx))
         .collect()
 }
 
@@ -635,7 +647,7 @@ fn global_chord_binding(binding: &EffectiveBinding) -> Option<EffectiveBinding> 
     })
 }
 
-fn native_binding(binding: &EffectiveBinding) -> Option<KeyBinding> {
+fn native_binding(binding: &EffectiveBinding, cx: &App) -> Option<KeyBinding> {
     let predicate = match KeyBindingContextPredicate::parse(&binding.predicate) {
         Ok(predicate) => Rc::new(predicate),
         Err(error) => {
@@ -651,14 +663,7 @@ fn native_binding(binding: &EffectiveBinding) -> Option<KeyBinding> {
     let keystrokes = gpui_keystrokes(&binding.keys);
     let action = binding_action(&binding.slot, binding.is_user);
 
-    match KeyBinding::load(
-        &keystrokes,
-        action,
-        Some(predicate),
-        false,
-        None,
-        &DummyKeyboardMapper,
-    ) {
+    match KeyBinding::load(&keystrokes, action, Some(predicate), false, None, cx) {
         Ok(binding) => Some(binding),
         Err(error) => {
             log::error!(

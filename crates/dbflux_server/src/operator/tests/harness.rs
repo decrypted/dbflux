@@ -1,0 +1,1221 @@
+//! An in-process operator server behind a socket pair, speaking the real wire
+//! protocol: JSON lines in, JSON lines out.
+//!
+//! The daemon's own connection task serves the other end, so what a test
+//! observes is what the desktop's bridge would: the handshake, the replay
+//! rules, the rate limit, the rules a statement meets and the audit rows it
+//! leaves. The database is a fake driver registered under the PostgreSQL id,
+//! which keeps the egress gate and the read-only enforcement the real driver
+//! declares while every statement and schema call lands in a closure the test
+//! owns.
+
+#![cfg(feature = "postgres")]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dbflux_core::{
+    ColumnInfo, Connection, ConnectionProfile, CrudResult, DatabaseInfo, DbConfig, DbDriver,
+    DbError, DbKind, DbSchemaInfo, DocumentDelete, DocumentInsert, DocumentUpdate, DriverFormDef,
+    DriverKey, DriverMetadata, EnvironmentRule, ExecutionClassification, FormValues, QueryHandle,
+    QueryRequest, QueryResult, ReadOnlyEnforcement, RootSectionAction, RootSectionDef,
+    RootSectionPage, RowDelete, RowInsert, RowPatch, SchemaLoadingStrategy, SchemaSnapshot,
+    TableBrowseRequest, TableInfo,
+};
+use dbflux_mcp::McpRuntime;
+use dbflux_mcp_server::connection_cache::ConnectionCache;
+use dbflux_mcp_server::daemon::DaemonLimits;
+use dbflux_mcp_server::state::{DetachedProcessRegistry, ServerState};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::RwLock;
+
+use crate::operator::{OperatorServer, fresh_connection_id};
+use crate::store::SecretStoreHandle;
+
+/// What the fake database does for a statement.
+pub(super) type Executor = dyn Fn(&QueryRequest) -> Result<QueryResult, Box<DbError>> + Send + Sync;
+
+/// The fake database behind every session: its catalog, its statement
+/// handler, and a record of what reached it.
+pub(super) struct FakeDatabase {
+    pub(super) databases: Vec<DatabaseInfo>,
+    pub(super) schemas: HashMap<String, DbSchemaInfo>,
+    pub(super) tables: Vec<(String, Option<String>, TableInfo)>,
+    pub(super) executor: Box<Executor>,
+    /// Statements that reached the driver, as `(sql, limit)`.
+    pub(super) executed: Mutex<Vec<(String, Option<u32>)>>,
+    /// How many catalog calls reached the driver.
+    pub(super) catalog_calls: AtomicUsize,
+    /// Set to make every catalog call answer `NotSupported`.
+    pub(super) catalog_unsupported: bool,
+    /// Set to make the driver declare that it cannot enforce read-only
+    /// execution.
+    pub(super) cannot_enforce_read_only: bool,
+    /// Driver calls that reached the connection beyond statements and catalog
+    /// calls, by the name of the call.
+    pub(super) calls: Mutex<Vec<String>>,
+    /// The read-only enforcement each raw-SQL read call carried, by the name
+    /// of the call, in order.
+    pub(super) enforcements: Mutex<Vec<(String, ReadOnlyEnforcement)>>,
+    /// The connections the driver was given a provided stream for, with what
+    /// it was handed.
+    pub(super) transported: Mutex<Vec<TransportedConnect>>,
+    /// How many connections the driver opened on its own, without a stream.
+    pub(super) own_connects: AtomicUsize,
+}
+
+/// One connection made over a provided stream.
+pub(super) struct TransportedConnect {
+    /// The profile the driver was handed: the hop is already out of it.
+    pub(super) profile: ConnectionProfile,
+    pub(super) password: Option<String>,
+    pub(super) route: String,
+    /// What dialling the profile's target through the stream answered.
+    pub(super) dialled: Result<(), String>,
+}
+
+impl FakeDatabase {
+    pub(super) fn new() -> Self {
+        Self {
+            databases: Vec::new(),
+            schemas: HashMap::new(),
+            tables: Vec::new(),
+            executor: Box::new(|_| Ok(QueryResult::empty())),
+            executed: Mutex::new(Vec::new()),
+            catalog_calls: AtomicUsize::new(0),
+            catalog_unsupported: false,
+            cannot_enforce_read_only: false,
+            calls: Mutex::new(Vec::new()),
+            enforcements: Mutex::new(Vec::new()),
+            transported: Mutex::new(Vec::new()),
+            own_connects: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn with_executor(
+        mut self,
+        executor: impl Fn(&QueryRequest) -> Result<QueryResult, Box<DbError>> + Send + Sync + 'static,
+    ) -> Self {
+        self.executor = Box::new(executor);
+        self
+    }
+
+    /// Statements that reached the driver, as `(sql, limit)`.
+    pub(super) fn executed(&self) -> Vec<(String, Option<u32>)> {
+        self.executed
+            .lock()
+            .map(|executed| executed.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn catalog_calls(&self) -> usize {
+        self.catalog_calls.load(Ordering::SeqCst)
+    }
+
+    /// The names of the driver calls that reached the connection, in order.
+    pub(super) fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default()
+    }
+
+    /// The enforcement each `call` reached the connection with, in order.
+    pub(super) fn enforcements_of(&self, call: &str) -> Vec<ReadOnlyEnforcement> {
+        self.enforcements
+            .lock()
+            .map(|seen| {
+                seen.iter()
+                    .filter(|(name, _)| name == call)
+                    .map(|(_, enforcement)| *enforcement)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn record_enforcement(&self, call: &str, enforcement: ReadOnlyEnforcement) {
+        if let Ok(mut seen) = self.enforcements.lock() {
+            seen.push((call.to_string(), enforcement));
+        }
+    }
+
+    fn record(&self, call: &str) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push(call.to_string());
+        }
+    }
+}
+
+/// The root section the fake connection declares: one action per
+/// classification the tests need.
+pub(super) const FAKE_SECTION: &str = "buckets";
+
+fn fake_section() -> RootSectionDef {
+    use dbflux_core::{LocalizedText, RootItemPresentation};
+
+    let action = |id: &str, classification: ExecutionClassification| RootSectionAction {
+        id: id.to_string(),
+        label: LocalizedText::plain(id),
+        description: None,
+        classification,
+    };
+    RootSectionDef {
+        id: FAKE_SECTION.to_string(),
+        label: LocalizedText::plain("Buckets"),
+        counted_label_key: None,
+        empty_label: LocalizedText::plain("No buckets"),
+        presentation: None,
+        item_presentation: RootItemPresentation::ObjectBrowser,
+        opens_on_profile_activation: false,
+        item_actions: vec![
+            action("refresh", ExecutionClassification::Metadata),
+            action("peek", ExecutionClassification::Read),
+            action("rename", ExecutionClassification::Admin),
+            action("delete", ExecutionClassification::AdminDestructive),
+        ],
+    }
+}
+pub(super) fn table(name: &str, schema: Option<&str>) -> TableInfo {
+    TableInfo {
+        name: name.to_string(),
+        schema: schema.map(str::to_string),
+        columns: None,
+        pseudo_columns: Box::default(),
+        indexes: None,
+        foreign_keys: None,
+        constraints: None,
+        sample_fields: None,
+        presentation: Default::default(),
+        child_items: None,
+        storage_hints: None,
+    }
+}
+
+pub(super) fn column(name: &str, type_name: &str, is_primary_key: bool) -> ColumnInfo {
+    ColumnInfo {
+        name: name.to_string(),
+        type_name: type_name.to_string(),
+        nullable: !is_primary_key,
+        is_primary_key,
+        default_value: None,
+        enum_values: None,
+    }
+}
+
+struct FakeDriver {
+    real: dbflux_driver_postgres::PostgresDriver,
+    database: Arc<FakeDatabase>,
+    metadata: DriverMetadata,
+}
+
+impl DbDriver for FakeDriver {
+    fn kind(&self) -> DbKind {
+        self.real.kind()
+    }
+
+    fn metadata(&self) -> &DriverMetadata {
+        &self.metadata
+    }
+
+    fn form_definition(&self) -> &DriverFormDef {
+        self.real.form_definition()
+    }
+
+    fn driver_key(&self) -> DriverKey {
+        self.real.driver_key()
+    }
+
+    fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
+        self.real.build_config(values)
+    }
+
+    fn extract_values(&self, config: &DbConfig) -> FormValues {
+        self.real.extract_values(config)
+    }
+
+    fn connect_with_secrets(
+        &self,
+        _profile: &ConnectionProfile,
+        _password: Option<&secrecy::SecretString>,
+        _ssh_secret: Option<&secrecy::SecretString>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        self.database.own_connects.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeConnection {
+            database: Arc::clone(&self.database),
+        }))
+    }
+
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "test driver: mutex poisoning makes the fixture's recorded state untrustworthy, \
+            so aborting the test is intentional"
+    )]
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&secrecy::SecretString>,
+        _ssh_secret: Option<&secrecy::SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        // Dials the target the way a real driver would, so the hop is really
+        // exercised: the bytes of the handshake travel the stream.
+        let host = profile.config.single_dial_host().unwrap_or("db.internal");
+        let dialled = transport
+            .dial(host, 5432)
+            .map(drop)
+            .map_err(|error| error.to_string());
+        let failed = dialled.clone().err();
+        self.database
+            .transported
+            .lock()
+            .expect("transported")
+            .push(TransportedConnect {
+                profile: profile.clone(),
+                password: password
+                    .map(|value| secrecy::ExposeSecret::expose_secret(value).to_string()),
+                route: transport.route().via,
+                dialled,
+            });
+        if let Some(reason) = failed {
+            return Err(DbError::connection_failed(reason));
+        }
+        Ok(Box::new(FakeConnection {
+            database: Arc::clone(&self.database),
+        }))
+    }
+
+    fn test_connection(&self, _profile: &ConnectionProfile) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+/// The marker a statement carries to be judged dangerous by the driver's own
+/// language service alone, which the shared heuristic before the connection
+/// cannot see.
+pub(super) const DRIVER_ONLY_DANGER: &str = "/*driver-dangerous*/";
+
+/// The shared SQL heuristic plus one dialect-only judgement.
+struct DriverLanguage;
+
+impl dbflux_core::LanguageService for DriverLanguage {
+    fn validate(&self, _query: &str) -> dbflux_core::ValidationResult {
+        dbflux_core::ValidationResult::Valid
+    }
+
+    fn detect_dangerous(&self, query: &str) -> Option<dbflux_core::DangerousQueryKind> {
+        if query.contains(DRIVER_ONLY_DANGER) {
+            return Some(dbflux_core::DangerousQueryKind::Alter);
+        }
+        dbflux_core::detect_dangerous_query(query)
+    }
+}
+
+struct FakeConnection {
+    database: Arc<FakeDatabase>,
+}
+
+impl FakeConnection {
+    /// Counts the call and reports why it must fail, if it must.
+    fn catalog_refusal(&self) -> Option<DbError> {
+        self.database.catalog_calls.fetch_add(1, Ordering::SeqCst);
+        self.database
+            .catalog_unsupported
+            .then(|| DbError::NotSupported("the fake has no catalog".to_string()))
+    }
+}
+
+impl Connection for FakeConnection {
+    fn metadata(&self) -> &DriverMetadata {
+        &dbflux_driver_postgres::METADATA
+    }
+
+    fn ping(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn execute(&self, request: &QueryRequest) -> Result<QueryResult, DbError> {
+        if let Ok(mut executed) = self.database.executed.lock() {
+            executed.push((request.sql.clone(), request.limit));
+        }
+        (self.database.executor)(request).map_err(|error| *error)
+    }
+
+    fn cancel(&self, _handle: &QueryHandle) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn schema(&self) -> Result<SchemaSnapshot, DbError> {
+        Ok(SchemaSnapshot::default())
+    }
+
+    fn list_databases(&self) -> Result<Vec<DatabaseInfo>, DbError> {
+        if let Some(refusal) = self.catalog_refusal() {
+            return Err(refusal);
+        }
+        Ok(self.database.databases.clone())
+    }
+
+    fn schema_for_database(&self, database: &str) -> Result<DbSchemaInfo, DbError> {
+        if let Some(refusal) = self.catalog_refusal() {
+            return Err(refusal);
+        }
+        self.database
+            .schemas
+            .get(database)
+            .cloned()
+            .ok_or_else(|| DbError::object_not_found(format!("no database {database}")))
+    }
+
+    fn table_details(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<TableInfo, DbError> {
+        if let Some(refusal) = self.catalog_refusal() {
+            return Err(refusal);
+        }
+        self.database
+            .tables
+            .iter()
+            .find(|(db, table_schema, info)| {
+                db == database && table_schema.as_deref() == schema && info.name == table
+            })
+            .map(|(_, _, info)| info.clone())
+            .ok_or_else(|| DbError::object_not_found(format!("no table {table}")))
+    }
+
+    fn browse_table(&self, request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
+        self.database.record("browse_table");
+        self.database
+            .record_enforcement("browse_table", request.read_only);
+        (self.database.executor)(&QueryRequest::new("-- browse")).map_err(|error| *error)
+    }
+
+    fn count_table(&self, request: &dbflux_core::TableCountRequest) -> Result<u64, DbError> {
+        self.database.record("count_table");
+        self.database
+            .record_enforcement("count_table", request.read_only);
+        Ok(42)
+    }
+
+    fn plan_semantic_request(
+        &self,
+        request: &dbflux_core::SemanticRequest,
+    ) -> Result<dbflux_core::SemanticPlan, DbError> {
+        use dbflux_core::{MutationRequest, SemanticPlan, SemanticPlanKind, SemanticRequest};
+
+        self.database.record("plan_semantic_request");
+        let dialect = self.dialect();
+        let table = |schema: Option<&str>, name: &str| dialect.qualified_table(schema, name);
+        let text = match request {
+            SemanticRequest::Mutation(MutationRequest::SqlDeleteMany(delete)) => format!(
+                "DELETE FROM {} WHERE {}",
+                table(delete.schema.as_deref(), &delete.table),
+                dbflux_core::render_semantic_filter_sql(&delete.filter, dialect)?
+            ),
+            SemanticRequest::Mutation(MutationRequest::SqlUpdateMany(update)) => format!(
+                "UPDATE {} SET {} WHERE {}",
+                table(update.schema.as_deref(), &update.table),
+                update
+                    .changes
+                    .iter()
+                    .map(|change| format!(
+                        "{} = {}",
+                        dialect.quote_identifier(&change.name),
+                        dialect.value_to_literal(&change.value)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                dbflux_core::render_semantic_filter_sql(&update.filter, dialect)?
+            ),
+            _ => {
+                return Err(DbError::NotSupported(
+                    "the fake connection plans only deletes and updates".to_string(),
+                ));
+            }
+        };
+        Ok(SemanticPlan::single_query(
+            SemanticPlanKind::MutationPreview,
+            dbflux_core::PlannedQuery::new(dbflux_core::QueryLanguage::Sql, text),
+        ))
+    }
+
+    fn build_truncate_sql(&self, table: &str) -> Result<String, DbError> {
+        self.database.record("build_truncate_sql");
+        Ok(format!(
+            "TRUNCATE TABLE {}",
+            self.dialect().qualified_table(None, table)
+        ))
+    }
+
+    fn explain(&self, request: &dbflux_core::ExplainRequest) -> Result<QueryResult, DbError> {
+        self.database.record(&format!(
+            "explain:{}",
+            request.query.as_deref().unwrap_or("")
+        ));
+        self.database
+            .record_enforcement("explain", request.read_only);
+        Ok(QueryResult::empty())
+    }
+
+    fn describe_table(
+        &self,
+        _request: &dbflux_core::DescribeRequest,
+    ) -> Result<QueryResult, DbError> {
+        self.database.record("describe_table");
+        Ok(QueryResult::empty())
+    }
+
+    fn schema_types(
+        &self,
+        _database: &str,
+        _schema: Option<&str>,
+    ) -> Result<Vec<dbflux_core::CustomTypeInfo>, DbError> {
+        self.database.record("schema_types");
+        Ok(Vec::new())
+    }
+
+    fn active_database(&self) -> Option<String> {
+        self.database.record("active_database");
+        Some("orders".to_string())
+    }
+
+    fn set_active_database(&self, database: Option<&str>) -> Result<(), DbError> {
+        self.database
+            .record(&format!("set_active_database:{}", database.unwrap_or("")));
+        Ok(())
+    }
+
+    fn update_row(&self, _patch: &RowPatch) -> Result<CrudResult, DbError> {
+        self.database.record("update_row");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn insert_row(&self, _insert: &RowInsert) -> Result<CrudResult, DbError> {
+        self.database.record("insert_row");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn delete_row(&self, _delete: &RowDelete) -> Result<CrudResult, DbError> {
+        self.database.record("delete_row");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn update_document(&self, _update: &DocumentUpdate) -> Result<CrudResult, DbError> {
+        self.database.record("update_document");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn insert_document(&self, _insert: &DocumentInsert) -> Result<CrudResult, DbError> {
+        self.database.record("insert_document");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn delete_document(&self, _delete: &DocumentDelete) -> Result<CrudResult, DbError> {
+        self.database.record("delete_document");
+        Ok(CrudResult::new(1, None))
+    }
+
+    fn key_value_api(&self) -> Option<&dyn dbflux_core::KeyValueApi> {
+        Some(self)
+    }
+
+    fn root_section_source(&self) -> Option<&dyn dbflux_core::RootSectionSource> {
+        Some(self)
+    }
+
+    fn language_service(&self) -> &dyn dbflux_core::LanguageService {
+        &DriverLanguage
+    }
+
+    fn kind(&self) -> DbKind {
+        DbKind::Postgres
+    }
+
+    fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+        SchemaLoadingStrategy::LazyPerDatabase
+    }
+
+    fn dialect(&self) -> &dyn dbflux_core::SqlDialect {
+        &dbflux_core::DefaultSqlDialect
+    }
+}
+
+impl dbflux_core::RootSectionSource for FakeConnection {
+    fn sections(&self) -> Result<Vec<RootSectionDef>, DbError> {
+        self.database.record("root_sections");
+        Ok(vec![fake_section()])
+    }
+
+    fn list_items(
+        &self,
+        _section_id: &str,
+        _page_token: Option<&str>,
+    ) -> Result<RootSectionPage, DbError> {
+        self.database.record("root_section_items");
+        Ok(RootSectionPage::default())
+    }
+
+    fn execute_action(
+        &self,
+        section_id: &str,
+        item_id: &str,
+        action_id: &str,
+    ) -> Result<(), DbError> {
+        self.database
+            .record(&format!("root_action:{section_id}/{item_id}/{action_id}"));
+        Ok(())
+    }
+}
+
+impl dbflux_core::KeyValueApi for FakeConnection {
+    fn scan_keys(
+        &self,
+        _request: &dbflux_core::KeyScanRequest,
+    ) -> Result<dbflux_core::KeyScanPage, DbError> {
+        self.database.record("kv_scan_keys");
+        Ok(dbflux_core::KeyScanPage {
+            entries: Vec::new(),
+            next_cursor: None,
+            scanned_keys: None,
+        })
+    }
+
+    fn get_key(
+        &self,
+        _request: &dbflux_core::KeyGetRequest,
+    ) -> Result<dbflux_core::KeyGetResult, DbError> {
+        self.database.record("kv_get_key");
+        Err(DbError::NotSupported("the fake holds no keys".to_string()))
+    }
+
+    fn set_key(&self, _request: &dbflux_core::KeySetRequest) -> Result<(), DbError> {
+        self.database.record("kv_set_key");
+        Ok(())
+    }
+
+    fn delete_key(&self, _request: &dbflux_core::KeyDeleteRequest) -> Result<bool, DbError> {
+        self.database.record("kv_delete_key");
+        Ok(true)
+    }
+
+    fn exists_key(&self, _request: &dbflux_core::KeyExistsRequest) -> Result<bool, DbError> {
+        self.database.record("kv_exists_key");
+        Ok(true)
+    }
+
+    fn key_count(&self, _keyspace: Option<u32>) -> Result<u64, DbError> {
+        self.database.record("kv_key_count");
+        Ok(7)
+    }
+
+    fn expire_key(&self, _request: &dbflux_core::KeyExpireRequest) -> Result<bool, DbError> {
+        self.database.record("kv_expire_key");
+        Ok(true)
+    }
+
+    fn hash_set(&self, _request: &dbflux_core::HashSetRequest) -> Result<(), DbError> {
+        self.database.record("kv_hash_set");
+        Ok(())
+    }
+}
+
+/// The settings of the one profile a test serves.
+#[derive(Default)]
+pub(super) struct ProfileSetup {
+    pub(super) name: Option<&'static str>,
+    pub(super) read_only: bool,
+    pub(super) environment_rule: Option<EnvironmentRule>,
+    /// The built-in environment the profile belongs to, if any.
+    pub(super) environment: Option<dbflux_core::ConnectionEnvironment>,
+    /// How long a result cursor lives; the server's default when `None`.
+    pub(super) cursor_ttl: Option<Duration>,
+    /// The bytes all sessions may keep of paged results; the server's default
+    /// when `None`.
+    pub(super) retained_budget: Option<usize>,
+    /// How long a confirmation challenge lives; the server's default when
+    /// `None`.
+    pub(super) confirmation_ttl: Option<Duration>,
+    /// Whether the profile reaches its database through a saved proxy the
+    /// daemon does not have a row for.
+    pub(super) via_proxy: bool,
+    /// A saved proxy the daemon has a row for, and what it keeps in its store.
+    pub(super) proxy_row: Option<ProxyRow>,
+    /// Whether the profile also names an inline SSH tunnel.
+    pub(super) with_tunnel: bool,
+    /// Whether the fake driver declares it cannot run over a provided stream.
+    pub(super) driver_without_streams: bool,
+    /// Whether the encrypted store exists and is unlocked.
+    pub(super) unlocked_store: bool,
+    /// Whether the profile's password resolves through the encrypted store.
+    pub(super) via_store: bool,
+    /// How often the daemon looks for events to push; the server's default
+    /// when `None`.
+    pub(super) event_poll: Option<Duration>,
+    /// Whether the server has a profile database a copy can be saved into.
+    pub(super) with_profile_store: bool,
+    /// Whether the daemon never installs its egress transport, as a wiring
+    /// mistake would leave it.
+    pub(super) without_egress_transport: bool,
+}
+
+/// A saved proxy the harness writes into the daemon's database, with its
+/// password in the encrypted store.
+pub(super) struct ProxyRow {
+    pub(super) kind: dbflux_core::ProxyKind,
+    pub(super) port: u16,
+    pub(super) username: Option<&'static str>,
+    pub(super) password: Option<&'static str>,
+    pub(super) no_proxy: Option<&'static str>,
+    pub(super) enabled: bool,
+    /// Leaves the store locked, so the proxy's password cannot be read.
+    pub(super) store_locked: bool,
+}
+
+impl Default for ProxyRow {
+    fn default() -> Self {
+        Self {
+            kind: dbflux_core::ProxyKind::Http,
+            port: 3128,
+            username: None,
+            password: None,
+            no_proxy: None,
+            enabled: true,
+            store_locked: false,
+        }
+    }
+}
+
+/// The passphrase of the store [`Harness::initialize_store`] creates.
+pub(super) const STORE_PASSPHRASE: &[u8] = b"a passphrase for the harness store";
+
+/// The operator uid every peer connects as.
+const PEER_UID: u32 = 4242;
+
+const FULL_CAPABILITIES: &[&str] = &[
+    "sessions",
+    "copy_profile",
+    "approvals",
+    "audit",
+    "unlock",
+    "schema_granular",
+    "result_paging",
+    "typed_confirmation",
+    "driver_tunnel",
+    "copy_inline_access",
+    "store_status",
+    "push_events",
+    "approval_detail",
+    "profile_admin",
+];
+
+/// An operator server with one profile and the fake database behind it.
+pub(super) struct Harness {
+    pub(super) server: Arc<OperatorServer>,
+    pub(super) database: Arc<FakeDatabase>,
+    pub(super) profile_id: String,
+    _scratch: tempfile::TempDir,
+}
+
+impl Harness {
+    pub(super) async fn start(database: FakeDatabase) -> Self {
+        Self::start_with(database, ProfileSetup::default()).await
+    }
+
+    pub(super) async fn start_with(database: FakeDatabase, setup: ProfileSetup) -> Self {
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let database = Arc::new(database);
+
+        let mut profile = ConnectionProfile::new(
+            setup.name.unwrap_or("prod-orders"),
+            DbConfig::default_postgres(),
+        );
+        profile.read_only_flag = setup.read_only;
+        profile.environment_rule_override = setup.environment_rule;
+        profile.environment = setup.environment;
+        if setup.via_store {
+            profile.value_refs.insert(
+                "password".to_string(),
+                dbflux_core::ValueRef::Secret {
+                    provider: crate::store::STORE_PROVIDER_ID.to_string(),
+                    locator: format!("{}/password", profile.id),
+                    json_key: None,
+                },
+            );
+        }
+        if setup.via_proxy {
+            let proxy_id = uuid::Uuid::new_v4();
+            profile.proxy_profile_id = Some(proxy_id);
+            profile.access_kind = Some(dbflux_core::AccessKind::Proxy {
+                proxy_profile_id: proxy_id,
+            });
+        }
+        if setup.with_tunnel {
+            profile.config.assign_ssh_tunnel(
+                Some(dbflux_core::SshTunnelConfig {
+                    // A closed loopback port: the dial is refused at once.
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                    user: "ops".to_string(),
+                    auth_method: dbflux_core::SshAuthMethod::Password,
+                    ssh_config_host: None,
+                }),
+                None,
+            );
+        }
+        let profile_database = (setup.with_profile_store || setup.proxy_row.is_some()).then(|| {
+            let path = scratch.path().join("dbflux.db");
+            dbflux_storage::StorageRuntime::for_path(path.clone())
+                .expect("open the profile database");
+            path
+        });
+        let store_path = scratch.path().join("store.bin");
+        if let (Some(row), Some(database)) = (&setup.proxy_row, &profile_database) {
+            let mut proxy = dbflux_core::ProxyProfile::new("corp-proxy", row.kind);
+            proxy.host = "127.0.0.1".to_string();
+            proxy.port = row.port;
+            proxy.auth = match row.username {
+                Some(username) => dbflux_core::ProxyAuth::Basic {
+                    username: username.to_string(),
+                },
+                None => dbflux_core::ProxyAuth::None,
+            };
+            proxy.no_proxy = row.no_proxy.map(str::to_string);
+            proxy.enabled = row.enabled;
+            dbflux_app::config_loader::save_proxy_profile_at(database, &proxy)
+                .expect("save the proxy row");
+            profile.proxy_profile_id = Some(proxy.id);
+            profile.access_kind = Some(dbflux_core::AccessKind::Proxy {
+                proxy_profile_id: proxy.id,
+            });
+            if let Some(password) = row.password {
+                let passphrase = crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec());
+                crate::store::Store::init(
+                    &store_path,
+                    &passphrase,
+                    &crate::store::Argon2Params::new(8, 1, 1),
+                )
+                .expect("initialize the store");
+                let writer = SecretStoreHandle::open(&store_path);
+                writer.unlock(&passphrase).expect("unlock the store");
+                writer
+                    .set(
+                        &profile.id.to_string(),
+                        crate::operator::PROXY_SECRET_ENTRY,
+                        &secrecy::SecretString::from(password.to_string()),
+                    )
+                    .expect("keep the proxy's password");
+            }
+        }
+        let profile_id = profile.id.to_string();
+
+        let audit_service =
+            dbflux_audit::AuditService::new_sqlite(scratch.path().join("audit.sqlite"))
+                .expect("audit service");
+        let runtime = McpRuntime::new(
+            audit_service,
+            Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        );
+
+        let mut drivers: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
+        drivers.insert(
+            profile.driver_id(),
+            Arc::new(FakeDriver {
+                real: dbflux_driver_postgres::PostgresDriver::new(),
+                database: Arc::clone(&database),
+                metadata: {
+                    let mut metadata = dbflux_driver_postgres::METADATA.clone();
+                    if setup.driver_without_streams {
+                        metadata
+                            .capabilities
+                            .remove(dbflux_core::DriverCapabilities::PROVIDED_STREAM);
+                    }
+                    if database.cannot_enforce_read_only
+                        && let Some(transactions) = metadata.transactions.as_mut()
+                    {
+                        transactions.supports_read_only = false;
+                    }
+                    metadata
+                },
+            }),
+        );
+
+        let mut state = ServerState {
+            client_id: "operator-test".to_string(),
+            runtime: Arc::new(RwLock::new(runtime)),
+            profile_manager: Arc::new(RwLock::new(
+                dbflux_core::ProfileManager::with_profiles_and_errors(
+                    vec![profile],
+                    HashMap::new(),
+                ),
+            )),
+            auth_profile_manager: Arc::new(RwLock::new(dbflux_core::AuthProfileManager::default())),
+            driver_registry: Arc::new(drivers),
+            auth_provider_registry: Arc::new(HashMap::new()),
+            secret_provider_registry: Arc::new(HashMap::new()),
+            driver_settings: Arc::new(HashMap::new()),
+            connection_cache: Arc::new(RwLock::new(ConnectionCache::new())),
+            connection_setup_lock: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            detached_processes: Arc::new(DetachedProcessRegistry::new()),
+            secret_manager: Arc::new(dbflux_core::SecretManager::new(Box::new(
+                dbflux_core::NoopSecretStore,
+            ))),
+            mcp_enabled_by_default: true,
+            profile_store_path: profile_database.clone(),
+            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hooks_enabled: false,
+            egress: dbflux_core::EgressMode::Daemon(None),
+        };
+
+        // The daemon wires its egress transport once at startup; the harness
+        // does it the same way, so every connect path meets the real planner.
+        let store = SecretStoreHandle::open(&store_path);
+        let proxy_password_kept = setup
+            .proxy_row
+            .as_ref()
+            .is_some_and(|row| row.password.is_some());
+        if setup.unlocked_store && !proxy_password_kept {
+            crate::store::Store::init(
+                &store_path,
+                &crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()),
+                &crate::store::Argon2Params::new(8, 1, 1),
+            )
+            .expect("initialize the store");
+        }
+        let proxy_store_locked = setup.proxy_row.as_ref().is_some_and(|row| row.store_locked);
+        if setup.unlocked_store || (proxy_password_kept && !proxy_store_locked) {
+            store
+                .unlock(&crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()))
+                .expect("unlock the store");
+        }
+        let carried_directory = scratch.path().join("carried");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir(&carried_directory).expect("carried directory");
+            std::fs::set_permissions(&carried_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("make it private");
+        }
+        let transports = Arc::new(crate::daemon::transport::DaemonTransports::new(
+            &state,
+            store.clone(),
+            carried_directory,
+        ));
+        if !setup.without_egress_transport {
+            state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
+        }
+        let mut server =
+            OperatorServer::new(state, store, DaemonLimits::new(8, Duration::from_secs(120)));
+        if let Some(ttl) = setup.cursor_ttl {
+            server = server.with_cursor_ttl(ttl);
+        }
+        if let Some(ttl) = setup.confirmation_ttl {
+            server = server.with_confirmation_ttl(ttl);
+        }
+        if let Some(interval) = setup.event_poll {
+            server = server.with_event_poll_interval(interval);
+        }
+        if let Some(bytes) = setup.retained_budget {
+            server = server.with_retained_budget(bytes);
+        }
+        let server = Arc::new(server);
+        Self {
+            server,
+            database,
+            profile_id,
+            _scratch: scratch,
+        }
+    }
+
+    /// A new connection to the server, handshaken with `capabilities`.
+    pub(super) async fn peer(&self, capabilities: &[&str]) -> Peer {
+        Peer::connect(&self.server, PEER_UID, capabilities).await
+    }
+
+    /// A peer that declares every capability this build knows.
+    pub(super) async fn full_peer(&self) -> Peer {
+        self.peer(FULL_CAPABILITIES).await
+    }
+
+    /// Puts a valid challenge for `sql` into a session's store without going
+    /// through the protocol, and returns its token: for a connection that
+    /// cannot be offered one because it never declared the capability.
+    pub(super) async fn plant_challenge(&self, session_id: &str, sql: &str) -> String {
+        let session = self
+            .server
+            .sessions
+            .lock()
+            .expect("sessions")
+            .get(session_id)
+            .cloned()
+            .expect("the session exists");
+        let profile = self
+            .server
+            .profile_of_session(&session)
+            .await
+            .unwrap_or_else(|failure| panic!("the session's profile: {}", failure.message));
+        let request: dbflux_ipc::driver_protocol::QueryRequestDto =
+            serde_json::from_value(execute_op(session_id, sql)["request"].clone())
+                .expect("a request");
+        let digest = crate::operator::confirmation::statement_digest(&profile, &request);
+        let token = "ab".repeat(16);
+        crate::operator::confirmation::plant_challenge(
+            &session,
+            &token,
+            digest,
+            vec!["environment_confirm_typed".to_string()],
+        );
+        token
+    }
+
+    /// Creates the encrypted store under the server's handle and leaves it
+    /// locked; the passphrase is [`STORE_PASSPHRASE`].
+    pub(super) fn initialize_store(&self) {
+        crate::store::Store::init(
+            self.server.store.path(),
+            &crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()),
+            &crate::store::Argon2Params::new(8, 1, 1),
+        )
+        .expect("initialize the store");
+    }
+
+    /// Where the daemon's audit rows live, for the tests that make writing one
+    /// fail.
+    pub(super) fn audit_path(&self) -> std::path::PathBuf {
+        self._scratch.path().join("audit.sqlite")
+    }
+
+    /// The audit rows the daemon has written, newest first.
+    pub(super) async fn audit_rows(&self) -> Vec<dbflux_audit::AuditEventDto> {
+        let runtime = self.server.state.runtime.read().await;
+        runtime
+            .audit_service()
+            .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+            .expect("query the audit rows")
+    }
+}
+
+/// One protocol connection: the client end of the socket pair.
+pub(super) struct Peer {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    next_id: u64,
+    next_sequence: u64,
+    nonce: String,
+    pub(super) hello: Value,
+    /// Frames read while waiting for another answer, kept for their own.
+    unclaimed: Vec<Value>,
+}
+
+impl Peer {
+    async fn connect(server: &Arc<OperatorServer>, uid: u32, capabilities: &[&str]) -> Self {
+        let (client, daemon) = UnixStream::pair().expect("socket pair");
+        let serving = Arc::clone(server);
+        tokio::spawn(async move {
+            serving
+                .serve_connection(daemon, uid, fresh_connection_id())
+                .await;
+        });
+        let (read, write) = client.into_split();
+        let mut peer = Self {
+            reader: BufReader::new(read),
+            writer: write,
+            next_id: 1,
+            next_sequence: 1,
+            nonce: String::new(),
+            hello: Value::Null,
+            unclaimed: Vec::new(),
+        };
+        let hello = json!({
+            "id": 1,
+            "op": "hello",
+            "protocol_version": 2,
+            "client_name": "operator-test",
+            "capabilities": capabilities,
+        });
+        peer.write_line(&hello).await;
+        peer.next_id = 2;
+        let answer = peer.read_line().await.expect("the hello is answered");
+        assert_eq!(answer["type"], "hello", "{answer}");
+        peer.nonce = answer["session_nonce"]
+            .as_str()
+            .expect("a session nonce")
+            .to_string();
+        peer.hello = answer;
+        peer
+    }
+
+    async fn write_line(&mut self, value: &Value) {
+        let mut line = serde_json::to_vec(value).expect("serialize a frame");
+        line.push(b'\n');
+        self.writer.write_all(&line).await.expect("write a frame");
+        self.writer.flush().await.expect("flush a frame");
+    }
+
+    /// The next frame, or `None` once the daemon closed the connection.
+    pub(super) async fn read_line(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(20), self.reader.read_line(&mut line))
+            .await
+            .expect("the daemon answers within 20 seconds")
+            .expect("read a frame");
+        if read == 0 {
+            return None;
+        }
+        Some(serde_json::from_str(&line).expect("the daemon sends valid JSON"))
+    }
+
+    /// The next event frame, whether it was read while waiting for an answer
+    /// or arrives now.
+    pub(super) async fn next_event(&mut self) -> Value {
+        if let Some(position) = self
+            .unclaimed
+            .iter()
+            .position(|frame| frame["type"] == "event")
+        {
+            return self.unclaimed.remove(position);
+        }
+        loop {
+            let frame = self
+                .read_line()
+                .await
+                .expect("the connection stays open until the event");
+            if frame["type"] == "event" {
+                return frame;
+            }
+            self.unclaimed.push(frame);
+        }
+    }
+
+    /// How many frames were read while waiting for an answer and not yet
+    /// claimed by anything.
+    pub(super) fn unclaimed_frames(&self) -> usize {
+        self.unclaimed.len()
+    }
+
+    /// Sends one operation without waiting for its answer; returns its id.
+    pub(super) async fn send(&mut self, mut op: Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        op["id"] = json!(id);
+        op["sequence"] = json!(sequence);
+        op["session_nonce"] = json!(self.nonce);
+        self.write_line(&op).await;
+        id
+    }
+
+    /// The sequence number the next [`Self::send`] would carry.
+    pub(super) fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    /// Sends one operation exactly as given, with the sequence and nonce the
+    /// caller chose, and no bookkeeping: for the frames that break the
+    /// protocol. `None` leaves the key out.
+    pub(super) async fn send_forged(
+        &mut self,
+        mut op: Value,
+        sequence: Option<u64>,
+        nonce: Option<&str>,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        op["id"] = json!(id);
+        if let Some(sequence) = sequence {
+            op["sequence"] = json!(sequence);
+        }
+        if let Some(nonce) = nonce {
+            op["session_nonce"] = json!(nonce);
+        }
+        self.write_line(&op).await;
+        id
+    }
+
+    /// This connection's own session nonce.
+    pub(super) fn nonce(&self) -> String {
+        self.nonce.clone()
+    }
+
+    /// Reads frames until the answer to `id` arrives.
+    pub(super) async fn answer(&mut self, id: u64) -> Value {
+        if let Some(position) = self
+            .unclaimed
+            .iter()
+            .position(|frame| frame["id"] == json!(id))
+        {
+            return self.unclaimed.remove(position);
+        }
+        loop {
+            let frame = self
+                .read_line()
+                .await
+                .expect("the connection stays open until the answer");
+            if frame["id"] == json!(id) {
+                return frame;
+            }
+            self.unclaimed.push(frame);
+        }
+    }
+
+    /// One request and its answer.
+    pub(super) async fn call(&mut self, op: Value) -> Value {
+        let id = self.send(op).await;
+        self.answer(id).await
+    }
+
+    /// Executes a statement with the default request shape.
+    pub(super) async fn execute(&mut self, session_id: &str, sql: &str) -> Value {
+        self.call(execute_op(session_id, sql)).await
+    }
+
+    pub(super) async fn open_session(&mut self, profile_id: &str) -> String {
+        let answer = self
+            .call(json!({"op": "open_session", "profile_id": profile_id}))
+            .await;
+        assert_eq!(answer["type"], "session_opened", "{answer}");
+        answer["session_id"]
+            .as_str()
+            .expect("a session id")
+            .to_string()
+    }
+}
+
+/// A `driver_request` for `body`, a driver protocol request as the desktop
+/// would build it.
+pub(super) fn tunnel_op(
+    session_id: &str,
+    body: &dbflux_ipc::driver_protocol::DriverRequestBody,
+) -> Value {
+    json!({
+        "op": "driver_request",
+        "session_id": session_id,
+        "body": serde_json::to_value(body).expect("a driver request serializes"),
+    })
+}
+
+pub(super) fn execute_op(session_id: &str, sql: &str) -> Value {
+    json!({
+        "op": "execute_statement",
+        "session_id": session_id,
+        "request": {
+            "sql": sql,
+            "params": [],
+            "limit": null,
+            "offset": null,
+            "statement_timeout_ms": null,
+            "database": null,
+            "execution_context": null,
+        },
+    })
+}

@@ -8,11 +8,11 @@
 
 use dbflux_core::{
     CollectionRef, ColumnAssignment, ConnectionProfile, DbConfig, DbDriver, DbError,
-    DescribeRequest, ExplainRequest, MutationRequest, NearestNeighborRequest, ObjectFacet,
-    OrderByColumn, Pagination, QueryRequest, ReadOnlyEnforcement, RecordIdentity, RowDelete,
-    RowInsert, RowPatch, SchemaLoadingStrategy, SemanticFilter, SemanticRequest, SqlUpdateRequest,
-    SqlUpsertRequest, TableBrowseRequest, TableCountRequest, TableRef, TransactionStateNote, Value,
-    VectorDistance, VectorFacet, WhereOperator,
+    DescribeRequest, DiagnosticProbe, ExplainRequest, MutationRequest, NearestNeighborRequest,
+    ObjectFacet, OrderByColumn, Pagination, QueryRequest, ReadOnlyEnforcement, RecordIdentity,
+    RowDelete, RowInsert, RowPatch, SchemaLoadingStrategy, SemanticFilter, SemanticRequest,
+    SqlUpdateRequest, SqlUpsertRequest, TableBrowseRequest, TableCountRequest, TableRef,
+    TransactionStateNote, Value, VectorDistance, VectorFacet, WhereOperator, WritePrivilege,
 };
 use dbflux_driver_postgres::PostgresDriver;
 use dbflux_test_support::containers;
@@ -126,6 +126,144 @@ fn postgres_live_connect_ping_query_and_schema() -> Result<(), DbError> {
         let schema = connection.schema()?;
         assert!(schema.is_relational());
         let _ = schema.databases();
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_live_diagnostic_probes_report_tls_and_privileges() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        // The write probe answers Writable only when a writable table exists;
+        // an empty database reports Unknown.
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE diagnostic_probe_target (id INTEGER PRIMARY KEY)",
+        ))?;
+
+        match connection.diagnose_tls()? {
+            DiagnosticProbe::Supported(tls) => {
+                if tls.encrypted {
+                    assert!(tls.version.is_some());
+                }
+            }
+            DiagnosticProbe::NotSupported => panic!("TLS probe must be supported"),
+        }
+
+        match connection.diagnose_privileges()? {
+            DiagnosticProbe::Supported(privileges) => {
+                assert!(
+                    privileges
+                        .user
+                        .as_deref()
+                        .is_some_and(|user| !user.is_empty())
+                );
+                assert_eq!(privileges.write, WritePrivilege::Writable);
+                assert!(privileges.limitations.is_empty());
+            }
+            DiagnosticProbe::NotSupported => panic!("privilege probe must be supported"),
+        }
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_live_privilege_probe_reports_search_path_schema_without_usage() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (admin, _) = connect_postgres(uri.clone())?;
+
+        for statement in [
+            "CREATE ROLE limited_diag LOGIN PASSWORD 'limited'",
+            "CREATE SCHEMA locked",
+            "REVOKE ALL ON SCHEMA locked FROM PUBLIC",
+            "ALTER ROLE limited_diag SET search_path = locked, public",
+        ] {
+            admin.execute(&QueryRequest::new(statement))?;
+        }
+
+        let limited_uri = uri.replacen("postgres:postgres@", "limited_diag:limited@", 1);
+        let (limited, _) = connect_postgres(limited_uri)?;
+
+        match limited.diagnose_privileges()? {
+            DiagnosticProbe::Supported(privileges) => {
+                assert_eq!(
+                    privileges.limitations,
+                    vec!["USAGE privilege on schema locked is missing".to_string()]
+                );
+            }
+            DiagnosticProbe::NotSupported => panic!("privilege probe must be supported"),
+        }
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_live_privilege_probe_reports_quoted_search_path_schema_without_usage()
+-> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (admin, _) = connect_postgres(uri.clone())?;
+
+        for statement in [
+            "CREATE ROLE quoted_diag LOGIN PASSWORD 'limited'",
+            r#"CREATE SCHEMA "App Data""#,
+            r#"REVOKE ALL ON SCHEMA "App Data" FROM PUBLIC"#,
+            r#"ALTER ROLE quoted_diag SET search_path = "App Data", "$user", public, missing"#,
+        ] {
+            admin.execute(&QueryRequest::new(statement))?;
+        }
+
+        let limited_uri = uri.replacen("postgres:postgres@", "quoted_diag:limited@", 1);
+        let (limited, _) = connect_postgres(limited_uri)?;
+
+        match limited.diagnose_privileges()? {
+            DiagnosticProbe::Supported(privileges) => {
+                assert_eq!(
+                    privileges.limitations,
+                    vec!["USAGE privilege on schema App Data is missing".to_string()]
+                );
+            }
+            DiagnosticProbe::NotSupported => panic!("privilege probe must be supported"),
+        }
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_live_privilege_probe_resolves_user_schema_from_current_user() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (admin, _) = connect_postgres(uri.clone())?;
+
+        for statement in [
+            "CREATE ROLE effective_diag NOLOGIN",
+            "CREATE ROLE login_diag LOGIN PASSWORD 'limited' IN ROLE effective_diag",
+            "CREATE SCHEMA effective_diag",
+            "REVOKE ALL ON SCHEMA effective_diag FROM PUBLIC",
+            "ALTER ROLE login_diag SET role = effective_diag",
+            "ALTER ROLE login_diag SET search_path = \"$user\", public",
+        ] {
+            admin.execute(&QueryRequest::new(statement))?;
+        }
+
+        let limited_uri = uri.replacen("postgres:postgres@", "login_diag:limited@", 1);
+        let (limited, _) = connect_postgres(limited_uri)?;
+
+        match limited.diagnose_privileges()? {
+            DiagnosticProbe::Supported(privileges) => {
+                assert_eq!(
+                    privileges.limitations,
+                    vec!["USAGE privilege on schema effective_diag is missing".to_string()]
+                );
+            }
+            DiagnosticProbe::NotSupported => panic!("privilege probe must be supported"),
+        }
 
         Ok(())
     })
@@ -3214,6 +3352,115 @@ fn postgres_script_error_position_is_relative_to_the_whole_script() -> Result<()
             .expect("the bounded batch error carries a position");
         assert_eq!(&sql[bounded..bounded + 5], "WHERE");
 
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Raw SQL of a browse, a count and an explain under read-only enforcement
+// ---------------------------------------------------------------------------
+
+/// A table and a function that deletes its rows: a filter that calls it
+/// writes, which no text classifier can see.
+fn create_purgeable_orders(connection: &dyn dbflux_core::Connection) -> Result<(), DbError> {
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE purgeable_orders (id int); \
+         INSERT INTO purgeable_orders VALUES (1), (2), (3); \
+         CREATE FUNCTION purge_purgeable_orders() RETURNS int LANGUAGE plpgsql AS $$ \
+         BEGIN DELETE FROM purgeable_orders; RETURN 1; END $$",
+    ))?;
+    Ok(())
+}
+
+fn purgeable_orders_left(connection: &dyn dbflux_core::Connection) -> Result<usize, DbError> {
+    Ok(connection
+        .execute(&QueryRequest::new("SELECT id FROM purgeable_orders"))?
+        .rows
+        .len())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_browse_filter_calling_a_writing_function_fails_under_required_read_only()
+-> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        create_purgeable_orders(connection.as_ref())?;
+        let browse = |read_only| {
+            let mut request = TableBrowseRequest::new(TableRef::new("purgeable_orders"));
+            request.filter = Some("purge_purgeable_orders() > 0".to_string());
+            request.read_only = read_only;
+            request
+        };
+
+        let refused = connection.browse_table(&browse(ReadOnlyEnforcement::Required));
+
+        assert!(
+            refused.is_err(),
+            "a write inside a required read-only browse must fail: {refused:?}"
+        );
+        assert_eq!(purgeable_orders_left(connection.as_ref())?, 3);
+
+        // Without the enforcement the same filter really writes, which is what
+        // makes the refusal above a proof and not a coincidence.
+        connection.browse_table(&browse(ReadOnlyEnforcement::None))?;
+        assert_eq!(purgeable_orders_left(connection.as_ref())?, 0);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_count_filter_calling_a_writing_function_fails_under_required_read_only()
+-> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        create_purgeable_orders(connection.as_ref())?;
+        let count = |read_only| {
+            let mut request = TableCountRequest::new(TableRef::new("purgeable_orders"));
+            request.filter = Some("purge_purgeable_orders() > 0".to_string());
+            request.read_only = read_only;
+            request
+        };
+
+        let refused = connection.count_table(&count(ReadOnlyEnforcement::Required));
+
+        assert!(
+            refused.is_err(),
+            "a write inside a required read-only count must fail: {refused:?}"
+        );
+        assert_eq!(purgeable_orders_left(connection.as_ref())?, 3);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_explain_refuses_a_second_statement_and_never_runs_it() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        create_purgeable_orders(connection.as_ref())?;
+
+        for read_only in [ReadOnlyEnforcement::None, ReadOnlyEnforcement::Required] {
+            let refused = connection.explain(
+                &ExplainRequest::new(TableRef::new("purgeable_orders"))
+                    .with_query("SELECT 1; SELECT purge_purgeable_orders()")
+                    .with_read_only(read_only),
+            );
+
+            assert!(
+                refused.is_err(),
+                "{read_only:?}: a stacked statement is not one plan: {refused:?}"
+            );
+            assert_eq!(purgeable_orders_left(connection.as_ref())?, 3);
+        }
+
+        let plan = connection.explain(
+            &ExplainRequest::new(TableRef::new("purgeable_orders"))
+                .with_query("SELECT id FROM purgeable_orders;")
+                .with_read_only(ReadOnlyEnforcement::Required),
+        )?;
+        assert!(!plan.rows.is_empty());
         Ok(())
     })
 }

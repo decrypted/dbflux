@@ -21,6 +21,15 @@ where
             return div().into_any_element();
         }
 
+        let shown: Vec<usize> = self
+            .filtered
+            .iter()
+            .skip(self.scroll_offset)
+            .take(VISIBLE_ITEMS)
+            .map(|filtered| filtered.index)
+            .collect();
+        self.cache_keycaps(&shown);
+
         let theme = cx.theme();
 
         // Build the windowed list (scroll_offset..+VISIBLE_ITEMS) then group
@@ -90,7 +99,14 @@ where
                                   with `.enumerate()` over `self.items`, so \
                                   `palette_idx` stays below `self.items.len()`"
                     )]
-                    self.render_palette_item(display_idx, &self.items[palette_idx], is_selected, cx)
+                    let item = &self.items[palette_idx];
+                    let keycaps = self
+                        .keycap_cache
+                        .get(palette_idx)
+                        .and_then(Option::as_deref)
+                        .unwrap_or_default();
+
+                    self.render_palette_item(display_idx, item, keycaps, is_selected, cx)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -171,16 +187,14 @@ where
                             .min_h_0()
                             .overflow_y_hidden()
                             .pb(PaletteMetrics::LIST_PADDING_BOTTOM)
-                            .on_scroll_wheel(cx.listener(
-                                |this, event: &ScrollWheelEvent, _window, cx| {
-                                    let delta = event.delta.pixel_delta(px(1.0));
-                                    if delta.y < px(0.0) {
-                                        this.scroll_down(cx);
-                                    } else if delta.y > px(0.0) {
-                                        this.scroll_up(cx);
-                                    }
-                                },
-                            ))
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                                let delta = event.delta.pixel_delta(px(1.0));
+                                if delta.y < px(0.0) {
+                                    this.scroll_down(cx);
+                                } else if delta.y > px(0.0) {
+                                    this.scroll_up(cx);
+                                }
+                            }))
                             .children(list_rows)
                             .when(self.filtered.is_empty(), |list| {
                                 list.child(

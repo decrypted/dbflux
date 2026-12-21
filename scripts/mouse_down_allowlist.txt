@@ -97,7 +97,8 @@ crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_args_section: c
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_env_section: cursor sync
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_env_section: cursor sync
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_input_field: cursor sync
-crates/dbflux_ui_windows/src/settings/ssh_tunnels_section.rs:render_ssh_input: cursor sync
+crates/dbflux_ui_windows/src/settings/ssh_tunnels_section/host_keys_render.rs:render_host_key_search: cursor sync
+crates/dbflux_ui_windows/src/settings/ssh_tunnels_section/render.rs:render_ssh_input: cursor sync
 crates/dbflux_ui_windows/src/settings/updates_section.rs:render_checkbox: cursor sync
 crates/dbflux_ui_document/src/add_member_modal.rs:render: cursor sync
 crates/dbflux_ui_document/src/add_member_modal.rs:render: cursor sync
@@ -149,8 +150,13 @@ crates/dbflux_ui_document/src/object_browser/render.rs:render_toolbar: cursor sy
 crates/dbflux_ui_document/src/object_browser/render.rs:render_tree_chevron: propagation guard
 crates/dbflux_ui_document/src/object_editor/render.rs:render: focus on press
 crates/dbflux_ui_document/src/query_plan/diagram/mod.rs:render_diagram: drag start
-crates/dbflux_ui_document/src/schema_viz/mod.rs:render_diagram: drag start
-crates/dbflux_ui_document/src/schema_viz/mod.rs:render_node: drag start
+crates/dbflux_ui_document/src/schema_viz/canvas.rs:render_diagram: drag start
+crates/dbflux_ui_document/src/schema_viz/edit/inspector/view/grid.rs:render_grids: edit commit
+crates/dbflux_ui_document/src/schema_viz/edit/inspector/view/grid.rs:render_grids: edit commit
+crates/dbflux_ui_document/src/schema_viz/edit/inspector/view/grid.rs:render_text_cell: edit commit
+crates/dbflux_ui_document/src/schema_viz/nodes.rs:render_column_row: foreign key drag start
+crates/dbflux_ui_document/src/schema_viz/nodes.rs:render_add_column_row: propagation guard
+crates/dbflux_ui_document/src/schema_viz/nodes.rs:render_node: drag start
 crates/dbflux_ui_document/src/secret_store/context_menu.rs:render_context_menu: outside-press dismiss
 crates/dbflux_ui_document/src/secret_store/context_menu.rs:render_context_menu: propagation guard
 crates/dbflux_ui_document/src/tab_bar.rs:render_tab_action: propagation guard

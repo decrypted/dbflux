@@ -1,4 +1,6 @@
 mod access_tab;
+mod diagnostics;
+mod environment;
 pub mod export_modal;
 mod form;
 mod hooks_tab;
@@ -8,6 +10,7 @@ mod navigation;
 mod render;
 mod render_driver_select;
 mod render_tabs;
+mod ssh_test;
 
 pub use export_modal::{ExportBundleModal, ExportBundleModalEvent, ExportTarget};
 
@@ -44,7 +47,7 @@ use dbflux_core::{
 };
 use dbflux_ui_base::platform;
 use dbflux_ui_base::sso_wizard::SsoWizard;
-use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error, report_error_async};
 use dbflux_ui_base::{AppStateEntity, AuthProfileCreated};
 use gpui::*;
 use gpui_component::Root;
@@ -140,6 +143,8 @@ enum FormFocus {
     // Main tab fields
     Name,
     Environment,
+    /// The connection's safety rule override, under the environment row.
+    SafetyRule,
     AccessMethod,
     UseUri,
     HostValueSource,
@@ -174,6 +179,12 @@ enum FormFocus {
     SshPassword,
     TestSsh,
     SaveAsTunnel,
+    /// The Trust this host action of the unknown-host banner under Test SSH:
+    /// a ring stop only while that banner shows.
+    SshTrustHost,
+    /// The Open Settings action of the changed-key banner under Test SSH: a
+    /// ring stop only while that banner shows.
+    SshOpenHostKeys,
     // Proxy tab fields
     ProxySelector,
     ProxyClear,
@@ -223,6 +234,16 @@ enum FormFocus {
     /// The Copy button of a failed connection test's banner, between Test
     /// connection and Save while the banner shows.
     CopyTestError,
+    /// The footer's Diagnose button, right after Test connection.
+    Diagnose,
+    /// The Stop button of a running diagnostic run.
+    DiagStop,
+    /// Copy as Markdown in the summary of a finished report.
+    DiagCopy,
+    /// Run again in the summary of a finished report.
+    DiagRunAgain,
+    /// The Go to Authentication button of a failed Authentication step.
+    DiagGoToAuth,
     Save,
 }
 
@@ -243,6 +264,7 @@ enum ActiveTab {
     Access,
     Settings,
     Mcp,
+    Diagnostics,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -275,7 +297,7 @@ pub(super) enum SslCertSlot {
     ClientKey,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum TestStatus {
     None,
     Testing,
@@ -328,7 +350,7 @@ fn read_saved_secret(
 /// Everything the edit dialog reads from the keyring when it opens. Each read
 /// is independent, so one failure does not hide what the others returned.
 struct SavedSecrets {
-    password: SecretRead,
+    password: Option<SecretRead>,
     /// The profile's inline SSH secret; `None` when the profile has no inline tunnel.
     ssh: Option<SecretRead>,
     /// The bound tunnel profile's secret; `None` when no tunnel saves one.
@@ -340,14 +362,19 @@ fn read_saved_secrets(
     secret_store: &std::sync::RwLock<Box<dyn dbflux_core::SecretStore>>,
     profile: &dbflux_core::ConnectionProfile,
     tunnel: Option<&SshTunnelProfile>,
+    read_password: bool,
+    password_only: bool,
 ) -> SavedSecrets {
     SavedSecrets {
-        password: read_saved_secret(secret_store, &profile.secret_ref()),
+        password: read_password.then(|| read_saved_secret(secret_store, &profile.secret_ref())),
         ssh: profile
             .config
             .ssh_tunnel()
+            .filter(|_| !password_only)
             .map(|_| read_saved_secret(secret_store, &profile.ssh_secret_ref())),
-        tunnel: tunnel.map(|tunnel| read_saved_secret(secret_store, &tunnel.secret_ref())),
+        tunnel: tunnel
+            .filter(|_| !password_only)
+            .map(|tunnel| read_saved_secret(secret_store, &tunnel.secret_ref())),
     }
 }
 
@@ -356,6 +383,7 @@ fn read_saved_secrets(
 pub(super) enum DeferredAction {
     Save,
     TestConnection,
+    Diagnose,
 }
 
 impl DeferredAction {
@@ -363,7 +391,7 @@ impl DeferredAction {
     /// cancel it, while a Save requested after a Test replaces it.
     fn merge(pending: Option<Self>, requested: Self) -> Self {
         match (pending, requested) {
-            (Some(Self::Save), Self::TestConnection) => Self::Save,
+            (Some(Self::Save), Self::TestConnection | Self::Diagnose) => Self::Save,
             (_, requested) => requested,
         }
     }
@@ -385,6 +413,8 @@ enum StoredPassword {
     /// An empty field says nothing about the entry, and saving must not
     /// delete it.
     Unreadable,
+    /// The driver supplies the password, so the form left the keyring entry untouched.
+    Skipped,
 }
 
 /// Driver and credential input widgets for the connection form's main tab.
@@ -393,6 +423,16 @@ struct FormState {
     selected_driver: Option<Arc<dyn DbDriver>>,
     /// Deployment environment chosen in the Main tab; saved on the profile.
     environment: Option<dbflux_core::ConnectionEnvironment>,
+    /// Custom environment chosen in the Main tab; set instead of
+    /// `environment`, never together with it.
+    custom_environment_id: Option<uuid::Uuid>,
+    /// Safety rule override chosen in the Main tab; `None` means the
+    /// connection follows its environment's rule.
+    environment_rule_override: Option<dbflux_core::EnvironmentRule>,
+    /// Dropdown of the override: "Use environment rule", then the rules the
+    /// override can add. `environment_rule_override` is the source of truth;
+    /// the dropdown shows it.
+    safety_rule_dropdown: Entity<Dropdown>,
     /// Chip the arrow keys moved the environment row's cursor to, when it
     /// differs from the selected one; cleared by any other command.
     environment_cursor: Option<usize>,
@@ -441,6 +481,8 @@ struct FormState {
     show_ssh_passphrase: bool,
     show_ssh_password: bool,
     syncing_uri: bool,
+    /// Flags supplied by the last parsed URI, independent of manual checkbox selections.
+    uri_flags: HashSet<String>,
 }
 
 /// Manual host/port/user typed into the inline SSH form before an SSH
@@ -591,6 +633,9 @@ pub struct ConnectionManagerWindow {
     /// Both would otherwise evaluate a form that is still `Loading`; the
     /// request runs once the read has been applied.
     deferred_after_secrets_read: Option<DeferredAction>,
+    /// A diagnostics run already re-read an unreadable keyring entry, so the
+    /// run deferred behind that read must not start another one.
+    diagnostics_reread_keyring: bool,
     /// Secret inputs the user edited while the keyring read was pending. A
     /// cleared input looks untouched, so emptiness alone cannot tell "never
     /// typed" from "typed and deleted".
@@ -603,6 +648,11 @@ pub struct ConnectionManagerWindow {
     test_result: Option<dbflux_core::TestConnectionResult>,
     ssh_test_status: TestStatus,
     ssh_test_error: Option<String>,
+    /// The host-key refusal the Access tab's SSH test banner shows.
+    ssh_host_key_banner: Option<ssh_test::SshHostKeyBanner>,
+    /// Generation of the SSH test or trust that owns `ssh_test_status`; a
+    /// completion from an older one must not touch the shared status.
+    ssh_operation: u64,
 
     // Keyboard navigation state
     focus_handle: FocusHandle,
@@ -623,6 +673,7 @@ pub struct ConnectionManagerWindow {
     auth_profile: AuthProfileState,
     settings_tab: SettingsTabState,
     mcp_tab: McpTabState,
+    diagnostics: diagnostics::DiagnosticsState,
     pending: PendingActions,
 }
 
@@ -791,6 +842,13 @@ impl ConnectionManagerWindow {
             ))
         });
 
+        let safety_rule_dropdown = cx.new(|_cx| {
+            Dropdown::new("cm-safety-rule")
+                .items(Self::safety_rule_items())
+                .selected_index(Some(0))
+                .aria_label(dbflux_i18n::t!("connection_manager.safety_rule.label"))
+        });
+
         let conn_refresh_policy_dropdown = cx.new(|_cx| {
             Dropdown::new("conn-refresh-policy").placeholder(dbflux_i18n::t!(
                 "connection_manager.placeholder.use_driver_default"
@@ -918,6 +976,13 @@ impl ConnectionManagerWindow {
             &access_method_dropdown,
             |this, _dropdown, event: &DropdownSelectionChanged, cx| {
                 this.handle_access_method_dropdown_selection(event, cx);
+            },
+        );
+
+        let safety_rule_dropdown_sub = cx.subscribe(
+            &safety_rule_dropdown,
+            |this, _dropdown, event: &DropdownSelectionChanged, cx| {
+                this.handle_safety_rule_selection(event, cx);
             },
         );
 
@@ -1067,6 +1132,7 @@ impl ConnectionManagerWindow {
             proxy_dropdown_subscription,
             auth_profile_dropdown_sub,
             access_method_dropdown_sub,
+            safety_rule_dropdown_sub,
             ssm_auth_profile_dropdown_sub,
             mcp_role_dropdown_sub,
             mcp_policy_dropdown_sub,
@@ -1108,6 +1174,7 @@ impl ConnectionManagerWindow {
             profile_save_in_flight: false,
             secrets_read_task: None,
             deferred_after_secrets_read: None,
+            diagnostics_reread_keyring: false,
             inputs_edited_during_read: HashSet::new(),
             validation_errors: Vec::new(),
             test_status: TestStatus::None,
@@ -1115,6 +1182,8 @@ impl ConnectionManagerWindow {
             test_result: None,
             ssh_test_status: TestStatus::None,
             ssh_test_error: None,
+            ssh_host_key_banner: None,
+            ssh_operation: 0,
             focus_handle,
             driver_focus: DriverFocus::First,
             form_focus: FormFocus::Name,
@@ -1126,6 +1195,9 @@ impl ConnectionManagerWindow {
                 selected_driver_id: None,
                 selected_driver: None,
                 environment: None,
+                custom_environment_id: None,
+                environment_rule_override: None,
+                safety_rule_dropdown,
                 environment_cursor: None,
                 navigator_view: dbflux_core::NavigatorView::Advanced,
                 show_all_databases: true,
@@ -1153,6 +1225,7 @@ impl ConnectionManagerWindow {
                 show_ssh_passphrase: false,
                 show_ssh_password: false,
                 syncing_uri: false,
+                uri_flags: HashSet::new(),
             },
             access: AccessState {
                 ssh_enabled: false,
@@ -1234,6 +1307,7 @@ impl ConnectionManagerWindow {
                 bindings: Vec::new(),
                 selected_actor_id: None,
             },
+            diagnostics: diagnostics::DiagnosticsState::default(),
             pending: PendingActions::default(),
         }
     }
@@ -1285,6 +1359,9 @@ impl ConnectionManagerWindow {
         instance.form.selected_driver_id = Some(profile.driver_id());
         instance.form.form_save_password = profile.save_password;
         instance.form.environment = profile.environment();
+        instance.form.custom_environment_id = profile.custom_environment_id;
+        instance.form.environment_rule_override = profile.environment_rule_override;
+        instance.sync_safety_rule_dropdown(cx);
         instance.form.navigator_view = profile.navigator_view;
         instance.form.show_all_databases = profile.show_all_databases;
         instance.form.read_only = profile.read_only_flag;
@@ -1305,8 +1382,9 @@ impl ConnectionManagerWindow {
 
             let form = driver.form_definition();
             instance.create_driver_inputs(form, window, cx);
-            let values = driver.extract_values(&profile.config);
+            let values = driver.extract_profile_values(profile);
             instance.apply_form_values(&values, form, window, cx);
+            instance.remember_uri_flags(cx);
 
             // Restore SSL cert paths from saved config.
             let (root_cert, client_cert, client_key) = match &profile.config {
@@ -1471,7 +1549,11 @@ impl ConnectionManagerWindow {
                     state.set_value(remote_port, window, cx);
                 });
             instance.access.selected_ssm_auth_profile_id = auth_profile_id;
-            if instance.auth_profile.selected_auth_profile_id.is_none() {
+            if instance.auth_profile.selected_auth_profile_id.is_none()
+                && driver
+                    .as_ref()
+                    .is_none_or(|d| d.generated_password(profile).is_none())
+            {
                 instance.auth_profile.selected_auth_profile_id = auth_profile_id;
             }
         }
@@ -1515,7 +1597,7 @@ impl ConnectionManagerWindow {
             }
         }
 
-        instance.start_secrets_read(profile, bound_tunnel, window, cx);
+        instance.start_secrets_read(profile, bound_tunnel, false, window, cx);
 
         instance.load_value_source_selectors(profile, window, cx);
         instance.sync_access_tab_mode_from_state();
@@ -1527,6 +1609,12 @@ impl ConnectionManagerWindow {
     fn select_driver(&mut self, driver_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let driver = self.app_state.read(cx).drivers().get(driver_id).cloned();
         self.saved_new_profile_id = None;
+        if let Some(driver) = &driver {
+            for &key in driver.connection_form_flags() {
+                self.form.checkbox_states.remove(key);
+            }
+        }
+        self.form.uri_flags.clear();
         self.form.selected_driver_id = Some(driver_id.to_string());
         self.form.selected_driver = driver.clone();
         self.form.form_save_password = true;
@@ -1539,6 +1627,7 @@ impl ConnectionManagerWindow {
             .ssh_host_picker
             .update(cx, |picker, cx| picker.set_selected_alias(None, cx));
         self.active_tab = ActiveTab::Main;
+        self.reset_diagnostics();
         self.validation_errors.clear();
         self.test_status = TestStatus::None;
         self.test_error = None;
@@ -1724,28 +1813,43 @@ impl ConnectionManagerWindow {
     /// Reads the saved password and SSH secrets off the UI thread, because a
     /// locked keyring can block the call. Until it completes the form is
     /// `Loading`, which keeps saving from deleting an entry the form has not
-    /// seen.
-    fn start_secrets_read(
+    /// seen. With `password_only` the SSH and tunnel secrets are neither read
+    /// nor touched, so their form state stays as it is.
+    pub(super) fn start_secrets_read(
         &mut self,
         profile: &dbflux_core::ConnectionProfile,
         tunnel: Option<SshTunnelProfile>,
+        password_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.form.stored_password = StoredPassword::Loading;
         self.inputs_edited_during_read.clear();
         let read_auth_method = self.access.ssh_auth_method;
-        if profile.config.ssh_tunnel().is_some() {
+        if profile.config.ssh_tunnel().is_some() && !password_only {
             self.form.stored_ssh_secret = StoredPassword::Loading;
         }
 
+        let read_password = self
+            .form
+            .selected_driver
+            .as_ref()
+            .is_none_or(|driver| driver.generated_password(profile).is_none());
         let secret_store = self.app_state.read(cx).secret_store();
         let profile = profile.clone();
 
         let read = cx.background_executor().spawn({
             let profile = profile.clone();
             let tunnel = tunnel.clone();
-            async move { read_saved_secrets(&secret_store, &profile, tunnel.as_ref()) }
+            async move {
+                read_saved_secrets(
+                    &secret_store,
+                    &profile,
+                    tunnel.as_ref(),
+                    read_password,
+                    password_only,
+                )
+            }
         });
 
         self.secrets_read_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1775,11 +1879,15 @@ impl ConnectionManagerWindow {
         cx: &mut Context<Self>,
     ) {
         self.secrets_read_task = None;
+        // The flag belongs to the read that just completed; a run started
+        // below sets its own if it starts another read.
+        let was_reread = std::mem::take(&mut self.diagnostics_reread_keyring);
 
         let mut failures: Vec<(&str, dbflux_core::DbError)> = Vec::new();
 
         match secrets.password {
-            Ok(password) => {
+            None => self.form.stored_password = StoredPassword::Skipped,
+            Some(Ok(password)) => {
                 self.form.stored_password = StoredPassword::Known;
 
                 // A password that lives behind another source (env, file, ...)
@@ -1807,7 +1915,7 @@ impl ConnectionManagerWindow {
                     self.sync_fields_to_uri(window, cx);
                 }
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 // Unreadable either way, so saving cannot delete an entry the
                 // form never saw; only a profile whose password lives in the
                 // keyring has a failure worth reporting.
@@ -1876,6 +1984,13 @@ impl ConnectionManagerWindow {
         match self.deferred_after_secrets_read.take() {
             Some(DeferredAction::Save) => self.save_profile(window, cx),
             Some(DeferredAction::TestConnection) => self.test_connection(window, cx),
+            Some(DeferredAction::Diagnose) if was_reread => {
+                // The run that asked for this reread must not ask again.
+                self.diagnostics_reread_keyring = true;
+                self.start_diagnostics(window, cx);
+                self.diagnostics_reread_keyring = false;
+            }
+            Some(DeferredAction::Diagnose) => self.start_diagnostics(window, cx),
             None => {}
         }
     }
@@ -3429,6 +3544,35 @@ impl ConnectionManagerWindow {
             .cloned()
     }
 
+    fn set_driver_checkbox(
+        &mut self,
+        id: &str,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.form.checkbox_states.insert(id.to_owned(), checked);
+        let Some(driver) = &self.form.selected_driver else {
+            return;
+        };
+        if !driver.connection_form_flags().contains(&id) {
+            return;
+        }
+        if self.form.checkbox_states.get("use_uri") == Some(&true) {
+            let updated = self
+                .form
+                .driver_inputs
+                .get("uri")
+                .and_then(|input| driver.update_uri_flag(&input.read(cx).value(), id, checked));
+            if let Some(uri) = updated {
+                self.set_uri_input(&uri, window, cx);
+                self.remember_uri_flags(cx);
+            }
+        } else {
+            self.sync_fields_to_uri(window, cx);
+        }
+    }
+
     fn handle_field_change(&mut self, field_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.syncing_uri {
             return;
@@ -3473,16 +3617,7 @@ impl ConnectionManagerWindow {
             || self.has_dynamic_value_ref_for_field("password", cx);
 
         if has_dynamic_refs {
-            if let Some(uri_input) = self.form.driver_inputs.get("uri") {
-                let current = uri_input.read(cx).value().to_string();
-                if !current.is_empty() {
-                    self.form.syncing_uri = true;
-                    uri_input.update(cx, |state, cx| {
-                        state.set_value("", window, cx);
-                    });
-                    self.form.syncing_uri = false;
-                }
-            }
+            self.set_uri_input("", window, cx);
             return;
         }
 
@@ -3494,16 +3629,96 @@ impl ConnectionManagerWindow {
             return;
         };
 
-        if let Some(uri_input) = self.form.driver_inputs.get("uri") {
-            let current = uri_input.read(cx).value().to_string();
-            if current != uri {
-                self.form.syncing_uri = true;
-                uri_input.update(cx, |state, cx| {
-                    state.set_value(&uri, window, cx);
-                });
-                self.form.syncing_uri = false;
+        // Keep the original spelling and any URI-only options when its editable
+        // fields already produce the same URI (for example a custom TLS setting).
+        if let Some(input) = self.form.driver_inputs.get("uri") {
+            let current = input.read(cx).value();
+            if current.as_ref() == uri {
+                return;
+            }
+            if let Some(parsed) = driver.parse_uri(&current) {
+                let password = parsed
+                    .get("password")
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                // A driver can deliberately omit an old password when authentication changes.
+                let retains_password = password.is_empty()
+                    || driver.parse_uri(&uri).is_some_and(|generated| {
+                        generated.get("password") == parsed.get("password")
+                    });
+                if retains_password && driver.build_uri(&parsed, password).as_ref() == Some(&uri) {
+                    return;
+                }
             }
         }
+        self.set_uri_input(&uri, window, cx);
+    }
+
+    fn set_uri_input(&mut self, uri: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.form.driver_inputs.get("uri")
+            && input.read(cx).value().as_ref() != uri
+        {
+            self.form.syncing_uri = true;
+            input.update(cx, |state, cx| state.set_value(uri.to_owned(), window, cx));
+            self.form.syncing_uri = false;
+        }
+    }
+
+    /// Capture the markers the user can now edit, including those generated from Fields.
+    fn remember_uri_flags(&mut self, cx: &Context<Self>) {
+        self.form.uri_flags.clear();
+        let Some(driver) = &self.form.selected_driver else {
+            return;
+        };
+        let flags = driver.connection_form_flags();
+        if flags.is_empty() {
+            return;
+        }
+        if let Some(parsed) = self
+            .form
+            .driver_inputs
+            .get("uri")
+            .and_then(|input| driver.parse_uri(&input.read(cx).value()))
+        {
+            self.form.uri_flags.extend(
+                flags
+                    .iter()
+                    .filter(|key| parsed.get(**key).is_some_and(|v| v == "true"))
+                    .map(|key| (*key).to_owned()),
+            );
+        }
+    }
+
+    fn set_uri_mode(&mut self, use_uri: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .form
+            .checkbox_states
+            .get("use_uri")
+            .copied()
+            .unwrap_or(false)
+            == use_uri
+        {
+            return;
+        }
+        if use_uri {
+            self.sync_fields_to_uri(window, cx);
+            self.remember_uri_flags(cx);
+        } else if let Some(driver) = self.form.selected_driver.as_ref() {
+            let values = self.collect_form_values(driver.form_definition(), cx);
+            let options = driver.uri_only_options(&values);
+            if !options.is_empty() {
+                self.validation_errors = vec![dbflux_i18n::t!(
+                    "form.error.uri_only_options",
+                    options = options.join(", ")
+                )];
+                cx.notify();
+                return;
+            }
+            self.sync_uri_to_fields(window, cx);
+        }
+        self.form.checkbox_states.insert("use_uri".into(), use_uri);
+        self.validation_errors.clear();
+        cx.notify();
     }
 
     pub(super) fn sync_uri_to_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3527,6 +3742,15 @@ impl ConnectionManagerWindow {
         self.form.syncing_uri = true;
 
         for (field_id, value) in &parsed {
+            if driver.connection_form_flags().contains(&field_id.as_str()) {
+                if value == "true" {
+                    self.form.uri_flags.insert(field_id.clone());
+                    self.form.checkbox_states.insert(field_id.clone(), true);
+                } else if self.form.uri_flags.remove(field_id) {
+                    self.form.checkbox_states.insert(field_id.clone(), false);
+                }
+                continue;
+            }
             // `password` lives on its own InputState outside the
             // driver_inputs map (so it can flow through the secret
             // pipeline), so route it explicitly. Without this branch the
@@ -3766,7 +3990,7 @@ impl ConnectionManagerWindow {
         };
         platform::apply_window_options(&mut options, 600.0, 500.0);
 
-        if let Err(error) = cx.open_window(options, move |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             dbflux_ui_base::ui_automation::install(window, cx);
 
             let wizard = cx.new(|cx| {
@@ -3775,16 +3999,21 @@ impl ConnectionManagerWindow {
                 wizard
             });
             cx.new(|cx| Root::new(wizard, window, cx))
-        }) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::User,
-                    dbflux_i18n::t!("connection_manager.aws_sso_open_failed"),
-                )
-                .with_cause(format!("{error}")),
-                cx,
-            );
-        }
+        });
+
+        cx.spawn(async move |_this, cx| {
+            if let Err(error) = open_task.await {
+                report_error_async(
+                    UserFacingError::new(
+                        ErrorKind::User,
+                        dbflux_i18n::t!("connection_manager.aws_sso_open_failed"),
+                    )
+                    .with_cause(format!("{error}")),
+                    cx,
+                );
+            }
+        })
+        .detach();
     }
 
     fn handle_app_state_changed(&mut self, cx: &mut Context<Self>) {
@@ -4289,6 +4518,7 @@ impl ConnectionManagerWindow {
         self.form.form_save_ssh_secret = tunnel.save_secret && secret.is_some();
         self.ssh_test_status = TestStatus::None;
         self.ssh_test_error = None;
+        self.ssh_host_key_banner = None;
         cx.notify();
     }
 
@@ -4331,6 +4561,7 @@ impl ConnectionManagerWindow {
         self.form.form_save_ssh_secret = true;
         self.ssh_test_status = TestStatus::None;
         self.ssh_test_error = None;
+        self.ssh_host_key_banner = None;
         cx.notify();
     }
 
@@ -4366,83 +4597,6 @@ impl ConnectionManagerWindow {
 
         self.access.selected_ssh_tunnel_id = Some(tunnel.id);
         cx.notify();
-    }
-
-    fn effective_ssh_test_target(
-        &self,
-        cx: &Context<Self>,
-    ) -> Option<(dbflux_core::SshTunnelConfig, Option<String>)> {
-        if let Some(tunnel_id) = self.access.selected_ssh_tunnel_id {
-            let tunnel = self
-                .app_state
-                .read(cx)
-                .ssh_tunnels()
-                .iter()
-                .find(|candidate| candidate.id == tunnel_id)
-                .cloned()?;
-
-            let secret = self
-                .app_state
-                .read(cx)
-                .get_ssh_tunnel_secret(&tunnel)
-                .map(|secret| secret.expose_secret().to_string());
-
-            return Some((tunnel.config, secret));
-        }
-
-        let ssh_config = self.build_ssh_config(cx)?;
-        let ssh_secret = self.get_ssh_secret(cx);
-
-        Some((ssh_config, ssh_secret))
-    }
-
-    pub(super) fn test_ssh_connection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.access.ssh_enabled {
-            return;
-        }
-
-        self.ssh_test_status = TestStatus::Testing;
-        self.ssh_test_error = None;
-        cx.notify();
-
-        let Some((ssh_config, ssh_secret)) = self.effective_ssh_test_target(cx) else {
-            self.ssh_test_status = TestStatus::Failed;
-            self.ssh_test_error = Some(dbflux_i18n::t!(
-                "connection_manager.auth.ssh_config_incomplete"
-            ));
-            cx.notify();
-            return;
-        };
-
-        let this = cx.entity().clone();
-
-        let task = cx.background_executor().spawn(async move {
-            match dbflux_ssh::establish_session(&ssh_config, ssh_secret.as_deref()) {
-                Ok(_session) => Ok(()),
-                Err(e) => Err(format!("{:?}", e)),
-            }
-        });
-
-        cx.spawn(async move |_this, cx| {
-            let result = task.await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(()) => {
-                            this.ssh_test_status = TestStatus::Success;
-                            this.ssh_test_error = None;
-                        }
-                        Err(e) => {
-                            this.ssh_test_status = TestStatus::Failed;
-                            this.ssh_test_error = Some(e);
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     pub(super) fn browse_ssh_key(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -5373,6 +5527,7 @@ mod keyboard_coverage_tests {
         });
         window.run_until_parked();
         check(window, "test-connection");
+        check(window, "cm-safety-rule");
 
         for (expected, tab, mode, ssh_enabled) in [
             (

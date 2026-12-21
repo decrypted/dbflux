@@ -144,7 +144,7 @@ Root sections are the driver-declared object kinds shown at the root of a connec
 
 When the driver fails a `select_data`, `count_records`, `aggregate_data` or `describe_object` call and the table or collection is not listed in the schema metadata of the database or schema that was queried, the error says where the name was looked up and lists the closest listed names. It reads "is not listed", because the table may not exist or the connection may not have access to it. If the call did not pass `database` and the server lists more than one database, the error adds that the table may be in another one. For tables, not collections, `count_records`, `aggregate_data`, and `select_data` where it is not checked before running (see below), do the same for a column named in `where` or `order_by`. A hint only includes names the client is allowed to list: table names need `list_tables`, column names need `describe_object`, and the database details need `list_databases`. The driver's own error text is kept at the end. The lookup runs only after the driver has failed the call, and drivers that do not expose this metadata return the original error.
 
-`select_data` checks its columns before it runs instead, on engines that read an unknown quoted identifier as a string: SQLite and Turso, where a misspelled column returns no rows rather than an error. On a relational table, and on every call with `joins`, each name in `columns`, `where` or `order_by` that is unqualified or qualified with its table is compared with the column metadata of the table, whatever its characters, folding only ASCII letters as SQLite does. A column that is not listed is refused with the same hint, followed by "The query was not run.", and nothing is executed. Table and view names resolve with ASCII case folding, and generated columns, the hidden columns of virtual tables, and `rowid`, `oid` and `_rowid_` where the engine accepts them count as listed. Without `describe_object` the refusal names no other column. The check is skipped, and the call runs as before, when the driver has no column metadata for the table, and nested paths and names qualified with another table are not checked, because the engine rejects them. It costs one column lookup per table the call names a column of. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse and Redshift fail on an unknown column, so their calls run unchecked and a failure gets the hint described above.
+`select_data` checks its columns before it runs instead, on engines that read an unknown quoted identifier as a string: SQLite and Turso, where a misspelled column returns no rows rather than an error. On a relational table, and on every call with `joins`, each name in `columns`, `where` or `order_by` that is unqualified or qualified with its table is compared with the column metadata of the table, whatever its characters, folding only ASCII letters as SQLite does. A column that is not listed is refused with the same hint, followed by "The query was not run.", and nothing is executed. Table and view names resolve with ASCII case folding, and generated columns, the hidden columns of virtual tables, and `rowid`, `oid` and `_rowid_` where the engine accepts them count as listed. Without `describe_object` the refusal names no other column. The check is skipped, and the call runs as before, when the driver has no column metadata for the table, and nested paths and names qualified with another table are not checked, because the engine rejects them. It costs one column lookup per table the call names a column of. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Presto and Redshift fail on an unknown column, so their calls run unchecked and a failure gets the hint described above.
 
 A pseudo-column the driver declares for the table, such as SQLite's `rowid`, MySQL's `_rowid` or PostgreSQL's `ctid` and `xmin`, counts as listed and is never suggested. A call without `joins` whose `columns` names one runs as a generated SELECT, the way a join does, so the value is returned: PostgreSQL returns `ctid` as text such as `(0,1)` and its other system columns as integers. That SELECT accepts less than an ordinary call: only the `where` operators a join accepts, plain ASCII identifiers, each column once, and `asc` or `desc` as the sort direction. On engines that are not checked before running, finding the pseudo-column costs one column lookup, made only when a `columns` entry is missing from the rows the call read.
 
@@ -213,7 +213,7 @@ MCP clients can never approve or reject: `approve_execution` and `reject_executi
 | MongoDB | MongoDB has no read-only session, so DBFlux enforces it per operation: every operation is classified before it is sent and refused above the script's class (`read` or `metadata`), including `runCommand`, `adminCommand` and an `aggregate` with a `$out` or `$merge` stage. Change streams and operations DBFlux does not recognise are refused |
 | Redis | Redis has no read-only session, so DBFlux checks the single command a script sends against the flags the server reports for it in `COMMAND INFO`, before sending it. The command runs only if the server flags it `readonly` (or it is `PING`, `ECHO`, `TIME` or `INFO`) and reports no flag that marks a side effect, such as `write`, `admin`, `blocking`, `pubsub` or `may_replicate`. Commands with subcommands, such as `CONFIG` or `OBJECT`, are judged by the subcommand, which needs Redis 7 or later. Transactions, `SELECT`, subscriptions, every script command (`EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms), `PFCOUNT`, module commands, commands the server does not describe, and `SRANDMEMBER`, `HRANDFIELD` or `ZRANDMEMBER` with a negative count are refused. This protects data, not availability: expensive reads such as `KEYS *` still run, and DBFlux sets no Redis read timeout |
 
-SQL Server, Turso, external IPC drivers, DynamoDB, CloudWatch and InfluxDB cannot enforce read-only, and neither can Redis Cluster connections or Redis servers that cannot answer `COMMAND INFO`. On those connections, and on any connection whose session already has an open transaction, the script is governed as `write`: the policy's decision for `write` applies (Allow, Ask or Deny), and the audit records `write`.
+SQL Server, Turso, Trino, Presto, external IPC drivers, DynamoDB, CloudWatch and InfluxDB cannot enforce read-only, and neither can Redis Cluster connections or Redis servers that cannot answer `COMMAND INFO`. On those connections, and on any connection whose session already has an open transaction, the script is governed as `write`: the policy's decision for `write` applies (Allow, Ask or Deny), and the audit records `write`.
 
 On SQL Server and InfluxDB the class comes from a lexical reading of the text, which fails closed. On SQL Server a batch is a `read` only when it is a single `SELECT` or `WITH` statement with no other statement keyword, `INTO` clause or side-effect function outside comments, strings and quoted names, because T-SQL needs no `;` between statements and runs the rest of a batch after an unknown first word fails: `EXPLAIN`, `DESC`, `DESCRIBE` and `SHOW` are not T-SQL and rate above `read`. On InfluxDB, `SELECT ... INTO`, any write or destructive statement after a `;` (later reads stay reads; the most dangerous statement decides), Flux `to()` under any spelling, a `host:` argument and any Flux import outside a short list of pure packages rate above `read`. The check is not a parser: it cannot see what a called procedure does, and it also refuses harmless text such as a column named like a statement keyword. The database role remains the boundary.
 
@@ -236,6 +236,31 @@ When a connection's profile has **Read-only** switched on in the Connection Mana
 `execute_script` governs a read script as `write` on a driver that cannot enforce read-only, as described above, so on a read-only connection with such a driver it is denied too. `select_data`, `count_records` and the other read tools still run.
 
 The MCP server reads the setting from `dbflux.db` on every call, so a change made in the GUI applies to the next call without restarting the server. If the server cannot read the file, it treats the connection as read-only.
+
+### Environment safety rules
+
+A connection's environment can carry a safety rule, and the connection can add a
+stricter one of its own (see [Environments and safety rules](ENVIRONMENTS.md)).
+The server checks it on every call, right after the read-only check and before
+the policies. Reads and metadata calls are never affected. For a call above the
+`read` class:
+
+| Rule | What the call gets |
+|------|--------------------|
+| **Read-only**, or **Block destructive operations** on a destructive, `admin` or `admin_destructive` call | Denied with the error code `environment_rule_refused`. |
+| **Require typed confirmation** | Denied with the error code `environment_requires_typed_confirmation`: an MCP client cannot type a confirmation. |
+| **Require approval** | Forced into the approval flow above even when the policy would allow the call. It runs only after a person approves it and the agent repeats the same call. |
+| **Warn only** | Allowed. The warning is recorded in the audit event. |
+
+The environment rule never relaxes a role or a policy: a call the policies deny
+stays denied. Each denial is an `mcp_authorize` audit event with outcome
+`failure`; a forced approval and a warning record `environment_decision`
+(`require_approval` or `warn`) in `details_json` with the environment. Like
+**Read-only**, the rule is read from `dbflux.db` on every call, so a change
+applies to the next call. An approval covers the exact call and arguments.
+Approvals are stored in `dbflux.db` and survive a restart; they expire 24 hours
+after the call was queued, and when `dbflux.db` cannot be opened the queue
+falls back to memory, whose approvals are lost when the process closes.
 
 ### Cancelling a tool call
 
@@ -439,6 +464,11 @@ To avoid polluting developer machines during tests:
 
 - The connection's profile has **Read-only** switched on (Connection Manager → Main tab → Safety). Only `metadata` and `read` calls run on it, whatever the policies say.
 - Turn the setting off to allow writes again. The next call sees the change.
+
+### Request denied by the environment rule
+
+- The error code is `environment_rule_refused` or `environment_requires_typed_confirmation`. The connection's environment (or the connection's own safety rule) is **Read-only**, blocks destructive operations, or requires typed confirmation.
+- Change the rule in **Settings → Environments** or in the Connection Manager. The next call sees the change. See [Environment safety rules](#environment-safety-rules).
 
 ### Policy denied
 

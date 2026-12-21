@@ -188,6 +188,10 @@ pub struct GridHost<'a> {
     /// modifiers). With it set the gutter cell is a button named by the
     /// row's number.
     pub on_row_press: Option<GridRowPress>,
+    /// The columns to build cells for; `None` builds every column. The
+    /// columns before the range are covered by one spacer of their width,
+    /// so a wide result builds only the cells the viewport can show.
+    pub visible_columns: Option<Range<usize>>,
 }
 
 /// A cell callback taking the press that reached it.
@@ -293,6 +297,26 @@ pub fn render_rows(
 ) -> Vec<AnyElement> {
     let mut editor = editor;
 
+    let column_count = source.column_count();
+    let columns = host
+        .visible_columns
+        .clone()
+        .map_or(0..column_count, |range| {
+            range.start.min(column_count)..range.end.min(column_count)
+        });
+    let leading_width: f32 = (0..columns.start)
+        .map(|col_ix| column_width_or(host.column_widths, col_ix))
+        .sum();
+    // The column facts the cells read, once per render rather than per row.
+    let group_children: Vec<bool> = columns
+        .clone()
+        .map(|col_ix| {
+            source
+                .column(col_ix)
+                .is_some_and(|column| column.group_child)
+        })
+        .collect();
+
     visible_range
         .map(|visual_ix| {
             let row_state = source.row_state(visual_ix);
@@ -325,16 +349,8 @@ pub fn render_rows(
                 visual_ix + 1
             };
 
-            // The column facts the cells read, once per row render.
-            let group_children: Vec<bool> = (0..source.column_count())
-                .map(|col_ix| {
-                    source
-                        .column(col_ix)
-                        .is_some_and(|column| column.group_child)
-                })
-                .collect();
-
-            let cells: Vec<AnyElement> = (0..source.column_count())
+            let cells: Vec<AnyElement> = columns
+                .clone()
                 .map(|col_ix| {
                     let view = source.cell(visual_ix, col_ix).unwrap_or_else(|| {
                         CellView::new(
@@ -367,7 +383,10 @@ pub fn render_rows(
 
                     let paint = cell_paint(
                         &view,
-                        group_children.get(col_ix).copied().unwrap_or(false),
+                        group_children
+                            .get(col_ix - columns.start)
+                            .copied()
+                            .unwrap_or(false),
                         is_pending_delete,
                         is_active,
                         colors,
@@ -564,6 +583,9 @@ pub fn render_rows(
                     row_number,
                     host,
                 ))
+                .when(leading_width > 0.0, |row| {
+                    row.child(div().flex_shrink_0().w(px(leading_width)))
+                })
                 .children(cells)
                 .into_any_element()
         })

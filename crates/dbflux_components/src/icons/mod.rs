@@ -47,6 +47,7 @@ pub enum AppIcon {
     CircleAlert,
     CircleCheck,
     CircleX,
+    CircleSlash,
     TriangleAlert,
     ExternalLink,
     Globe,
@@ -62,6 +63,7 @@ pub enum AppIcon {
     Hash,
     Lock,
     Layers,
+    Workflow,
     Keyboard,
     FingerprintPattern,
     Maximize2,
@@ -94,6 +96,12 @@ pub enum AppIcon {
     Unplug,
     Server,
     HardDrive,
+    Laptop,
+    Link,
+    Shield,
+    Terminal,
+    Trash2,
+    ArrowRight,
 
     // Files / Folders
     File,
@@ -146,6 +154,8 @@ pub enum AppIcon {
     BrandMongodb,
     BrandRedis,
     BrandClickhouse,
+    BrandTrino,
+    BrandPresto,
     BrandTurso,
     BrandDuckdb,
 
@@ -193,6 +203,7 @@ impl AppIcon {
             Self::CircleAlert => "icons/ui/circle-alert.svg",
             Self::CircleCheck => "icons/ui/circle-check.svg",
             Self::CircleX => "icons/ui/circle-x.svg",
+            Self::CircleSlash => "icons/ui/circle-slash.svg",
             Self::TriangleAlert => "icons/ui/triangle-alert.svg",
             Self::ExternalLink => "icons/ui/external-link.svg",
             Self::Globe => "icons/ui/globe.svg",
@@ -208,6 +219,7 @@ impl AppIcon {
             Self::Hash => "icons/ui/hash.svg",
             Self::Lock => "icons/ui/lock.svg",
             Self::Layers => "icons/ui/layers.svg",
+            Self::Workflow => "icons/ui/workflow.svg",
             Self::Keyboard => "icons/ui/keyboard.svg",
             Self::FingerprintPattern => "icons/ui/fingerprint-pattern.svg",
             Self::Maximize2 => "icons/ui/maximize-2.svg",
@@ -233,6 +245,12 @@ impl AppIcon {
             Self::ArrowUpDown => "icons/ui/arrow-up-down.svg",
             Self::Plug => "icons/ui/plug.svg",
             Self::Unplug => "icons/ui/unplug.svg",
+            Self::Laptop => "icons/ui/laptop.svg",
+            Self::Link => "icons/ui/link.svg",
+            Self::Shield => "icons/ui/shield.svg",
+            Self::Terminal => "icons/ui/terminal.svg",
+            Self::Trash2 => "icons/ui/trash-2.svg",
+            Self::ArrowRight => "icons/ui/arrow-right.svg",
             Self::Server => "icons/ui/server.svg",
             Self::HardDrive => "icons/ui/hard-drive.svg",
             Self::File => "icons/ui/file.svg",
@@ -273,6 +291,8 @@ impl AppIcon {
             Self::BrandMongodb => "icons/brand/mongodb.svg",
             Self::BrandRedis => "icons/brand/redis.svg",
             Self::BrandClickhouse => "icons/brand/clickhouse.svg",
+            Self::BrandTrino => "icons/brand/trino.svg",
+            Self::BrandPresto => "icons/brand/presto.svg",
             Self::BrandTurso => "icons/brand/turso.svg",
             Self::BrandDuckdb => "icons/brand/duckdb.svg",
             Self::BrandLua => "icons/brand/lua.svg",
@@ -342,6 +362,8 @@ impl AppIcon {
             Icon::Redshift => Self::ChartNoAxesColumn,
             Icon::S3 => Self::Boxes,
             Icon::Clickhouse => Self::BrandClickhouse,
+            Icon::Trino => Self::BrandTrino,
+            Icon::Presto => Self::BrandPresto,
             Icon::Turso => Self::BrandTurso,
             Icon::Duckdb => Self::BrandDuckdb,
             Icon::Influxdb => Self::BrandInfluxDb,
@@ -374,6 +396,8 @@ impl DriverIconTone {
             | Icon::Sqlite
             | Icon::Redshift
             | Icon::Clickhouse
+            | Icon::Trino
+            | Icon::Presto
             | Icon::Turso
             | Icon::Duckdb => Self::Info,
             Icon::Mongodb | Icon::Dynamodb => Self::Success,
@@ -477,6 +501,14 @@ mod tests {
         assert_eq!(
             AppIcon::for_driver(Icon::Clickhouse, DatabaseCategory::Relational),
             AppIcon::BrandClickhouse
+        );
+        assert_eq!(
+            AppIcon::for_driver(Icon::Trino, DatabaseCategory::Relational),
+            AppIcon::BrandTrino
+        );
+        assert_eq!(
+            AppIcon::for_driver(Icon::Presto, DatabaseCategory::Relational),
+            AppIcon::BrandPresto
         );
         assert_eq!(
             AppIcon::for_driver(Icon::Turso, DatabaseCategory::Relational),

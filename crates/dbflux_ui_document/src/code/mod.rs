@@ -396,6 +396,27 @@ pub(super) enum LanguageBinding {
     Pinned,
 }
 
+/// The inputs of a statement split other than the buffer text.
+#[derive(PartialEq)]
+pub(super) struct StatementsContext {
+    pub(super) language: QueryLanguage,
+    pub(super) options: dbflux_core::SqlSplitOptions,
+    pub(super) gutter_shown: bool,
+}
+
+/// What a document's completion provider was built for; a provider is kept
+/// across `sync_editor_language` calls while this stays the same.
+#[derive(PartialEq)]
+pub(super) struct CompletionProviderKey {
+    pub(super) query_language: QueryLanguage,
+    pub(super) connection_id: Option<Uuid>,
+    /// The connection manager's session generation for the profile, which
+    /// changes on every connect.
+    pub(super) session_generation: Option<u64>,
+    pub(super) database: Option<String>,
+    pub(super) schema: Option<String>,
+}
+
 /// Text editor entity, file-backing metadata, language mode, and diagnostic debounce.
 ///
 /// Groups the `InputState` entity and its subscription together with the fields
@@ -447,6 +468,12 @@ pub(super) struct EditorState {
     /// `cached_supports_connection_context` whenever the effective language can
     /// change (construction, connection change, query-mode switch).
     pub(super) cached_effective_language: QueryLanguage,
+    /// The completion provider installed by `sync_editor_language` and the
+    /// inputs it was built from; `None` until the first sync.
+    pub(super) completion_provider: Option<(CompletionProviderKey, Rc<QueryCompletionProvider>)>,
+    /// What the last statement split depended on besides the text; see
+    /// `refresh_statements_if_context_changed`.
+    pub(super) statements_context: Option<StatementsContext>,
     /// Byte ranges of the buffer's statements from the language's statement
     /// splitter, refreshed on every edit. `None` when the language has no
     /// splitter, which also hides the statement gutter.
@@ -506,6 +533,10 @@ pub(super) struct Execution {
     /// drops the row limit and replaces that tab only when it runs the same
     /// query.
     pub(super) load_all_rows: Option<LoadAllRows>,
+    /// The typed confirmation a run carries to the gates. It covers one
+    /// statement and the next execution takes it, so a stale one never
+    /// confirms a later run.
+    pub(super) typed_confirmation: Option<dbflux_ui_base::environment_gate::TypedConfirmation>,
 }
 
 pub(super) struct LoadAllRows {
@@ -616,6 +647,9 @@ pub struct CodeDocument {
     /// The Insert snippet picker, while it is open.
     snippet_picker: Option<snippet_insert::OpenSnippetPicker>,
     context_bar_slot: ContextBarSlot,
+    /// Redraws the connection chip when the link of the machine the
+    /// connection runs on changes state.
+    machine_watch: Option<context_bar::MachineWatch>,
     results_maximized: bool,
 
     // Task runner (query execution)
@@ -689,10 +723,36 @@ enum ExecutionOrigin {
 struct PendingDangerousQuery {
     origin: ExecutionOrigin,
     query: String,
-    kind: DangerousQueryKind,
+    /// The dangerous pattern the statement matched. `None` for a statement
+    /// that is only confirmed because its environment asks for typing the
+    /// connection name.
+    kind: Option<DangerousQueryKind>,
     in_new_tab: bool,
     /// The "Don't ask again" checkbox of the confirmation.
     suppress: bool,
+    /// The connection-name field, when the environment rule requires typed
+    /// confirmation.
+    typed: Option<TypedPrompt>,
+}
+
+/// The "type the connection name" field of a typed confirmation.
+struct TypedPrompt {
+    connection_name: String,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+impl TypedPrompt {
+    fn typed_text(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    fn matches(&self, cx: &App) -> bool {
+        dbflux_ui_base::environment_gate::typed_text_matches(
+            &self.connection_name,
+            &self.typed_text(cx),
+        )
+    }
 }
 
 /// Pending confirmation for running a whole multi-statement script.
@@ -1208,6 +1268,8 @@ impl CodeDocument {
                 completion_query_generation,
                 last_completion_generation: 0,
                 cached_effective_language: query_language.clone(),
+                completion_provider: None,
+                statements_context: None,
                 language_binding,
                 query_language,
                 statement_ranges: None,
@@ -1247,6 +1309,7 @@ impl CodeDocument {
                 active_query_task: None,
                 query_origin: None,
                 load_all_rows: None,
+                typed_confirmation: None,
             },
             execution_session: ExecutionSessionBinding::new(),
             execution_session_context: None,
@@ -1269,6 +1332,7 @@ impl CodeDocument {
             snippet_picker: None,
             dangerous_query_focus: ModalFocus::new(cx),
             context_bar_slot: ContextBarSlot::Connection,
+            machine_watch: None,
             results_maximized: false,
             runner,
             refresh: RefreshState {
@@ -2199,6 +2263,14 @@ impl CodeDocument {
         // injected window) without requiring driver-id branching here.
         event.details_json = audit_details_json(query, metadata_extra);
 
+        if let Some(conn_id) = conn_id {
+            let environment = self
+                .app_state
+                .read(cx)
+                .environment_audit_for_query(conn_id, query);
+            event = event.with_environment(environment.as_ref());
+        }
+
         if let Some(duration) = duration_ms {
             event.duration_ms = Some(duration);
         }
@@ -2253,6 +2325,8 @@ impl CodeDocument {
         let mut e = event;
         e = e.with_origin(EventOrigin::local());
         e.details_json = Some(serde_json::json!({ "dangerous_kind": kind.message() }).to_string());
+        let environment = self.app_state.read(cx).environment_audit(conn_id, None);
+        let e = e.with_environment(environment.as_ref());
 
         if let Err(err) = self.app_state.read(cx).audit_service().record(e) {
             log::warn!("Failed to emit dangerous query audit event: {}", err);
@@ -3934,7 +4008,7 @@ mod tests {
 
     /// A tab restored with a profile that is not connected reads "No
     /// connection": it must not keep that profile's environment badge or
-    /// production banner, and its selector shows the neutral database icon.
+    /// production ring, and its selector shows the neutral database icon.
     #[gpui::test]
     fn a_disconnected_profile_leaves_the_context_bar_neutral(cx: &mut TestAppContext) {
         init_test_runtime(cx);
@@ -3971,17 +4045,20 @@ mod tests {
 
         let doc = doc_holder.borrow().clone().expect("doc should be created");
 
-        let (environment, banner, icon) = window.update(|_, cx| {
+        let (environment, icon) = window.update(|_, cx| {
             let doc = doc.read(cx);
             (
                 doc.connection_environment(cx),
-                doc.render_production_banner(cx).is_some(),
                 doc.connection_driver_icon(cx),
             )
         });
 
         assert_eq!(environment, None);
-        assert!(!banner);
+        assert!(
+            window
+                .debug_bounds("exec-connection-production-ring")
+                .is_none()
+        );
         assert_eq!(icon.0, dbflux_components::icons::AppIcon::Database);
     }
 

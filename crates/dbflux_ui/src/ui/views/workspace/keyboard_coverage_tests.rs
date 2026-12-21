@@ -121,6 +121,10 @@ const SIDEBAR_HEADER: SurfaceRegistry = SurfaceRegistry {
         // The add menu offers new folders, connections and scripts; the item
         // menu (`m`) lists the same entries for the selected folder.
         ("sidebar-add", KeyboardPath::Command(Command::OpenItemMenu)),
+        // Only the pointer reaches the add menu, and the item menu opens for
+        // the selected row, so this button is itself a tab stop that Enter
+        // and Space activate.
+        ("sidebar-link-machine", KeyboardPath::TabStop),
     ],
 };
 
@@ -131,6 +135,9 @@ const SIDEBAR_TREE: SurfaceRegistry = SurfaceRegistry {
     contexts: &[ContextId::Sidebar],
     entries: &[
         ("row-*", KeyboardPath::Command(Command::SelectNext)),
+        // The row wrapper the tree widget makes clickable: a click selects the
+        // entry and toggles a folder, which `j`/`k` and the expand command do.
+        ("entries.*", KeyboardPath::Command(Command::SelectNext)),
         ("chevron-*", KeyboardPath::Command(Command::ExpandCollapse)),
         ("menu-btn-*", KeyboardPath::Command(Command::OpenItemMenu)),
         // The inline Retry of a failed profile: the item menu lists Retry.
@@ -164,6 +171,40 @@ const SIDEBAR_CONNECT_FAILURE: SurfaceRegistry = SurfaceRegistry {
         (
             "connect-failure-audit-*",
             KeyboardPath::Command(Command::OpenAuditViewer),
+        ),
+    ],
+};
+
+/// The block under a linked machine's row in the connections tree. Its
+/// buttons run the actions of the machine's item menu (`m`), which lists the
+/// same entries for the selected row.
+const SIDEBAR_MACHINES: SurfaceRegistry = SurfaceRegistry {
+    name: "sidebar linked machine block",
+    contexts: &[ContextId::Sidebar],
+    entries: &[
+        (
+            "machine-enroll-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-connect-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-details-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-check-again-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-unlock-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-unlink-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
         ),
     ],
 };
@@ -246,6 +287,23 @@ const ROOT_SECTION_ACTION_CONFIRM: SurfaceRegistry = SurfaceRegistry {
         ),
         (
             "root-section-action-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+    ],
+};
+
+/// The dialog a linked machine's confirmation is asked in: Enter runs the
+/// request once the phrase matches, Escape declines.
+const REMOTE_CONFIRMATION: SurfaceRegistry = SurfaceRegistry {
+    name: "remote confirmation dialog",
+    contexts: &[ContextId::ConfirmModal],
+    entries: &[
+        (
+            "remote-confirm-run",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "remote-confirm-cancel",
             KeyboardPath::Command(Command::Cancel),
         ),
     ],
@@ -423,6 +481,7 @@ fn shell_coverage() -> Coverage {
         .with_surface(SIDEBAR_HEADER)
         .with_surface(SIDEBAR_TREE)
         .with_surface(SIDEBAR_CONNECT_FAILURE)
+        .with_surface(SIDEBAR_MACHINES)
         .with_surface(TASKS_PANEL)
         .with_surface(NOTIFICATIONS)
         .with_surface(TOASTS)
@@ -508,6 +567,75 @@ fn the_root_section_action_confirmation_is_covered(cx: &mut TestAppContext) {
             .update(|_, cx| sidebar.read(cx).has_delete_modal()),
         "Enter confirms and closes the confirmation"
     );
+}
+
+#[gpui::test]
+fn the_remote_confirmation_dialog_is_covered(cx: &mut TestAppContext) {
+    let mut harness = open_workspace(cx);
+    let modal = harness
+        .window
+        .update(|_, cx| harness.workspace.read(cx).remote_confirmation.clone());
+
+    // The question comes from a queue of its own: the test scheduler does not
+    // let another thread wake the workspace's listener, and what is under test
+    // is the dialog the workspace draws for a question, not the wake-up.
+    let confirmations = dbflux_app::machine_links::RemoteConfirmations::new();
+    let mut questions = confirmations.take_questions().expect("the questions");
+    let asking = std::thread::spawn({
+        let confirmations = confirmations.clone();
+        move || {
+            use dbflux_driver_remote::ConfirmationPrompter as _;
+            confirmations.confirm(dbflux_driver_remote::ConfirmationRequest {
+                machine: "vps-agents".to_string(),
+                profile_name: "shop-eu".to_string(),
+                environment: Some(dbflux_core::ConnectionEnvironment::Production),
+                operation: "DELETE FROM sessions".to_string(),
+                phrase: "shop-eu".to_string(),
+                reasons: vec!["environment_confirm_typed".to_string()],
+                expires_in: std::time::Duration::from_secs(30),
+            })
+        }
+    });
+    let pending = {
+        use futures::StreamExt as _;
+        futures::executor::block_on(questions.next()).expect("a question")
+    };
+    harness.window.update(|window, cx| {
+        modal.update(cx, |modal, cx| modal.ask(pending, window, cx));
+    });
+    harness.window.run_until_parked();
+    assert!(
+        harness.window.update(|_, cx| modal.read(cx).is_visible()),
+        "the workspace shows the machine's question"
+    );
+    // Run anyway is enabled by the phrase, and a disabled button is not
+    // something to click.
+    harness.window.update(|window, cx| {
+        modal.update(cx, |modal, cx| modal.type_for_test("shop-eu", window, cx));
+    });
+    harness.window.update(|window, _| window.refresh());
+    harness.window.run_until_parked();
+
+    let frame = harness.capture.frame(harness.window);
+    let covered = shell_coverage()
+        .with_surface(dbflux_ui_base::keyboard_coverage::MODAL_CHROME)
+        .with_surface(REMOTE_CONFIRMATION)
+        .assert_covered(&frame);
+    assert!(
+        covered.iter().any(|id| id == "remote-confirm-run"),
+        "{covered:?}"
+    );
+    assert!(
+        covered.iter().any(|id| id == "remote-confirm-cancel"),
+        "{covered:?}"
+    );
+
+    harness.keys("escape");
+    assert!(
+        !harness.window.update(|_, cx| modal.read(cx).is_visible()),
+        "Escape declines"
+    );
+    assert_eq!(asking.join().unwrap(), None);
 }
 
 #[gpui::test]

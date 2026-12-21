@@ -8,6 +8,7 @@ mod keyboard_coverage_tests;
 mod notifications;
 mod pane_actions;
 pub mod pipeline;
+mod remote_admin;
 mod render;
 mod shell;
 use actions::TabPlacement;
@@ -15,7 +16,7 @@ use actions::TabPlacement;
 pub use inspector::{WorkspaceInspector, WorkspaceInspectorEvent};
 
 use crate::app::{AppStateChanged, AppStateEntity};
-use bolt::key_hints::KeyHints;
+use bolt::key_hints::{KeyHintSlot, KeyHints, KeyHintsView};
 use dbflux_components;
 use dbflux_core::observability::actions::CONFIG_CHANGE;
 use dbflux_ui_base::app_state_entity::{
@@ -59,7 +60,11 @@ use dbflux_components::tokens::Spacing;
 use dbflux_core::{CollectionRef, TableRef};
 use dbflux_core::{ExecutionContext, QueryLanguage};
 use dbflux_ui_base::toast::{Toast, ToastGlobal, ToastHost, copy_action, now_hms};
-use dbflux_ui_sidebar::{Sidebar, SidebarEvent, SidebarTab};
+use dbflux_ui_sidebar::{
+    CopyConnectionDialog, CopyMachineEvent, LinkMachineDialog, MachinesPanelEvent,
+    PinProblemDialog, RemoteAdminEvent, RemoveRemoteProfileDialog, ReplaceRemoteSecretDialog,
+    Sidebar, SidebarEvent, SidebarTab, UnlinkMachineDialog, UnlockMachineDialog,
+};
 use dbflux_ui_windows::connection_manager::ConnectionManagerWindow;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -67,6 +72,29 @@ use gpui_component::ActiveTheme;
 use gpui_component::Root;
 use gpui_component::resizable::{resizable_panel, v_resizable};
 use std::path::PathBuf;
+
+/// Whether a default palette command is listed now. The Schema entries
+/// follow the active diagram (06: the edit commands are hidden in View mode);
+/// Design schema… needs a connection whose database can be designed.
+fn palette_command_applies(
+    id: &str,
+    diagram: Option<&dbflux_ui_document::schema_viz::palette::SchemaPaletteContext>,
+    can_design: bool,
+) -> bool {
+    match id {
+        "schema_design" => can_design,
+        "schema_toggle_edit"
+        | "schema_find_table"
+        | "schema_add_table"
+        | "schema_add_column"
+        | "schema_foreign_key"
+        | "schema_rename_table"
+        | "schema_review_changes"
+        | "schema_apply_changes"
+        | "schema_discard_changes" => diagram.is_some_and(|diagram| diagram.shows(id)),
+        _ => true,
+    }
+}
 
 /// Extract resource items from a schema snapshot into a palette item list.
 ///
@@ -350,11 +378,13 @@ pub struct Workspace {
 
     /// The window's key hints (which-key), observed so every visibility
     /// change re-renders the workspace.
-    key_hints: Entity<KeyHints>,
-    _key_hints_subscription: Subscription,
+    key_hints_document_slot: Entity<KeyHintsView>,
+    key_hints_bar_slot: Entity<KeyHintsView>,
 
     /// S8 modals — rendered as full-screen overlays via `Modal`.
     modal_delete_connection: Entity<crate::ui::overlays::modals::ModalDeleteConnection>,
+    /// Where a linked machine's confirmation is asked.
+    remote_confirmation: Entity<crate::ui::overlays::remote_confirmation::RemoteConfirmationModal>,
     /// "Active query running" prompt shown before a disconnect or quit that
     /// would abandon a running query.
     modal_active_query: Entity<crate::ui::overlays::modals::ModalActiveQuery>,
@@ -369,6 +399,16 @@ pub struct Workspace {
     modal_drop_table: Entity<crate::ui::overlays::modals::ModalDropTable>,
     /// Item ID of the drop-table pending delete, consumed when modal confirms.
     pending_drop_table_item_id: Option<String>,
+    /// The linked machines dialogs: link wizard, unlink confirmation and the
+    /// hard-stop details of a pin problem. The sidebar's machines section
+    /// asks for them through `MachinesPanelEvent`.
+    link_machine_dialog: Entity<LinkMachineDialog>,
+    unlink_machine_dialog: Entity<UnlinkMachineDialog>,
+    copy_machine_dialog: Entity<CopyConnectionDialog>,
+    unlock_machine_dialog: Entity<UnlockMachineDialog>,
+    remove_remote_profile_dialog: Entity<RemoveRemoteProfileDialog>,
+    replace_remote_secret_dialog: Entity<ReplaceRemoteSecretDialog>,
+    pin_problem_dialog: Entity<PinProblemDialog>,
     /// SSH tunnel passphrase modal.
     modal_tunnel_auth: Entity<crate::ui::overlays::modals::ModalTunnelAuth>,
     /// Import Dashboard from JSON modal.
@@ -424,6 +464,10 @@ pub struct Workspace {
     /// Requests already announced by the MCP approval alerts.
     #[cfg(feature = "mcp")]
     approval_alerts: approval_alerts::ApprovalAlertTracker,
+    /// Keeps the linked machines' pending calls counted for the bell and the
+    /// status bar while the approvals tab is closed.
+    #[cfg(feature = "mcp")]
+    _machine_approvals: gpui::AnyEntity,
     /// Poll of the approval queue that raises those alerts.
     #[cfg(feature = "mcp")]
     _approval_alert_task: Option<Task<()>>,
@@ -559,6 +603,73 @@ impl Workspace {
 
         let sidebar = cx.new(|cx| Sidebar::new(app_state.clone(), window, cx));
         let sidebar_dock = cx.new(|cx| SidebarDock::new(sidebar.clone(), cx));
+        let machines_panel = sidebar.read(cx).machines().clone();
+        let link_machine_dialog =
+            cx.new(|cx| LinkMachineDialog::new(machines_panel.clone(), window, cx));
+        let unlink_machine_dialog =
+            cx.new(|cx| UnlinkMachineDialog::new(machines_panel.clone(), cx));
+        let pin_problem_dialog = cx.new(|cx| PinProblemDialog::new(machines_panel.clone(), cx));
+        let unlock_machine_dialog =
+            cx.new(|cx| UnlockMachineDialog::new(machines_panel.clone(), window, cx));
+        let remove_remote_profile_dialog =
+            cx.new(|cx| RemoveRemoteProfileDialog::new(machines_panel.clone(), window, cx));
+        let replace_remote_secret_dialog =
+            cx.new(|cx| ReplaceRemoteSecretDialog::new(machines_panel.clone(), window, cx));
+        cx.subscribe_in(
+            &remove_remote_profile_dialog,
+            window,
+            |this, _, event: &RemoteAdminEvent, window, cx| {
+                this.follow_remote_admin(event, window, cx)
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &replace_remote_secret_dialog,
+            window,
+            |this, _, event: &RemoteAdminEvent, window, cx| {
+                this.follow_remote_admin(event, window, cx)
+            },
+        )
+        .detach();
+        let copy_machine_dialog = cx.new(|cx| {
+            CopyConnectionDialog::new(machines_panel.clone(), app_state.clone(), window, cx)
+        });
+        cx.subscribe(
+            &copy_machine_dialog,
+            |this, _, event: &CopyMachineEvent, cx| {
+                if let CopyMachineEvent::OpenSettings { profile_id } = event {
+                    this.open_connection_manager_for_edit(*profile_id, false, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &machines_panel,
+            window,
+            |this, _, event: &MachinesPanelEvent, window, cx| match event {
+                MachinesPanelEvent::LinkRequested => {
+                    this.link_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open_new(window, cx));
+                }
+                MachinesPanelEvent::EnrollRequested { machine_id } => {
+                    this.link_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open_enroll(machine_id, window, cx));
+                }
+                MachinesPanelEvent::DetailsRequested { machine_id } => {
+                    this.pin_problem_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, cx));
+                }
+                MachinesPanelEvent::UnlinkRequested { machine_id } => {
+                    this.unlink_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, cx));
+                }
+                MachinesPanelEvent::UnlockRequested { machine_id } => {
+                    this.unlock_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, window, cx));
+                }
+            },
+        )
+        .detach();
         let tasks_panel = cx.new(|cx| TasksPanel::new(app_state.clone(), window, cx));
 
         let tab_manager = cx.new(|_cx| TabManager::new());
@@ -578,7 +689,14 @@ impl Workspace {
             cx.new(|cx| crate::ui::overlays::updates::WelcomeDialog::new(app_state.clone(), cx));
 
         let key_hints = cx.new(|cx| KeyHints::new(window, cx));
-        let key_hints_subscription = cx.observe(&key_hints, |_, _, cx| cx.notify());
+        let key_hints_document_slot = {
+            let hints = key_hints.clone();
+            cx.new(|cx| KeyHintsView::new(hints, KeyHintSlot::Document, cx))
+        };
+        let key_hints_bar_slot = {
+            let hints = key_hints.clone();
+            cx.new(|cx| KeyHintsView::new(hints, KeyHintSlot::Bar, cx))
+        };
 
         #[cfg(feature = "telemetry")]
         cx.subscribe(
@@ -603,6 +721,16 @@ impl Workspace {
 
         let modal_delete_connection =
             cx.new(crate::ui::overlays::modals::ModalDeleteConnection::new);
+        let remote_confirmation = cx.new({
+            let app_state = app_state.clone();
+            |cx| {
+                crate::ui::overlays::remote_confirmation::RemoteConfirmationModal::new(
+                    app_state, cx,
+                )
+            }
+        });
+        let confirmations = app_state.read(cx).remote_confirmations().clone();
+        remote_confirmation.update(cx, |modal, cx| modal.listen(&confirmations, window, cx));
         let modal_active_query = cx.new(crate::ui::overlays::modals::ModalActiveQuery::new);
         let modal_unsaved_changes = cx.new(crate::ui::overlays::modals::ModalUnsavedChanges::new);
         let modal_drop_table =
@@ -850,6 +978,14 @@ impl Workspace {
             window,
             |this, _, event: &OpenAuditRequested, window, cx| {
                 this.open_audit_viewer_with_correlation(event.0, window, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &app_state,
+            |this, _, event: &dbflux_ui_base::OpenDiagnosticsRequested, cx| {
+                this.open_connection_manager_for_edit(event.profile_id, true, cx);
             },
         )
         .detach();
@@ -1200,6 +1336,34 @@ impl Workspace {
                 } => {
                     this.open_global_schema_viz_document(*profile_id, database.clone(), window, cx);
                 }
+                SidebarEvent::EditTableStructure {
+                    profile_id,
+                    database,
+                    schema,
+                    table,
+                } => {
+                    this.open_schema_designer(
+                        *profile_id,
+                        database.clone(),
+                        Some(schema.clone()),
+                        Some(table.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                SidebarEvent::DesignSchema {
+                    profile_id,
+                    database,
+                } => {
+                    this.open_schema_designer(
+                        *profile_id,
+                        Some(database.clone()),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
                 SidebarEvent::OpenConsole {
                     profile_id,
                     database,
@@ -1503,6 +1667,22 @@ impl Workspace {
                         modal.open_connection_password(request, window, cx);
                     });
                 }
+                SidebarEvent::RequestCopyToMachine { profile_id } => {
+                    this.copy_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(*profile_id, window, cx));
+                }
+                SidebarEvent::RequestRemoveRemoteProfile { profile_id } => {
+                    if let Some(target) = this.remote_admin_target(*profile_id, cx) {
+                        this.remove_remote_profile_dialog
+                            .update(cx, |dialog, cx| dialog.open(target, window, cx));
+                    }
+                }
+                SidebarEvent::RequestReplaceRemoteSecret { profile_id } => {
+                    if let Some(target) = this.remote_admin_target(*profile_id, cx) {
+                        this.replace_remote_secret_dialog
+                            .update(cx, |dialog, cx| dialog.open(target, window, cx));
+                    }
+                }
                 SidebarEvent::RequestExportConnection { profile_id } => {
                     this.open_export_connection_modal(*profile_id, window, cx);
                 }
@@ -1554,7 +1734,7 @@ impl Workspace {
                     this.open_connection_manager(cx);
                 }
                 SidebarEvent::RequestEditConnection { profile_id } => {
-                    this.open_connection_manager_for_edit(*profile_id, cx);
+                    this.open_connection_manager_for_edit(*profile_id, false, cx);
                 }
                 SidebarEvent::RequestOpenConnectionManagerInFolder { folder_id } => {
                     this.open_connection_manager_in_folder(*folder_id, cx);
@@ -1685,7 +1865,9 @@ impl Workspace {
                         this.workspace_inspector.update(cx, |insp, cx| {
                             insp.open_with(content.clone(), title.clone(), *content_has_header, cx);
                             insp.set_content_min_width(
-                                dbflux_ui_document::inspector_min_width(content),
+                                dbflux_ui_document::inspector_min_width(content).or_else(|| {
+                                    dbflux_ui_document::schema_viz::inspector_min_width(content)
+                                }),
                                 cx,
                             );
                         });
@@ -1745,6 +1927,12 @@ impl Workspace {
                         connection_id,
                     } => {
                         this.open_chart_from_query(query.clone(), *connection_id, window, cx);
+                    }
+                    TabManagerEvent::SchemaChanged {
+                        profile_id,
+                        database,
+                    } => {
+                        this.refresh_schema_after_change(*profile_id, database.clone(), cx);
                     }
                     TabManagerEvent::OpenReferencedRow { target } => {
                         this.open_table_at_referenced_row(target.clone(), window, cx);
@@ -1828,6 +2016,9 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        #[cfg(feature = "mcp")]
+        let machine_approvals_state = app_state.clone();
+
         let mut workspace = Self {
             app_state,
             sidebar,
@@ -1846,15 +2037,23 @@ impl Workspace {
             tab_bar,
             workspace_inspector,
             _workspace_inspector_subscription: workspace_inspector_subscription,
-            key_hints,
-            _key_hints_subscription: key_hints_subscription,
+            key_hints_document_slot,
+            key_hints_bar_slot,
             modal_delete_connection,
+            remote_confirmation,
             modal_active_query,
             pending_active_query: None,
             modal_unsaved_changes,
             pending_quit: None,
             modal_drop_table,
             pending_drop_table_item_id: None,
+            link_machine_dialog,
+            unlink_machine_dialog,
+            copy_machine_dialog,
+            unlock_machine_dialog,
+            remove_remote_profile_dialog,
+            replace_remote_secret_dialog,
+            pin_problem_dialog,
             modal_tunnel_auth,
             modal_import_dashboard,
             modal_create_dashboard,
@@ -1884,6 +2083,11 @@ impl Workspace {
             _background_purge_task: None,
             #[cfg(feature = "mcp")]
             approval_alerts: approval_alerts::ApprovalAlertTracker::default(),
+            #[cfg(feature = "mcp")]
+            _machine_approvals: crate::ui::document::McpApprovalsView::follow_machine_approvals(
+                machine_approvals_state,
+                cx,
+            ),
             #[cfg(feature = "mcp")]
             _approval_alert_task: None,
             #[cfg(feature = "mcp")]
@@ -1961,11 +2165,17 @@ impl Workspace {
                                     .unwrap_or(30)
                             });
 
-                        // Get audit_service for purge and emit from foreground update.
-                        let purge_result = cx.update(|cx| {
-                            let audit_service = app_state.read(cx).audit_service().clone();
-                            audit_service.purge_old_events(retention_days, 500)
-                        });
+                        // The purge and the rows it records wait on the database lock,
+                        // so they run on the background executor, never the UI thread.
+                        let audit_service =
+                            cx.update(|cx| app_state.read(cx).audit_service().clone());
+                        let purge_result = cx
+                            .background_executor()
+                            .spawn({
+                                let audit_service = audit_service.clone();
+                                async move { audit_service.purge_old_events(retention_days, 500) }
+                            })
+                            .await;
 
                         match purge_result {
                             Ok(stats) => {
@@ -1989,12 +2199,16 @@ impl Workspace {
                                     stats.deleted_count
                                 ))
                                 .with_duration_ms(stats.duration_ms as i64);
-                                cx.update(|cx| {
-                                    let audit_service = app_state.read(cx).audit_service().clone();
-                                    if let Err(rec_err) = audit_service.record(event) {
-                                        log::warn!("Failed to record purge success audit event: {}", rec_err);
-                                    }
-                                });
+                                let recorded = cx
+                                    .background_executor()
+                                    .spawn({
+                                        let audit_service = audit_service.clone();
+                                        async move { audit_service.record(event) }
+                                    })
+                                    .await;
+                                if let Err(rec_err) = recorded {
+                                    log::warn!("Failed to record purge success audit event: {}", rec_err);
+                                }
                             }
                             Err(e) => {
                                 log::warn!("Periodic audit purge failed: {}", e);
@@ -2011,13 +2225,16 @@ impl Workspace {
                                     "Periodic audit purge failed: {}",
                                     e
                                 ));
-                                // Emit through a foreground update so we have proper context.
-                                cx.update(|cx| {
-                                    let audit_service = app_state.read(cx).audit_service().clone();
-                                    if let Err(rec_err) = audit_service.record(event) {
-                                        log::warn!("Failed to record purge failure audit event: {}", rec_err);
-                                    }
-                                });
+                                let recorded = cx
+                                    .background_executor()
+                                    .spawn({
+                                        let audit_service = audit_service.clone();
+                                        async move { audit_service.record(event) }
+                                    })
+                                    .await;
+                                if let Err(rec_err) = recorded {
+                                    log::warn!("Failed to record purge failure audit event: {}", rec_err);
+                                }
                             }
                         }
                     }
@@ -2079,6 +2296,56 @@ impl Workspace {
                 "format_query",
                 dbflux_i18n::t!("palette.command.format_query.name"),
                 dbflux_i18n::t!("palette.category.editor"),
+            ),
+            PaletteCommand::new(
+                "schema_design",
+                dbflux_i18n::t!("palette.command.schema_design.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_toggle_edit",
+                dbflux_i18n::t!("palette.command.schema_toggle_edit.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_add_table",
+                dbflux_i18n::t!("palette.command.schema_add_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_add_column",
+                dbflux_i18n::t!("palette.command.schema_add_column.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_foreign_key",
+                dbflux_i18n::t!("palette.command.schema_foreign_key.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_rename_table",
+                dbflux_i18n::t!("palette.command.schema_rename_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_find_table",
+                dbflux_i18n::t!("palette.command.schema_find_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_review_changes",
+                dbflux_i18n::t!("palette.command.schema_review_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_apply_changes",
+                dbflux_i18n::t!("palette.command.schema_apply_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_discard_changes",
+                dbflux_i18n::t!("palette.command.schema_discard_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
             ),
             PaletteCommand::new(
                 "insert_snippet",
@@ -2424,6 +2691,13 @@ impl Workspace {
             || self.modal_add_panel.read(cx).is_visible()
             || self.modal_drop_table.read(cx).is_visible()
             || self.modal_tunnel_auth.read(cx).is_visible()
+            || self.link_machine_dialog.read(cx).is_visible()
+            || self.unlink_machine_dialog.read(cx).is_visible()
+            || self.copy_machine_dialog.read(cx).is_visible()
+            || self.unlock_machine_dialog.read(cx).is_visible()
+            || self.remove_remote_profile_dialog.read(cx).is_visible()
+            || self.replace_remote_secret_dialog.read(cx).is_visible()
+            || self.pin_problem_dialog.read(cx).is_visible()
         {
             return Some(ContextId::TextInput);
         }
@@ -2533,10 +2807,23 @@ impl Workspace {
         }
     }
 
+    /// What the palette reads from the active tab when it is a schema diagram.
+    fn active_schema_palette_context(
+        &self,
+        cx: &App,
+    ) -> Option<dbflux_ui_document::schema_viz::palette::SchemaPaletteContext> {
+        let id = self.tab_manager.read(cx).active_id()?;
+        let document = dbflux_ui_document::schema_viz::schema_viz_document(id, cx)?;
+        Some(document.read(cx).palette_context())
+    }
+
     /// Build the palette item list from current app state.
     fn build_palette_items(&self, cx: &Context<Self>) -> Vec<PaletteItem> {
+        let schema_context = self.active_schema_palette_context(cx);
+        let can_design = self.schema_design_target(cx).is_some();
         let mut items: Vec<PaletteItem> = Self::default_commands()
             .into_iter()
+            .filter(|cmd| palette_command_applies(cmd.id, schema_context.as_ref(), can_design))
             .map(|cmd| cmd.into())
             .collect();
 

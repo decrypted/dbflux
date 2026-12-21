@@ -23,7 +23,7 @@
 
 연결 관리자에는 드라이버 선택기가 표시됩니다. 사용 가능한 드라이버는 바이너리가
 빌드될 때 포함된 기능에 따라 다르며, 표준 빌드에는 SQLite, PostgreSQL,
-MySQL/MariaDB, Microsoft SQL Server, Amazon Redshift, ClickHouse, TursoDB,
+MySQL/MariaDB, Microsoft SQL Server, Amazon Redshift, ClickHouse, Trino, Presto, TursoDB,
 MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, AWS Secrets가
 포함됩니다. 선택기는 드라이버를 관계형, 문서, 키-값, 시계열 및 로그, 오브젝트
 스토리지, 시크릿 저장소 범주로 묶어 보여 줍니다. 구성되어 있으면 외부에서 등록된 RPC 드라이버도 여기에
@@ -44,6 +44,11 @@ MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, AWS Secrets가
 실행됩니다. 앱에서는 설정을 켜면 열려 있는 연결에 바로 적용되고, 끄면 다시 연결한 뒤에 적용됩니다. MCP는 어느 쪽 변경이든 다음 호출부터 반영합니다. 편집기는 문을 텍스트로 분류하므로 PostgreSQL `setval`처럼 부수 효과가 있는
 함수를 `SELECT`에서 호출하면 그대로 실행됩니다. 더 강한 경계는 여전히 데이터베이스의 읽기
 전용 자격 증명입니다.
+
+메인 탭에는 **환경** 선택기(개발, 스테이징, 운영, **없음** 또는 사용자 지정 환경)와,
+기본값이 **환경 규칙 사용**인 **안전 규칙** 행도 있습니다. 환경의 규칙은 데이터를
+변경하는 문을 실행하기 전에 DBFlux가 무엇을 할지 정하며, 연결 규칙은 이를 더
+엄격하게만 만들 수 있습니다. [환경과 안전 규칙](ENVIRONMENTS.md)을 참고하세요.
 
 메인 탭의 마지막 섹션인 **시작** 섹션에는 **시작 시 연결** 토글이 있습니다. 켜면 DBFlux는
 시작할 때마다 백그라운드에서 해당 연결에 연결하며, 연결을 클릭할 때와 같은 방식으로
@@ -109,6 +114,8 @@ PreDisconnect, PostDisconnect 단계에서 실행됩니다. 자세한 내용은
 컨텍스트 메뉴에서 **다시 시도**를 선택하거나 행에서 `Enter`를 누르세요. 이 표시는
 새 시도가 시작되거나, 연결에 성공하거나, 연결을 편집하면 사라집니다.
 
+어느 단계가 왜 실패했는지 알아보려면 행의 컨텍스트 메뉴(**진단…**)나 오류 토스트에서 **진단**을 실행하세요. [연결 진단](CONNECTION_DIAGNOSTICS.md)을 참고하세요.
+
 ## 쿼리 실행 중 연결 끊기
 
 쿼리가 아직 실행 중인 연결을 끊으려 하면 먼저 묻습니다: **쿼리 취소**는 쿼리를
@@ -163,6 +170,28 @@ SSH 터널은 두 가지 방식으로 사용할 수 있습니다:
 아니라 DBFlux 데이터 디렉터리의 자체 저장소로 계속 검증되므로, 오랫동안
 터미널에서 접속해 온 호스트라도 처음에는 키 확인을 요청합니다.
 
+### 기록된 호스트 키
+
+터널은 DBFlux가 키를 고정한 호스트에만 연결됩니다. **Settings → SSH 터널 → 기록된
+호스트 키**에는 이 데스크톱이 신뢰하는 모든 키가 호스트, 포트 순으로 정렬되어
+나타나며, 머리글에 총 개수가 표시됩니다(`· 1,284`).
+
+- **검색** — 목록 위의 필드는 `host:port` 또는 SHA256 지문에 입력한 내용이
+  포함된 키만 남기며 대소문자를 구분하지 않습니다. `bastion.example.com:22`를
+  입력하면 그 호스트와 포트가 입력한 그대로 일치합니다. 검색어로 걸러지는
+  동안 머리글에는 `· 1,284개 중 3개`처럼 표시됩니다. **Esc** 또는 **필터
+  지우기**로 비웁니다.
+- **긴 목록** — 목록은 창과 함께 커지는 자체 스크롤 영역을 가지며 보이는 행만
+  그리므로, 키가 수천 개여도 몇 개일 때처럼 빠릅니다.
+- **키보드** — **↑ ↓** 이동, **PgUp PgDn** 한 페이지 점프, **Enter** 커서 아래의
+  키 제거, 검색 필드에서 **↓**를 누르면 목록으로 들어갑니다.
+- **키 변경 경고에서** — Connection Manager의 키 변경 배너에서 **Open
+  Settings**를 누르면 해당 호스트와 포트로 이미 걸러진 이 목록이 열립니다. 그
+  키를 제거하면 필터가 해제되어 전체 목록이 다시 보이고, 터널을 테스트해 새
+  지문을 비교할 수 있습니다.
+
+키를 제거하면 다시 신뢰할 때까지 다음 연결에서 해당 호스트를 거부합니다.
+
 ### SSH 비밀이 저장되는 위치
 
 암호 문구와 비밀번호는 데이터베이스가 아닌 **OS 키링**에 저장됩니다. **Save**
@@ -212,6 +241,28 @@ SSH 터널은 두 가지 방식으로 사용할 수 있습니다:
 > 전용**으로 표시됩니다 — 여기서는 선택만 할 수 있고 편집할 수 없으므로 AWS
 > 파일을 직접 편집하세요.
 
+### Amazon RDS의 PostgreSQL에 IAM으로 연결
+
+PostgreSQL과 AWS를 지원하는 빌드에서 **Main → Authentication → AWS RDS IAM**을 선택합니다. 실제 RDS 엔드포인트, 포트, 데이터베이스 이름과 IAM 인증이 활성화된 데이터베이스 사용자 이름을 입력하고 비밀번호는 비워 둡니다. **Access**에서 서명에 사용할 AWS SSO 또는 공유 자격 증명 프로필을 선택합니다. 직접 연결에서 프로필을 선택하지 않으면 AWS SDK의 기본 자격 증명 체인을 사용합니다.
+
+프라이빗 엔드포인트에는 **Access → AWS SSM**을 선택하고 원격 포트를 데이터베이스 포트로 설정합니다. SSM 액세스 프로필은 터널을 열고 토큰을 서명합니다. 별도의 데이터베이스 인증 프로필을 선택하거나 URI에 `awsProfile`을 지정하면 해당 프로필로 서명합니다. DBFlux는 로컬 포트로 연결하고 실제 RDS 엔드포인트로 토큰을 서명하고 TLS 호스트 이름을 검증합니다. IAM은 항상 TLS 검증을 수행합니다. RDS CA 번들이 필요하면 **verify-full**을 선택하여 루트 인증서 경로를 입력합니다. SDK는 새 연결마다 토큰을 생성합니다. SSM 터널을 열려면 AWS CLI와 Session Manager 플러그인이 필요합니다.
+
+URI 예시는 다음과 같습니다. DBFlux 인증 프로필을 선택했다면 `awsProfile`을 생략합니다. 선택 사항인 `awsRegion`은 데이터베이스가 있는 리전입니다. 이 값을 생략하면 표준 RDS 호스트 이름, 선택한 인증 프로필의 리전 설정, AWS SDK의 리전 체인 순서로 서명 리전을 결정합니다.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
+### AWS IAM으로 MongoDB Atlas에 연결
+
+MongoDB와 AWS를 지원하는 빌드에서 **Connection URI**와 **Direct** 접속을 선택합니다. **Access**에서 AWS SSO 또는 공유 자격 증명 프로필을 선택합니다. 프로필을 비워 두면 AWS SDK의 기본 자격 증명 체인을 사용합니다. 사용자 이름과 비밀번호는 비워 둡니다. 드라이버는 인증할 때마다 현재 자격 증명을 가져옵니다.
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+SRV 연결은 기본적으로 인증서와 호스트 이름을 검증하는 TLS를 사용합니다. `mongodb://` 시드 목록에는 `tls=true`를 추가합니다. 인증 방식과 읽기 설정을 유지하려면 URI 모드를 사용합니다. MongoDB IAM에서는 SSH, 프록시 및 SSM 접속을 지원하지 않습니다.
+
 ### AWS SSO 프로필 만들기
 
 폼은 공급자가 주도합니다. AWS SSO에서는 다음을 입력합니다:
@@ -246,8 +297,8 @@ URL, 리전을 입력하면 로그인을 진행한 뒤 계정과 역할을 나�
 
 ### 연결별 인증 프로필 선택
 
-- **Direct 모드** — 인증 프로필은 *선택 사항*입니다. Secret/Parameter/인증 값
-  소스를 확인할 때만 사용합니다(다음 절).
+- **Direct 모드** — 인증 프로필은 *선택 사항*입니다. MongoDB Atlas 인증, RDS IAM 토큰 서명 또는 Secret/Parameter/인증 값
+  소스를 확인할 때 사용합니다(다음 절).
 - **SSM 모드** — 인증 프로필이 **필수**입니다.
 - 어떤 필드가 공급자가 인증 공급자인 Secret/Parameter 값 소스를 사용하면
   일치하는 인증 프로필이 **필수**이며, 그렇지 않으면 연결 전에 거부됩니다.
@@ -464,8 +515,7 @@ Connection Manager의 **Import connections**는 연결 번들 파일을 읽습�
   무시됩니다; **꺼져** 있으면 필드가 사용됩니다.
 - URI에 포함된 비밀번호는 추출되어 별도로 저장되며(저장하면 키링에 저장됨)
   URI 텍스트에는 유지되지 않습니다.
-- SSH/프록시/SSM 터널을 통해 연결하면 URI를 입력했더라도 DBFlux는 항상 필드
-  기반 설정(`127.0.0.1:<local port>`로 재작성됨)을 사용합니다.
+- SSH, 프록시 또는 SSM 터널에서는 로컬 주소로 바꾼 필드 기반 설정을 사용합니다. RDS IAM과 SSM을 함께 쓰면 URI 또는 필드의 실제 엔드포인트로 토큰을 서명하고 TLS를 검증하며, 소켓 연결에만 로컬 포트를 사용합니다.
 
 ---
 
@@ -492,5 +542,7 @@ Connection Manager의 **Import connections**는 연결 번들 파일을 읽습�
 
 - [시작하기](GETTING_STARTED.md) — 기본 연결/쿼리/결과 흐름.
 - [Settings & Hooks](SETTINGS.md) — SSH/프록시/인증 프로필과 훅 관리.
+- [환경과 안전 규칙](ENVIRONMENTS.md) — 환경, 태그, 변경을 제어하는 규칙.
 - [Data & Privacy](PRIVACY.md#이-컴퓨터에-저장되는-데이터) — 자격 증명과 데이터가 저장되는 위치.
+- [연결 진단](CONNECTION_DIAGNOSTICS.md) — 연결이 실패하는 이유를 단계별로 보여 주는 보고서.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — 외부 드라이버와 인증 공급자.

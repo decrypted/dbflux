@@ -523,6 +523,10 @@ fn write_profile_rows(
         navigator_view: profile.navigator_view.as_str().to_string(),
         show_all_databases: profile.show_all_databases,
         read_only: profile.read_only_flag,
+        custom_environment_id: profile.custom_environment_id.map(|id| id.to_string()),
+        environment_rule_override: profile
+            .environment_rule_override
+            .map(|rule| rule.as_str().to_string()),
         connect_on_startup: profile.connect_on_startup,
     };
 
@@ -652,6 +656,8 @@ fn db_kind_to_str(kind: DbKind) -> String {
         DbKind::Redshift => "Redshift",
         DbKind::S3 => "S3",
         DbKind::ClickHouse => "ClickHouse",
+        DbKind::Trino => "Trino",
+        DbKind::Presto => "Presto",
         DbKind::Turso => "Turso",
         DbKind::DuckDB => "DuckDB",
         DbKind::AwsSecrets => "AwsSecrets",
@@ -674,6 +680,8 @@ fn str_to_db_kind(s: &str) -> Option<DbKind> {
         "Redshift" => Some(DbKind::Redshift),
         "S3" => Some(DbKind::S3),
         "ClickHouse" => Some(DbKind::ClickHouse),
+        "Trino" => Some(DbKind::Trino),
+        "Presto" => Some(DbKind::Presto),
         "Turso" => Some(DbKind::Turso),
         "DuckDB" => Some(DbKind::DuckDB),
         "AwsSecrets" => Some(DbKind::AwsSecrets),
@@ -695,6 +703,8 @@ fn default_db_config_for_kind(kind: DbKind) -> dbflux_core::DbConfig {
         DbKind::Redshift => dbflux_core::DbConfig::default_redshift(),
         DbKind::S3 => dbflux_core::DbConfig::default_s3(),
         DbKind::ClickHouse => dbflux_core::DbConfig::default_clickhouse(),
+        DbKind::Trino => dbflux_core::DbConfig::default_trino(),
+        DbKind::Presto => dbflux_core::DbConfig::default_presto(),
         DbKind::Turso => dbflux_core::DbConfig::default_turso(),
         DbKind::DuckDB => dbflux_core::DbConfig::default_duckdb(),
         DbKind::AwsSecrets => dbflux_core::DbConfig::default_aws_secrets(),
@@ -1191,6 +1201,23 @@ pub fn delete_proxy_profile_at(
 ) -> Result<(), dbflux_storage::error::StorageError> {
     dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?
         .delete(&id.to_string())
+}
+
+/// The proxy profile `id` from the database at `db_path`, read through a
+/// connection of its own, or `None` when no such row exists.
+///
+/// A caller that needs one proxy (a daemon planning a hop on every connect)
+/// does not load every profile, tunnel, hook and setting to find it.
+pub fn load_proxy_profile_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<Option<ProxyProfile>, dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?;
+    match repo.get(&id.to_string())? {
+        Some(dto) => proxy_from_dto(dto, &repo.auth_repo()),
+        None => Ok(None),
+    }
 }
 
 /// The repository upsert writes the profile row and its auth row in one
@@ -2132,6 +2159,7 @@ fn load_profile(
         kind: dto.kind.as_ref().and_then(|k| str_to_db_kind(k)),
         driver_id: dto.driver_id,
         config,
+        runtime: Default::default(),
         save_password: dto.save_password,
         settings_overrides,
         connection_settings,
@@ -2153,10 +2181,38 @@ fn load_profile(
             .environment
             .as_deref()
             .and_then(dbflux_core::ConnectionEnvironment::from_id),
+        custom_environment_id: dto.custom_environment_id.as_deref().and_then(|id| {
+            uuid::Uuid::parse_str(id)
+                .inspect_err(|error| {
+                    log::warn!("Ignoring invalid custom environment id {id:?}: {error}")
+                })
+                .ok()
+        }),
+        environment_rule_override: dto
+            .environment_rule_override
+            .as_deref()
+            .map(dbflux_core::EnvironmentRule::from_stored),
         navigator_view: dbflux_core::NavigatorView::from_storage_str(&dto.navigator_view),
         show_all_databases: dto.show_all_databases,
         connect_on_startup: dto.connect_on_startup,
     }))
+}
+
+/// Loads every environment with its tone and safety rule.
+///
+/// Rows that cannot be read as an environment (an unknown built-in id or an
+/// invalid UUID) are skipped with a warning; the built-in environments are
+/// always present, with no rule unless one is stored.
+pub fn load_environment_catalog(
+    runtime: &StorageRuntime,
+) -> Result<dbflux_core::EnvironmentCatalog, dbflux_storage::error::StorageError> {
+    let mut catalog = dbflux_core::EnvironmentCatalog::default();
+
+    for dto in runtime.environments().list()? {
+        catalog.apply_stored(&dto.id, dto.name, &dto.tone, &dto.rule, dto.built_in);
+    }
+
+    Ok(catalog)
 }
 
 fn value_ref_from_dto(
@@ -2354,40 +2410,48 @@ fn load_proxy_profiles(
     let mut proxies = Vec::new();
 
     for dto in repo.all()? {
-        let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
-            continue;
-        };
-        let auth = match dto.auth_kind.as_str() {
-            // A proxy left out of the list would make every connection that
-            // references it dial direct, so a failed read stops the load.
-            "basic" => match auth_repo.get(&dto.id)? {
-                Some(auth_dto) => dbflux_core::ProxyAuth::Basic {
-                    username: auth_dto.username.unwrap_or_default(),
-                },
-                None => dbflux_core::ProxyAuth::None,
-            },
-            _ => dbflux_core::ProxyAuth::None,
-        };
-        let kind = match dto.kind.to_lowercase().as_str() {
-            "http" => dbflux_core::ProxyKind::Http,
-            "https" => dbflux_core::ProxyKind::Https,
-            "socks5" | "socks" => dbflux_core::ProxyKind::Socks5,
-            _ => dbflux_core::ProxyKind::Http,
-        };
-        proxies.push(ProxyProfile {
-            id,
-            name: dto.name,
-            kind,
-            host: dto.host,
-            port: dto.port as u16,
-            auth,
-            no_proxy: dto.no_proxy,
-            enabled: dto.enabled,
-            save_secret: dto.save_secret,
-        });
+        proxies.extend(proxy_from_dto(dto, auth_repo)?);
     }
 
     Ok(proxies)
+}
+
+/// One stored proxy row as a profile; a row whose id is not a UUID is skipped.
+fn proxy_from_dto(
+    dto: dbflux_storage::repositories::proxy_profiles::ProxyProfileDto,
+    auth_repo: &dbflux_storage::repositories::proxy_auth::ProxyAuthRepository,
+) -> Result<Option<ProxyProfile>, dbflux_storage::error::StorageError> {
+    let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
+        return Ok(None);
+    };
+    let auth = match dto.auth_kind.as_str() {
+        // A proxy left out of the list would make every connection that
+        // references it dial direct, so a failed read stops the load.
+        "basic" => match auth_repo.get(&dto.id)? {
+            Some(auth_dto) => dbflux_core::ProxyAuth::Basic {
+                username: auth_dto.username.unwrap_or_default(),
+            },
+            None => dbflux_core::ProxyAuth::None,
+        },
+        _ => dbflux_core::ProxyAuth::None,
+    };
+    let kind = match dto.kind.to_lowercase().as_str() {
+        "http" => dbflux_core::ProxyKind::Http,
+        "https" => dbflux_core::ProxyKind::Https,
+        "socks5" | "socks" => dbflux_core::ProxyKind::Socks5,
+        _ => dbflux_core::ProxyKind::Http,
+    };
+    Ok(Some(ProxyProfile {
+        id,
+        name: dto.name,
+        kind,
+        host: dto.host,
+        port: dto.port as u16,
+        auth,
+        no_proxy: dto.no_proxy,
+        enabled: dto.enabled,
+        save_secret: dto.save_secret,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2443,8 +2507,9 @@ fn load_ssh_tunnels(
 mod tests {
     use super::{
         HookDefinitionSave, db_kind_to_str, default_db_config_for_kind,
-        general_settings_theme_to_storage, load_config, save_hook_definitions, save_profiles,
-        save_services, save_ssh_tunnels, str_to_db_kind, theme_setting_from_storage,
+        general_settings_theme_to_storage, load_config, load_environment_catalog,
+        save_hook_definitions, save_profiles, save_services, save_ssh_tunnels, str_to_db_kind,
+        theme_setting_from_storage,
     };
     use dbflux_core::{
         AccessKind, ConnectionHook, ConnectionHookBindings, ConnectionHooks, ConnectionProfile,
@@ -2934,6 +2999,84 @@ mod tests {
     }
 
     #[test]
+    fn profile_custom_environment_and_override_round_trip_and_default_to_none() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+
+        let custom = uuid::Uuid::new_v4();
+        let mut assigned = ConnectionProfile::new("assigned", DbConfig::default_postgres());
+        assigned.custom_environment_id = Some(custom);
+        assigned.environment_rule_override = Some(dbflux_core::EnvironmentRule::TypedConfirmation);
+        let unset = ConnectionProfile::new("unset", DbConfig::default_postgres());
+
+        save_profiles(&runtime, &[assigned.clone(), unset.clone()])
+            .expect("save profiles with environment assignment");
+
+        let loaded = load_config(&runtime).expect("load configuration").profiles;
+        let find = |id| {
+            loaded
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .expect("reloaded profile")
+        };
+
+        assert_eq!(find(assigned.id).custom_environment_id, Some(custom));
+        assert_eq!(
+            find(assigned.id).environment_rule_override,
+            Some(dbflux_core::EnvironmentRule::TypedConfirmation)
+        );
+        assert_eq!(find(unset.id).custom_environment_id, None);
+        assert_eq!(find(unset.id).environment_rule_override, None);
+    }
+
+    #[test]
+    fn environment_catalog_loads_built_in_rules_and_custom_environments() {
+        use dbflux_core::{EnvironmentRef, EnvironmentRule, EnvironmentTone};
+        use dbflux_storage::repositories::environments::EnvironmentDto;
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let fresh = load_environment_catalog(&runtime).expect("load fresh catalog");
+        assert_eq!(fresh, dbflux_core::EnvironmentCatalog::default());
+
+        let repository = runtime.environments();
+        repository
+            .upsert(&EnvironmentDto {
+                id: "production".to_string(),
+                name: None,
+                tone: "danger".to_string(),
+                rule: "block_destructive".to_string(),
+                built_in: true,
+            })
+            .expect("set production rule");
+        let custom = uuid::Uuid::new_v4();
+        repository
+            .upsert(&EnvironmentDto {
+                id: custom.to_string(),
+                name: Some("QA".to_string()),
+                tone: "success".to_string(),
+                rule: "require_approval".to_string(),
+                built_in: false,
+            })
+            .expect("add custom environment");
+
+        let catalog = load_environment_catalog(&runtime).expect("load catalog");
+        assert_eq!(
+            catalog.rule_for(EnvironmentRef::BuiltIn(
+                dbflux_core::ConnectionEnvironment::Production
+            )),
+            EnvironmentRule::BlockDestructive
+        );
+        assert_eq!(
+            catalog.definition(EnvironmentRef::Custom(custom)).cloned(),
+            Some(dbflux_core::EnvironmentDefinition {
+                reference: EnvironmentRef::Custom(custom),
+                name: Some("QA".to_string()),
+                tone: EnvironmentTone::Success,
+                rule: EnvironmentRule::RequireApproval,
+            })
+        );
+    }
+
+    #[test]
     fn profile_sidebar_options_round_trip_and_default_to_advanced_with_all_databases() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
 
@@ -3199,6 +3342,38 @@ mod tests {
                 ref database,
                 request_timeout_seconds: None,
             } if url == "http://localhost:8123" && user == "default" && database == "default"
+        ));
+    }
+
+    #[test]
+    fn trino_kind_and_default_config_use_canonical_storage_name() {
+        assert_eq!(db_kind_to_str(DbKind::Trino), "Trino");
+        assert_eq!(str_to_db_kind("Trino"), Some(DbKind::Trino));
+        assert!(matches!(
+            default_db_config_for_kind(DbKind::Trino),
+            DbConfig::Trino {
+                ref url,
+                ref user,
+                catalog: None,
+                schema: None,
+                request_timeout_seconds: None,
+            } if url == "http://localhost:8080" && user == "dbflux"
+        ));
+    }
+
+    #[test]
+    fn presto_kind_and_default_config_use_canonical_storage_name() {
+        assert_eq!(db_kind_to_str(DbKind::Presto), "Presto");
+        assert_eq!(str_to_db_kind("Presto"), Some(DbKind::Presto));
+        assert!(matches!(
+            default_db_config_for_kind(DbKind::Presto),
+            DbConfig::Presto {
+                ref url,
+                ref user,
+                catalog: None,
+                schema: None,
+                request_timeout_seconds: None,
+            } if url == "http://localhost:8080" && user == "dbflux"
         ));
     }
 
@@ -4523,6 +4698,7 @@ mod tests {
 
     mod round_trips {
         use super::command_hook;
+        use crate::config_loader::load_proxy_profile_at;
         use crate::config_loader::{
             AuthProfileRow, HookDefinitionSave, delete_auth_profile, delete_auth_profile_at,
             delete_proxy_profile_at, delete_ssh_tunnel_at, load_config, save_auth_profile,
@@ -4697,6 +4873,29 @@ mod tests {
             let from_path = load_config(&fresh_reader(&by_path)).expect("load");
             assert_eq!(from_path.proxy_profiles, vec![profile]);
             assert_eq!(from_path.proxy_profiles, from_runtime.proxy_profiles);
+        }
+
+        #[test]
+        fn one_proxy_is_read_by_id_as_the_full_load_reads_it() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let wanted = basic_proxy();
+            let other = proxy(ProxyKind::Http, ProxyAuth::None, None, false);
+            save_proxy_profiles(&writer, &[wanted.clone(), other.clone()]).expect("seed");
+            let path = writer.dbflux_db_path();
+
+            assert_eq!(
+                load_proxy_profile_at(path, wanted.id).expect("read"),
+                Some(wanted.clone())
+            );
+            assert_eq!(
+                load_proxy_profile_at(path, other.id).expect("read"),
+                Some(other)
+            );
+            assert_eq!(
+                load_proxy_profile_at(path, Uuid::new_v4()).expect("read"),
+                None,
+                "an id with no row is absent, not an error"
+            );
         }
 
         /// Saving one profile writes that record only, and never deletes.

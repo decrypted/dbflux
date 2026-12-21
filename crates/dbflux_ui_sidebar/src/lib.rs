@@ -7,8 +7,10 @@ mod context_menu;
 mod dashboards;
 mod deletion;
 mod drag_drop;
+mod environment_write;
 mod expansion;
 mod labels;
+mod machines;
 pub mod operations;
 mod render;
 mod render_footer;
@@ -22,6 +24,7 @@ mod table_loading;
 #[cfg(test)]
 mod test_claims;
 mod tree_builder;
+mod tree_rows;
 
 use dbflux_app::AppState;
 use dbflux_components::components::tree_nav::{self, GutterInfo};
@@ -43,15 +46,22 @@ use dbflux_core::{
     SchemaSnapshot, TableInfo, TableRef, TaskId, TypeDefinition, ViewInfo,
 };
 use dbflux_ui_base::app_state_entity::{AppStateChanged, AppStateEntity};
+use dbflux_ui_base::async_ext::AsyncUpdateResultExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
 use gpui_component::Sizable;
 use gpui_component::list::ListItem;
-use gpui_component::tree::{TreeItem, TreeState, tree};
+use gpui_component::tree::{Tree, TreeItem, TreeState, tree};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+pub use machines::{
+    AdminTarget, CopyConnectionDialog, CopyMachineEvent, LinkMachineClosed, LinkMachineDialog,
+    MachineAction, MachinesPanel, MachinesPanelEvent, PinProblemClosed, PinProblemDialog,
+    RemoteAdminEvent, RemoveRemoteProfileDialog, ReplaceRemoteSecretDialog, UnlinkMachineClosed,
+    UnlinkMachineDialog, UnlockMachineClosed, UnlockMachineDialog,
+};
 pub use root_sections::{RootSectionActionConfirm, RootSectionActionRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +177,19 @@ pub enum SidebarEvent {
         profile_id: Uuid,
         database: String,
     },
+    /// Open the schema diagram on a table in Edit mode, with the table
+    /// selected and its inspector open.
+    EditTableStructure {
+        profile_id: Uuid,
+        database: Option<String>,
+        schema: String,
+        table: String,
+    },
+    /// Open the global schema diagram of a database in Edit mode.
+    DesignSchema {
+        profile_id: Uuid,
+        database: String,
+    },
     /// Open the native console of a database in its own tab.
     OpenConsole {
         profile_id: Uuid,
@@ -187,6 +210,20 @@ pub enum SidebarEvent {
     },
     /// Request to open the single-connection export modal for a specific profile.
     RequestExportConnection {
+        profile_id: Uuid,
+    },
+    /// Request to open the copy-to-machine dialog for a connection profile.
+    RequestCopyToMachine {
+        profile_id: Uuid,
+    },
+    /// Request to open the replace-secret dialog of a connection that lives on
+    /// a linked machine (12).
+    RequestReplaceRemoteSecret {
+        profile_id: Uuid,
+    },
+    /// Request to open the remove-from-machine dialog of a connection that
+    /// lives on a linked machine (11).
+    RequestRemoveRemoteProfile {
         profile_id: Uuid,
     },
     /// Request to open the delete-connection modal for a specific connection profile.
@@ -410,6 +447,10 @@ pub enum SidebarEvent {
 /// (e.g., UI element IDs like "settings-btn" or "row-0").
 const NODE_KIND_NONE: SchemaNodeKind = SchemaNodeKind::Placeholder;
 
+/// How long the connections search waits after a keystroke before it
+/// rebuilds the tree.
+const CONNECTIONS_SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// Parse a tree item ID string into its typed `SchemaNodeKind`.
 ///
 /// Returns `NODE_KIND_NONE` for IDs that can't be parsed (UI element IDs etc.).
@@ -435,10 +476,9 @@ pub struct ContextMenuItem {
     /// The mono caption at the top of a menu naming what it acts on.
     pub is_header: bool,
     pub is_danger: bool,
-    /// Shown greyed out, skipped by the keyboard and ignored when clicked.
-    pub is_disabled: bool,
-    /// A muted second line under the label, such as why the row is disabled.
-    pub detail: Option<String>,
+    /// Why the row cannot run. The row stays visible and inert, with the
+    /// reason on a detail line.
+    pub disabled_reason: Option<String>,
 }
 
 impl ContextMenuItem {
@@ -450,8 +490,7 @@ impl ContextMenuItem {
             is_separator: false,
             is_header: false,
             is_danger: false,
-            is_disabled: false,
-            detail: None,
+            disabled_reason: None,
         }
     }
 
@@ -463,8 +502,7 @@ impl ContextMenuItem {
             is_separator: false,
             is_header: false,
             is_danger: true,
-            is_disabled: false,
-            detail: None,
+            disabled_reason: None,
         }
     }
 
@@ -478,8 +516,7 @@ impl ContextMenuItem {
             is_separator: false,
             is_header: true,
             is_danger: false,
-            is_disabled: false,
-            detail: None,
+            disabled_reason: None,
         }
     }
 
@@ -496,26 +533,19 @@ impl ContextMenuItem {
             is_separator: true,
             is_header: false,
             is_danger: false,
-            is_disabled: false,
-            detail: None,
+            disabled_reason: None,
         }
     }
 
-    /// Greys the row out with `detail` as the reason under its label.
-    pub fn disabled_because(mut self, detail: impl Into<String>) -> Self {
-        self.is_disabled = true;
-        self.detail = Some(detail.into());
+    /// Keeps the row in the menu but makes it inert, with `reason` shown
+    /// under its label.
+    pub fn disabled(mut self, reason: impl Into<String>) -> Self {
+        self.disabled_reason = Some(reason.into());
         self
     }
 
-    /// Whether the row is an entry of the menu, as opposed to a caption or
-    /// a separator. A disabled entry is still one.
-    pub fn is_entry(&self) -> bool {
-        !self.is_separator && !self.is_header
-    }
-
     pub fn is_selectable(&self) -> bool {
-        self.is_entry() && !self.is_disabled
+        !self.is_separator && !self.is_header && self.disabled_reason.is_none()
     }
 
     /// The cascade row this menu row renders as: the same label, icon,
@@ -552,12 +582,8 @@ impl ContextMenuItem {
             node = node.danger();
         }
 
-        if self.is_disabled {
-            node = node.disabled();
-        }
-
-        if let Some(detail) = &self.detail {
-            node = node.detail(detail.clone());
+        if let Some(reason) = &self.disabled_reason {
+            node = node.disabled().detail(reason.clone());
         }
 
         node
@@ -577,18 +603,29 @@ pub enum ContextMenuAction {
     ViewSchema,
     ViewRelationships,
     ViewSchemaDiagram,
+    EditTableStructure,
+    DesignSchema,
     GenerateCode(String),
     Connect,
     DismissConnectError,
+    DiagnoseConnection,
     Disconnect,
     Refresh,
     Edit,
     Duplicate,
     Delete,
     Export,
+    /// Copies the connection to a linked machine (03).
+    CopyToMachine,
+    /// Replaces a stored secret of a connection on a linked machine (12).
+    ReplaceRemoteSecret,
+    /// Removes a connection from the linked machine that keeps it (11).
+    RemoveRemoteProfile,
     OpenDatabase,
     CloseDatabase,
     Submenu(Vec<ContextMenuItem>),
+    /// An action of a linked machine's row.
+    Machine(machines::MachineAction),
     // Folder actions
     NewFolder,
     NewConnection,
@@ -754,14 +791,18 @@ impl ContextMenuAction {
     /// Returns the icon for this menu action
     fn icon(&self) -> Option<AppIcon> {
         match self {
+            Self::Machine(action) => Some(action.icon()),
             Self::Open => Some(AppIcon::Eye),
             Self::OpenChildPicker => Some(AppIcon::ScrollText),
             Self::ViewSchema => Some(AppIcon::Table),
             Self::ViewRelationships => Some(AppIcon::Link2),
             Self::ViewSchemaDiagram => Some(AppIcon::Link2),
+            Self::EditTableStructure => Some(AppIcon::Table),
+            Self::DesignSchema => Some(AppIcon::Workflow),
             Self::GenerateCode(_) => Some(AppIcon::Code),
             Self::Connect => Some(AppIcon::Plug),
             Self::DismissConnectError => Some(AppIcon::X),
+            Self::DiagnoseConnection => Some(AppIcon::Activity),
             Self::Disconnect => Some(AppIcon::Unplug),
             Self::Refresh => Some(AppIcon::RefreshCcw),
             Self::Edit => Some(AppIcon::Pencil),
@@ -812,6 +853,9 @@ impl ContextMenuAction {
             Self::RefreshInstanceCatalog => Some(AppIcon::RefreshCcw),
             Self::CopyItemId => Some(AppIcon::Copy),
             Self::CopyName => Some(AppIcon::Copy),
+            Self::CopyToMachine => Some(AppIcon::Server),
+            Self::ReplaceRemoteSecret => Some(AppIcon::KeyRound),
+            Self::RemoveRemoteProfile => Some(AppIcon::Trash2),
             Self::ExportTables => Some(AppIcon::ArrowUp),
             Self::ImportTables => Some(AppIcon::Download),
             Self::MigrateTables => Some(AppIcon::ArrowUpDown),
@@ -1105,8 +1149,12 @@ type KnownInvalidatedDatabase = (std::sync::Weak<dyn dbflux_core::Connection>, u
 pub struct Sidebar {
     app_state: Entity<AppStateEntity>,
     tree_state: Entity<TreeState>,
+    /// Cached views of the connections tree's visible rows.
+    tree_rows: std::rc::Rc<std::cell::RefCell<tree_rows::TreeRows>>,
     connections_search_input: Entity<InputState>,
     connections_search_query: String,
+    /// The pending tree refresh of a connections-search edit.
+    connections_search_debounce: Option<Task<()>>,
     active_tab: SidebarTab,
     scripts_tree_state: Entity<TreeState>,
     scripts_search_input: Entity<InputState>,
@@ -1192,6 +1240,11 @@ pub struct Sidebar {
     delete_modal_focus: ModalFocus,
     /// Whether the add menu dropdown is open
     add_menu_open: bool,
+    /// The linked machines the connections tree shows.
+    machines: Entity<MachinesPanel>,
+    /// The machine rows the tree was last built with, so a notification that
+    /// changes none of them leaves the tree alone.
+    machine_rows_in_tree: std::cell::RefCell<Vec<crate::machines::MachineRow>>,
     child_picker: Option<ChildPickerState>,
     pending_child_picker_item: Option<String>,
     scripts_drop_target: Option<DropTarget>,
@@ -1306,6 +1359,11 @@ impl Sidebar {
             || self.scripts_drop_target.is_some()
     }
 
+    /// The linked machines section; the workspace hosts its dialogs.
+    pub fn machines(&self) -> &Entity<MachinesPanel> {
+        &self.machines
+    }
+
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -1315,6 +1373,14 @@ impl Sidebar {
         let visible_entry_count = Self::count_visible_entries(&items);
         let gutter_metadata = compute_gutter_map(&items);
         let tree_state = cx.new(|cx| TreeState::new(cx).items(items));
+        let machines = cx.new(|cx| MachinesPanel::new(&app_state, cx));
+        // The machines are rows of the tree: a record or a link state that
+        // changes rebuilds it, and the rows that read it redraw.
+        let machines_observation = cx.observe(&machines, |this, machines, cx| {
+            if *this.machine_rows_in_tree.borrow() != machines.read(cx).rows() {
+                this.rebuild_tree_with_overrides(cx);
+            }
+        });
         let connections_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(dbflux_i18n::t!("sidebar.filter.connections_placeholder"))
@@ -1335,6 +1401,10 @@ impl Sidebar {
         });
 
         let rename_input = cx.new(|cx| InputState::new(window, cx));
+
+        // The sidebar is drawn from the view cache, and its rows read app
+        // state (such as each dashboard's panel count) while rendering.
+        let app_state_observation = cx.observe(&app_state, |_, _, cx| cx.notify());
 
         let app_state_subscription = cx.subscribe(
             &app_state,
@@ -1417,7 +1487,20 @@ impl Sidebar {
             |this, input_state, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
                     this.connections_search_query = input_state.read(cx).value().to_string();
-                    this.refresh_tree(cx);
+                    // Filtering rebuilds the whole tree, so wait for a pause
+                    // in typing; clearing the filter applies at once.
+                    if this.connections_search_query.trim().is_empty() {
+                        this.connections_search_debounce = None;
+                        this.refresh_tree(cx);
+                    } else {
+                        this.connections_search_debounce = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(CONNECTIONS_SEARCH_DEBOUNCE)
+                                .await;
+                            this.update(cx, |this, cx| this.refresh_tree(cx))
+                                .log_if_dropped();
+                        }));
+                    }
                 }
                 InputEvent::Focus => {
                     this.search_input_focused = true;
@@ -1502,11 +1585,22 @@ impl Sidebar {
                 this.syncing_expansion = false;
             });
 
+        // Rows are cached views, which GPUI cannot invalidate during a draw:
+        // keep them in step whenever the sidebar or its tree notifies.
+        let sidebar_rows_subscription = cx.observe(&cx.entity(), |this: &mut Self, _, cx| {
+            this.sync_tree_rows(cx)
+        });
+        let tree_rows_subscription = cx.observe(&tree_state, |this: &mut Self, _, cx| {
+            this.sync_tree_rows(cx)
+        });
+
         Self {
             app_state,
             tree_state,
+            tree_rows: Default::default(),
             connections_search_input,
             connections_search_query: String::new(),
+            connections_search_debounce: None,
             active_tab: SidebarTab::Connections,
             scripts_tree_state,
             scripts_search_input,
@@ -1538,6 +1632,7 @@ impl Sidebar {
             syncing_expansion: false,
             tracked_operation_tasks: HashMap::new(),
             _subscriptions: vec![
+                app_state_observation,
                 app_state_subscription,
                 object_tree_subscription,
                 rename_subscription,
@@ -1545,6 +1640,9 @@ impl Sidebar {
                 scripts_search_subscription,
                 dashboards_search_subscription,
                 tree_expansion_subscription,
+                sidebar_rows_subscription,
+                tree_rows_subscription,
+                machines_observation,
             ],
             editing_id: None,
             editing_is_folder: false,
@@ -1565,6 +1663,8 @@ impl Sidebar {
             delete_confirm_modal: None,
             delete_modal_focus: ModalFocus::new(cx),
             add_menu_open: false,
+            machines,
+            machine_rows_in_tree: std::cell::RefCell::new(Vec::new()),
             child_picker: None,
             pending_child_picker_item: None,
             scripts_drop_target: None,
@@ -1770,6 +1870,11 @@ impl Sidebar {
     }
 
     fn execute_item(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if let Some(SchemaNodeId::Machine { machine_id }) = parse_node_id(item_id) {
+            self.run_machine_primary_action(&machine_id, cx);
+            return;
+        }
+
         if self.retry_root_section_row(item_id, cx) {
             return;
         }
@@ -2135,7 +2240,12 @@ impl Sidebar {
                 _ => false,
             };
 
-            if is_key_value_db || is_object_storage_root {
+            // A machine row opens and closes its profiles and also runs the
+            // action its state asks for, as Enter does, so a double click on a
+            // disconnected machine still connects it.
+            let is_machine = node_kind == SchemaNodeKind::Machine;
+
+            if is_key_value_db || is_object_storage_root || is_machine {
                 self.toggle_item_expansion(item_id, cx);
                 self.execute_item(item_id, cx);
             } else if node_kind.is_expandable_folder() {
@@ -2235,6 +2345,44 @@ impl Sidebar {
         }
     }
 
+    fn edit_table_structure(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        let Some(SchemaNodeId::Table {
+            profile_id,
+            database,
+            schema,
+            name,
+        }) = parse_node_id(item_id)
+        else {
+            return;
+        };
+        // A connection with one database lists no database node, so its
+        // tables carry none: the designer is opened on the connection's own.
+        let database = database.or_else(|| self.single_database_name(item_id, cx));
+        cx.emit(SidebarEvent::EditTableStructure {
+            profile_id,
+            database,
+            schema,
+            table: name,
+        });
+    }
+
+    fn design_schema(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        let (profile_id, name) = match parse_node_id(item_id) {
+            Some(SchemaNodeId::Database { profile_id, name }) => (profile_id, name),
+            Some(SchemaNodeId::Profile { profile_id }) => {
+                let Some(name) = self.single_database_name(item_id, cx) else {
+                    return;
+                };
+                (profile_id, name)
+            }
+            _ => return,
+        };
+        cx.emit(SidebarEvent::DesignSchema {
+            profile_id,
+            database: name,
+        });
+    }
+
     fn open_schema_diagram(&mut self, item_id: &str, cx: &mut Context<Self>) {
         let Some(SchemaNodeId::Database { profile_id, name }) = parse_node_id(item_id) else {
             return;
@@ -2292,6 +2440,22 @@ mod tests {
     use dbflux_core::{SchemaNodeId, SchemaNodeKind};
     use gpui_component::tree::TreeItem;
     use uuid::Uuid;
+
+    #[test]
+    fn design_schema_wears_the_diagram_icon_not_the_edit_pencil() {
+        use dbflux_components::icons::AppIcon;
+
+        // The schema diagram's own tab is drawn with this icon; "Edit" is the
+        // pencil, and Design schema opens the diagram, as artboard 01 shows.
+        assert_eq!(
+            ContextMenuAction::DesignSchema.icon(),
+            Some(AppIcon::Workflow)
+        );
+        assert_ne!(
+            ContextMenuAction::DesignSchema.icon(),
+            ContextMenuAction::Edit.icon()
+        );
+    }
 
     #[test]
     fn sidebar_tab_next_cycles_forward_and_wraps() {
@@ -2752,6 +2916,26 @@ mod tests {
 
         assert!(toast.is_error);
         assert_eq!(toast.message, "No driver registered for 'sqlite'");
+    }
+
+    #[test]
+    fn a_remote_profile_nobody_describes_says_which_machine_did_not() {
+        let error = PrepareConnectError::RemoteDriverUnknown {
+            driver_id: "oracle".to_string(),
+            machine_name: "vps-agents".to_string(),
+        };
+
+        let toast = connect_prepare_error_toast(&error, None);
+
+        assert!(toast.is_error);
+        assert!(
+            toast
+                .message
+                .starts_with("vps-agents did not describe the driver 'oracle'"),
+            "{}",
+            toast.message
+        );
+        assert!(toast.message.contains("this build does not have it"));
     }
 
     #[test]

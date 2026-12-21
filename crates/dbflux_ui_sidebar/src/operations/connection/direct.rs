@@ -70,7 +70,11 @@ fn admit_direct_connect(
         )));
     }
 
-    let result = state.prepare_connect_profile_with_secrets(profile_id, passphrase, password);
+    let result = if state.is_remote_profile(profile_id) {
+        state.prepare_connect_remote_profile(profile_id)
+    } else {
+        state.prepare_connect_profile_with_secrets(profile_id, passphrase, password)
+    };
 
     let params = match result {
         Ok(params) => params,
@@ -135,19 +139,21 @@ impl Sidebar {
         } = match admitted {
             Ok(connect) => connect,
             Err(DirectStop::Refused(stop)) => {
-                self.settle_prepare_stop(stop, cx);
+                self.settle_prepare_stop(profile_id, stop, cx);
                 return;
             }
             Err(DirectStop::Failed(toast)) => {
                 // Same seam as the pipeline's preparation failures: one
                 // report with its audit row and status-bar badge.
-                dbflux_ui_base::user_error::report_error(
+                let error = self.offer_diagnose_for_known_profile(
                     dbflux_ui_base::user_error::UserFacingError::new(
                         dbflux_ui_base::user_error::ErrorKind::Config,
                         toast.message,
                     ),
+                    profile_id,
                     cx,
                 );
+                dbflux_ui_base::user_error::report_error(error, cx);
                 self.refresh_tree(cx);
                 cx.notify();
                 return;
@@ -278,7 +284,8 @@ impl ConnectRun {
                         profile_id.to_string(),
                         database.as_deref().unwrap_or(""),
                         driver_id,
-                    ),
+                    )
+                    .with_environment(state.environment_audit(profile_id, None).as_ref()),
                 ) {
                     log::warn!("Failed to record connection_connecting audit event: {}", e);
                 }

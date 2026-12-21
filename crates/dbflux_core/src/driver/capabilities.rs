@@ -149,6 +149,12 @@ pub enum Icon {
 
     // Generic database icon (fallback)
     Database,
+
+    // Appended after `Database`: `Icon` crosses the driver RPC inside
+    // `DriverMetadata` as a postcard enum, so a new variant goes last to keep
+    // the indices of every variant a peer built earlier already sends.
+    Trino,
+    Presto,
 }
 
 /// High-level category of database.
@@ -690,12 +696,26 @@ bitflags! {
         /// one generic builder; a driver whose connections return no source
         /// MUST NOT advertise this flag.
         const ROOT_SECTIONS = 1 << 66;
+
+        /// Driver implements `DbDriver::connect_with_transport`: it can run
+        /// its whole protocol, TLS included, over a stream a
+        /// `StreamDialer` provides. Daemon mode serves a profile that goes
+        /// through a proxy or an SSH tunnel only on a driver that advertises
+        /// this, because the hop must hand the driver a stream rather than a
+        /// local listener (C6). A driver that cannot take a stream MUST NOT
+        /// advertise it.
+        const PROVIDED_STREAM = 1 << 67;
     }
 }
 
 #[cfg(test)]
 mod capability_bits_tests {
     use super::*;
+
+    #[test]
+    fn provided_stream_bit_value() {
+        assert_eq!(DriverCapabilities::PROVIDED_STREAM.bits(), 1u128 << 67);
+    }
 
     #[test]
     fn instance_metrics_bit_value() {
@@ -832,6 +852,7 @@ mod capability_bits_tests {
             DriverCapabilities::SECRET_STORE,
             DriverCapabilities::REGION_SWITCH,
             DriverCapabilities::ROOT_SECTIONS,
+            DriverCapabilities::PROVIDED_STREAM,
         ];
 
         let mut seen_bits: u128 = 0;
@@ -944,7 +965,46 @@ impl Serialize for DriverCapabilities {
     where
         S: serde::Serializer,
     {
-        self.bits().serialize(serializer)
+        let bits = self.bits();
+
+        // JSON has no 128-bit integer a buffering reader can recover, so a
+        // value past `u64` travels as a decimal string; every smaller value
+        // stays the plain number older peers already read.
+        if serializer.is_human_readable()
+            && let Err(_) = u64::try_from(bits)
+        {
+            return serializer.collect_str(&bits);
+        }
+
+        bits.serialize(serializer)
+    }
+}
+
+struct CapabilityBitsVisitor;
+
+impl serde::de::Visitor<'_> for CapabilityBitsVisitor {
+    type Value = u128;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a non-negative integer of capability bits")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u128, E> {
+        Ok(u128::from(value))
+    }
+
+    fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<u128, E> {
+        Ok(value)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<u128, E> {
+        value
+            .parse()
+            .map_err(|_| E::custom("capability bits are not a decimal integer"))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<u128, E> {
+        u128::try_from(value).map_err(|_| E::custom("capability bits cannot be negative"))
     }
 }
 
@@ -953,7 +1013,16 @@ impl<'de> Deserialize<'de> for DriverCapabilities {
     where
         D: serde::Deserializer<'de>,
     {
-        let bits = u128::deserialize(deserializer)?;
+        // A self-describing format may buffer this value first (a flattened
+        // enum does), and the buffer cannot hand out a `u128`: it holds the
+        // number as the narrowest integer it fits. Read it through the
+        // format's own integer so it works behind a buffer. Postcard has no
+        // `deserialize_any` and reads the `u128` directly.
+        let bits = if deserializer.is_human_readable() {
+            deserializer.deserialize_any(CapabilityBitsVisitor)?
+        } else {
+            u128::deserialize(deserializer)?
+        };
         Ok(Self::from_bits(bits).unwrap_or_else(Self::empty))
     }
 }
@@ -3548,6 +3617,23 @@ mod tests {
         assert!(matches!(Icon::Clickhouse, Icon::Clickhouse));
         assert!(matches!(Icon::Turso, Icon::Turso));
         assert!(matches!(Icon::Database, Icon::Database));
+        assert!(matches!(Icon::Trino, Icon::Trino));
+        assert!(matches!(Icon::Presto, Icon::Presto));
+    }
+
+    /// `Icon` crosses the driver RPC as a postcard enum, whose wire index is
+    /// the declaration order. A peer built before a variant existed still sends
+    /// these indices, so they must never move; new variants are appended.
+    #[test]
+    fn icon_wire_indices_are_stable() {
+        assert_eq!(Icon::Clickhouse as usize, 9);
+        assert_eq!(Icon::Turso as usize, 10);
+        assert_eq!(Icon::Duckdb as usize, 11);
+        assert_eq!(Icon::Influxdb as usize, 12);
+        assert_eq!(Icon::Logs as usize, 13);
+        assert_eq!(Icon::Database as usize, 14);
+        assert_eq!(Icon::Trino as usize, 15);
+        assert_eq!(Icon::Presto as usize, 16);
     }
 
     // --- DatabaseCategory Tests ---

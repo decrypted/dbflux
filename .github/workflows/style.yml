@@ -127,6 +127,12 @@ jobs:
       - name: Check mouse-down handlers
         run: python3 scripts/lint.py mouse-down
 
+      # Names and values in generated SQL go through the dialect's quoting
+      # helper; a self-quoted placeholder must be listed in
+      # scripts/unquoted_sql_allowlist.txt with the reason it is safe.
+      - name: Check self-quoted SQL placeholders
+        run: python3 scripts/lint.py unquoted-sql
+
       # Only dbflux_storage talks to the internal SQLite database; see
       # scripts/storage_boundary_allowlist.txt for user-file exceptions.
       - name: Check storage boundary

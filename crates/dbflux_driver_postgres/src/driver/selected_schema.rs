@@ -110,7 +110,7 @@ fn read_search_path(client: &mut Client) -> Result<String, postgres::Error> {
 /// The `search_path` value that resolves names in `schema` first and then
 /// falls back to the session's `original` path.
 pub(super) fn search_path_with_schema_first(schema: &str, original: &str) -> String {
-    let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
+    let quoted = super::pg_quote_ident(schema);
     if original.trim().is_empty() {
         quoted
     } else {

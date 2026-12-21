@@ -326,10 +326,10 @@ pub use sql::{
     TransactionControl, TypeAttributeDefinition, TypeDefinition, TypeFamily,
     classify_sql_transaction_control, generate_create_table, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_sql,
-    generate_truncate, generate_update_template, quote_double_quoted_identifier,
-    schema_edit_access, type_family, validate_check_condition, validate_column_type,
-    validate_constraint_columns, validate_ddl_fragment, validate_dialect_column_type,
-    validated_referential_action,
+    generate_truncate, generate_update_template, is_numeric_literal,
+    quote_double_quoted_identifier, quote_postgres_string_literal, schema_edit_access, type_family,
+    validate_check_condition, validate_column_type, validate_constraint_columns,
+    validate_ddl_fragment, validate_dialect_column_type, validated_referential_action,
 };
 
 pub use pipeline::{

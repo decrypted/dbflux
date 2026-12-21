@@ -327,6 +327,70 @@ pub trait DbDriver: Send + Sync {
     /// hardcoding driver-specific logic.
     fn form_definition(&self) -> &DriverFormDef;
 
+    /// Main-form checkbox IDs stored per connection alongside driver settings.
+    /// These are not global driver defaults.
+    fn connection_form_flags(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Edit one checkbox's marker in a user-entered URI. Return the updated URI
+    /// only when the driver recognizes the flag and the text needs to change.
+    fn update_uri_flag(&self, _uri: &str, _flag: &str, _checked: bool) -> Option<String> {
+        None
+    }
+
+    /// Authentication supplied by the driver for this specific connection.
+    fn generated_password(
+        &self,
+        _profile: &ConnectionProfile,
+    ) -> Option<&'static dyn crate::GeneratedPassword> {
+        None
+    }
+
+    /// Drivers that generate passwords retain the remote endpoint for authentication
+    /// and use the runtime tunnel port to reach it.
+    fn redirect_to_tunnel(&self, profile: &mut ConnectionProfile, port: u16) {
+        if self.generated_password(profile).is_some() {
+            profile.runtime.tunnel_port = Some(port);
+        } else {
+            profile.config.redirect_to_tunnel(port);
+        }
+    }
+
+    /// URI options that would be lost on switching this form to individual fields.
+    fn uri_only_options(&self, _values: &FormValues) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    fn extract_profile_values(&self, profile: &ConnectionProfile) -> FormValues {
+        let mut values = self.extract_values(&profile.config);
+        if let Some(settings) = &profile.connection_settings {
+            for &key in self.connection_form_flags() {
+                if let Some(value) = settings.get(key) {
+                    values.insert(key.into(), value.clone());
+                }
+            }
+        }
+        values
+    }
+
+    fn apply_profile_flags(&self, profile: &mut ConnectionProfile, values: &FormValues) {
+        for &key in self.connection_form_flags() {
+            if values.get(key).is_some_and(|v| v == "true") {
+                profile
+                    .connection_settings
+                    .get_or_insert_with(Default::default)
+                    .insert(key.into(), "true".into());
+            } else if let Some(settings) = &mut profile.connection_settings {
+                settings.remove(key);
+            }
+        }
+        if self.generated_password(profile).is_some() {
+            profile.save_password = false;
+            profile.value_refs.remove("password");
+        }
+    }
+
     /// Stable identifier for this driver in config and settings maps.
     ///
     /// Built-in drivers return `"builtin:<name>"` (e.g. `"builtin:redis"`).
@@ -474,6 +538,31 @@ pub trait DbDriver: Send + Sync {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError>;
+
+    /// Create a connection whose every byte goes through a stream the caller
+    /// provides, so the driver opens no socket of its own and no local port
+    /// exists for another process to use (C6).
+    ///
+    /// `transport` is the hop (an SSH tunnel or a proxy). The driver dials its
+    /// real target through it, verifies TLS against the real host name, and
+    /// keeps the dialer for as long as the connection lives, because a cancel
+    /// request opens a new stream the same way. The profile is a direct one:
+    /// the caller has already taken the tunnel and proxy out of it.
+    ///
+    /// The default refuses. A driver that implements this advertises
+    /// `DriverCapabilities::PROVIDED_STREAM`, and daemon mode serves a
+    /// proxied or tunnelled profile on no other driver.
+    fn connect_with_transport(
+        &self,
+        _profile: &ConnectionProfile,
+        _password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        _transport: Arc<dyn crate::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        Err(DbError::NotSupported(
+            "this driver cannot connect through a provided stream".to_string(),
+        ))
+    }
 
     /// Create a connection using pipeline-resolved overrides.
     ///
@@ -1297,6 +1386,31 @@ pub trait Connection: Send + Sync {
         crate::connection::WritePrivilege::Unknown
     }
 
+    /// Reports the transport security of the live connection for the
+    /// diagnostics TLS step.
+    ///
+    /// Implementations must be read-only and low impact: ask the server about
+    /// the current session, never write or create anything. The default
+    /// reports the check as not supported.
+    fn diagnose_tls(
+        &self,
+    ) -> Result<crate::connection::DiagnosticProbe<crate::connection::TlsObservation>, DbError>
+    {
+        Ok(crate::connection::DiagnosticProbe::NotSupported)
+    }
+
+    /// Reports the signed-in role and its privileges for the diagnostics
+    /// permissions step, reusing `WritePrivilege` for the write answer.
+    ///
+    /// Same contract as `diagnose_tls`: read-only and low impact. The default
+    /// reports the check as not supported.
+    fn diagnose_privileges(
+        &self,
+    ) -> Result<crate::connection::DiagnosticProbe<crate::connection::PrivilegeObservation>, DbError>
+    {
+        Ok(crate::connection::DiagnosticProbe::NotSupported)
+    }
+
     /// Fetch tables and views for a database (without column details).
     /// Returns empty `columns`/`indexes`; use `table_details()` for full info.
     fn schema_for_database(&self, _database: &str) -> Result<DbSchemaInfo, DbError> {
@@ -1631,7 +1745,7 @@ pub trait Connection: Send + Sync {
             request.build_sql_with(self.dialect())
         };
 
-        let mut query_request = QueryRequest::new(sql);
+        let mut query_request = QueryRequest::new(sql).with_read_only(request.read_only);
 
         if let Some(ref schema) = request.table.schema {
             query_request = query_request.with_database(Some(schema.clone()));
@@ -1662,7 +1776,7 @@ pub trait Connection: Send + Sync {
             format!("SELECT COUNT(*) FROM {}", quoted_table)
         };
 
-        let query_request = QueryRequest::new(sql);
+        let query_request = QueryRequest::new(sql).with_read_only(request.read_only);
         let result = self.execute(&query_request)?;
 
         let count = result
@@ -2958,6 +3072,39 @@ mod tests {
     stub_driver!(CheckboxDriver, STUB_DRIVER_CHECKBOX_FORM);
     stub_driver!(AuthRefDriver, STUB_DRIVER_AUTHREF_FORM);
 
+    struct NoRoute;
+
+    impl crate::StreamDialer for NoRoute {
+        fn dial(&self, _: &str, _: u16) -> Result<crate::ProvidedStream, crate::DbError> {
+            Err(crate::DbError::NotSupported("no route".to_string()))
+        }
+
+        fn route(&self) -> crate::TransportRoute {
+            crate::TransportRoute {
+                kind: crate::TransportKind::Proxy,
+                via: "test".to_string(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_that_takes_no_provided_stream_refuses_a_transport() {
+        let profile = crate::ConnectionProfile::new("p", crate::DbConfig::default_sqlite());
+        let result = PasswordDriver.connect_with_transport(
+            &profile,
+            None,
+            None,
+            std::sync::Arc::new(NoRoute),
+        );
+
+        match result {
+            Err(crate::DbError::NotSupported(reason)) => {
+                assert!(reason.contains("provided stream"), "{reason}");
+            }
+            other => panic!("expected NotSupported, got {:?}", other.map(|_| ())),
+        }
+    }
+
     #[test]
     fn export_field_hint_default_password_is_secret() {
         let driver = PasswordDriver;
@@ -3492,6 +3639,113 @@ mod tests {
         assert_eq!(
             cascading.executed()[0],
             "DROP TABLE IF EXISTS \"public\".\"orders\" CASCADE"
+        );
+    }
+
+    /// Connection stub that records the read-only enforcement of every
+    /// statement the default browse and count build.
+    struct EnforcementProbe {
+        seen: std::sync::Mutex<Vec<crate::ReadOnlyEnforcement>>,
+    }
+
+    impl Connection for EnforcementProbe {
+        #[expect(
+            clippy::unimplemented,
+            reason = "test stub: this Connection method is never called by the tests using this stub"
+        )]
+        fn metadata(&self) -> &DriverMetadata {
+            unimplemented!("EnforcementProbe::metadata not needed for this test")
+        }
+
+        fn ping(&self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "a poisoned fixture lock must fail the test"
+        )]
+        fn execute(&self, request: &QueryRequest) -> Result<QueryResult, DbError> {
+            self.seen.lock().expect("lock").push(request.read_only);
+            Ok(QueryResult::empty())
+        }
+
+        fn cancel(&self, _handle: &crate::QueryHandle) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn schema(&self) -> Result<SchemaSnapshot, DbError> {
+            Err(DbError::NotSupported("stub".to_string()))
+        }
+
+        fn kind(&self) -> DbKind {
+            DbKind::SQLite
+        }
+
+        fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+            SchemaLoadingStrategy::SingleDatabase
+        }
+
+        fn dialect(&self) -> &dyn crate::sql::dialect::SqlDialect {
+            &crate::DefaultSqlDialect
+        }
+    }
+
+    #[test]
+    fn the_default_browse_and_count_run_under_the_enforcement_the_request_carries() {
+        use crate::{ReadOnlyEnforcement, TableBrowseRequest, TableCountRequest, TableRef};
+
+        for enforcement in [ReadOnlyEnforcement::None, ReadOnlyEnforcement::Required] {
+            let connection = EnforcementProbe {
+                seen: std::sync::Mutex::new(Vec::new()),
+            };
+            let table = TableRef::new("orders");
+
+            connection
+                .browse_table(
+                    &TableBrowseRequest::new(table.clone())
+                        .with_filter("purge_orders() > 0")
+                        .with_read_only(enforcement),
+                )
+                .expect("browse");
+            connection
+                .count_table(
+                    &TableCountRequest::new(table)
+                        .with_filter("purge_orders() > 0")
+                        .with_read_only(enforcement),
+                )
+                .expect("count");
+
+            assert_eq!(
+                *connection.seen.lock().expect("lock"),
+                vec![enforcement, enforcement]
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_browse_and_count_ask_for_no_enforcement() {
+        use crate::{ReadOnlyEnforcement, TableBrowseRequest, TableCountRequest, TableRef};
+
+        let connection = EnforcementProbe {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let table = TableRef::new("orders");
+
+        connection
+            .browse_table(&TableBrowseRequest::new(table.clone()))
+            .expect("browse");
+        connection
+            .count_table(&TableCountRequest::new(table))
+            .expect("count");
+
+        assert_eq!(
+            *connection.seen.lock().expect("lock"),
+            vec![ReadOnlyEnforcement::None, ReadOnlyEnforcement::None]
         );
     }
 }

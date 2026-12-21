@@ -8,9 +8,9 @@
 
 use dbflux_core::{
     ConnectionProfile, ConstraintKind, DbConfig, DbDriver, DbError, DbKind, DescribeRequest,
-    ExplainRequest, OrderByColumn, Pagination, QueryRequest, ReadOnlyEnforcement, RecordIdentity,
-    RowDelete, RowInsert, RowPatch, SchemaLoadingStrategy, TableBrowseRequest, TableCountRequest,
-    TableRef, TransactionStateNote, Value,
+    DiagnosticProbe, ExplainRequest, OrderByColumn, Pagination, QueryRequest, ReadOnlyEnforcement,
+    RecordIdentity, RowDelete, RowInsert, RowPatch, SchemaLoadingStrategy, TableBrowseRequest,
+    TableCountRequest, TableRef, TransactionStateNote, Value, WritePrivilege,
 };
 use dbflux_driver_mysql::MysqlDriver;
 use dbflux_test_support::containers;
@@ -50,6 +50,38 @@ fn connect_mysql(uri: String) -> Result<(Box<dyn dbflux_core::Connection>, Mysql
 // ---------------------------------------------------------------------------
 // Basic connectivity
 // ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_live_diagnostic_probes_report_tls_and_privileges() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        match connection.diagnose_tls()? {
+            DiagnosticProbe::Supported(tls) => {
+                if tls.encrypted {
+                    assert!(tls.version.is_some());
+                }
+            }
+            DiagnosticProbe::NotSupported => panic!("TLS probe must be supported"),
+        }
+
+        match connection.diagnose_privileges()? {
+            DiagnosticProbe::Supported(privileges) => {
+                assert!(
+                    privileges
+                        .user
+                        .as_deref()
+                        .is_some_and(|user| !user.is_empty())
+                );
+                assert_eq!(privileges.write, WritePrivilege::Writable);
+            }
+            DiagnosticProbe::NotSupported => panic!("privilege probe must be supported"),
+        }
+
+        Ok(())
+    })
+}
 
 #[test]
 #[ignore = "requires Docker daemon"]
@@ -562,6 +594,60 @@ fn mysql_explain() -> Result<(), DbError> {
         let result = connection.explain(&ExplainRequest::new(table_ref))?;
         assert!(!result.rows.is_empty() || result.text_body.is_some());
 
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_explain_refuses_a_second_statement_and_a_write_under_required_read_only()
+-> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+        connection.set_active_database(Some("testdb"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE explain_guard (id INT PRIMARY KEY)",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO explain_guard VALUES (1), (2)",
+        ))?;
+        let rows_left = || -> Result<Value, DbError> {
+            Ok(connection
+                .execute(&QueryRequest::new("SELECT COUNT(*) FROM explain_guard"))?
+                .rows[0][0]
+                .clone())
+        };
+
+        for read_only in [
+            dbflux_core::ReadOnlyEnforcement::None,
+            dbflux_core::ReadOnlyEnforcement::Required,
+        ] {
+            let stacked = connection.explain(
+                &ExplainRequest::new(TableRef::new("explain_guard"))
+                    .with_query("SELECT 1; DELETE FROM explain_guard")
+                    .with_read_only(read_only),
+            );
+            assert!(stacked.is_err(), "{read_only:?}: {stacked:?}");
+            assert_eq!(rows_left()?, Value::Int(2));
+        }
+
+        let write = connection.explain(
+            &ExplainRequest::new(TableRef::new("explain_guard"))
+                .with_query("DELETE FROM explain_guard")
+                .with_read_only(dbflux_core::ReadOnlyEnforcement::Required),
+        );
+        assert!(
+            write.is_err(),
+            "a write is not explained under required read-only: {write:?}"
+        );
+        assert_eq!(rows_left()?, Value::Int(2));
+
+        let read = connection.explain(
+            &ExplainRequest::new(TableRef::new("explain_guard"))
+                .with_query("SELECT id FROM explain_guard")
+                .with_read_only(dbflux_core::ReadOnlyEnforcement::Required),
+        )?;
+        assert!(!read.rows.is_empty() || read.text_body.is_some());
         Ok(())
     })
 }

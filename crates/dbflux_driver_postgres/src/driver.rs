@@ -22,17 +22,21 @@ use dbflux_core::{
     IndexData, IndexInfo, InstanceCatalog, IsolationLevel, KeyValueConnection,
     MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
     QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
-    ReindexRequest, RelationalConnection, RelationalSchema, RoutineInfo, RoutineKind, Row,
-    RowDelete, RowInsert, RowPatch, SchemaColumnInfo, SchemaFeatures, SchemaForeignKeyBuilder,
-    SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan,
-    SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator,
-    SqlQueryBuilder, SshTunnelConfig, SyntaxInfo, TableInfo, TransactionCapabilities,
-    TransactionStateNote, TransferFamily, TypeDefinition, Value, ViewInfo, WhereOperator,
-    field_password, field_required, field_use_uri, generate_create_table, generate_delete_template,
-    generate_drop_table, generate_insert_template, generate_select_star, generate_truncate,
-    generate_update_template, render_semantic_filter_sql, sanitize_uri, ssh_tab,
+    ReindexRequest, RelationalConnection, RelationalSchema, RenameColumnRequest, RoutineInfo,
+    RoutineKind, Row, RowDelete, RowInsert, RowPatch, SchemaColumnInfo, SchemaFeatures,
+    SchemaForeignKeyBuilder, SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy,
+    SchemaSnapshot, SemanticPlan, SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect,
+    SqlMutationGenerator, SqlQueryBuilder, SshTunnelConfig, SyntaxInfo, TableInfo,
+    TransactionCapabilities, TransactionStateNote, TransferFamily, TypeDefinition, Value, ViewInfo,
+    WhereOperator, field_password, field_required, field_use_uri, generate_create_table,
+    generate_delete_template, generate_drop_table, generate_insert_template, generate_select_star,
+    generate_truncate, generate_update_template, render_semantic_filter_sql, sanitize_uri, ssh_tab,
     strip_leading_comments, validate_column_type, validate_ddl_fragment, when_checked,
     when_unchecked, with_default, with_help,
+};
+use dbflux_core::{
+    AddCheckRequest, AddPrimaryKeyRequest, AddUniqueRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest, validate_check_condition, validate_constraint_columns,
 };
 use dbflux_core::{
     StatementLocator, char_position_to_byte_offset, decode_uri_component, split_uri_host_port,
@@ -47,10 +51,26 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 
+#[cfg(feature = "aws")]
+mod rds_iam;
+mod rds_iam_profile;
+use rds_iam_profile::{RdsIam, RdsIamEndpoint, uses_rds_iam};
 mod selected_schema;
+mod transport;
 
 use self::selected_schema::SelectedSchemaSession;
+use crate::tls::egress::{
+    EgressTlsPolicy, enforce_postgres_uri_form, enforce_stack_ssl_mode, enforce_verified_tls,
+    host_key_pin_from_profile,
+};
 use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
+
+/// `connection_settings` keys the headless/daemon path sets to opt a profile
+/// into hardened egress TLS (C1'). Re-exported so the daemon references the
+/// exact keys instead of restating them.
+pub use crate::tls::egress::{
+    SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING,
+};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
@@ -69,6 +89,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
             | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
             | DriverCapabilities::SCHEMAS.bits()
             | DriverCapabilities::SSH_TUNNEL.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits()
             | DriverCapabilities::SSL.bits()
             | DriverCapabilities::AUTHENTICATION.bits()
             | DriverCapabilities::FOREIGN_KEYS.bits()
@@ -378,6 +399,14 @@ impl PostgresCodeGenerator {
     fn qualified(&self, schema: Option<&str>, name: &str) -> String {
         POSTGRES_DIALECT.qualified_table(schema, name)
     }
+
+    fn quote_list(&self, columns: &[String]) -> String {
+        columns
+            .iter()
+            .map(|column| self.quote(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl CodeGenerator for PostgresCodeGenerator {
@@ -386,6 +415,8 @@ impl CodeGenerator for PostgresCodeGenerator {
             | CodeGenCapabilities::ADD_COLUMN
             | CodeGenCapabilities::DROP_COLUMN
             | CodeGenCapabilities::ALTER_COLUMN
+            | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::CONSTRAINTS
     }
 
     fn generate_create_index(&self, req: &CreateIndexRequest) -> Option<String> {
@@ -561,6 +592,94 @@ impl CodeGenerator for PostgresCodeGenerator {
         )])
     }
 
+    fn generate_rename_column(
+        &self,
+        req: &RenameColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {};",
+            table,
+            self.quote(req.from_column),
+            self.quote(req.to_column)
+        )])
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "primary key")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});",
+            table,
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_primary_key(
+        &self,
+        req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let name = req.constraint_name.ok_or_else(|| DdlRejection {
+            reason: "cannot drop the primary key: its constraint name was not introspected, and this driver must name the constraint to drop it".to_string(),
+            followup: None,
+        })?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(name)
+        )])
+    }
+
+    fn generate_add_unique(&self, req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "unique constraint")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+            table,
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_unique(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
+    fn generate_add_check(&self, req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_check_condition(req.expression, "check condition", false)?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+            table,
+            self.quote(req.constraint_name),
+            req.expression
+        )])
+    }
+
+    fn generate_drop_check(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
     fn generate_alter_column(&self, req: &AlterColumnRequest) -> Result<Vec<String>, DdlRejection> {
         if let Some(new_type) = req.new_type {
             validate_column_type(new_type, "column type")?;
@@ -682,6 +801,15 @@ pub static POSTGRES_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormD
                             "use_uri",
                         ),
                         with_help(
+                            dbflux_core::field(
+                                "rds_iam",
+                                "AWS RDS IAM",
+                                FormFieldKind::Checkbox,
+                                "",
+                            ),
+                            "Use the AWS auth profile selected under Access, or the SDK credential chain. Requires verified TLS.",
+                        ),
+                        with_help(
                             field_password(),
                             "via Auth Profile · resolved at runtime, never persisted on disk",
                         ),
@@ -724,19 +852,41 @@ impl DbDriver for PostgresDriver {
         "builtin:postgres".into()
     }
 
+    fn generated_password(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Option<&'static dyn dbflux_core::GeneratedPassword> {
+        uses_rds_iam(profile).then_some(&RdsIam)
+    }
+
     fn connect_with_secrets(
         &self,
         profile: &ConnectionProfile,
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = host_key_pin_from_profile(profile)?;
+
+        if uses_rds_iam(profile) {
+            #[cfg(feature = "aws")]
+            return rds_iam::connect(profile);
+            #[cfg(not(feature = "aws"))]
+            return Err(DbError::InvalidProfile(
+                "RDS IAM requires a DBFlux build with AWS support.".into(),
+            ));
+        }
         let config = extract_postgres_config(&profile.config)?;
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            return self.connect_with_uri(
+                config.uri.as_deref().unwrap_or(""),
+                password,
+                &egress_policy,
+            );
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
@@ -750,23 +900,71 @@ impl DbDriver for PostgresDriver {
                 password,
                 &config.ssl_mode,
                 &config.tls_files,
+                &egress_policy,
+                host_key_pin.as_deref(),
             )
         } else {
-            self.connect_direct(&PostgresConnectParams {
-                host: &config.host,
-                port: config.port,
-                user: &config.user,
-                password,
-                database: &config.database,
-                ssl_mode: &config.ssl_mode,
-                tls_files: &config.tls_files,
-            })
+            self.connect_direct(
+                &PostgresConnectParams {
+                    host: &config.host,
+                    port: config.port,
+                    user: &config.user,
+                    password,
+                    database: &config.database,
+                    ssl_mode: &config.ssl_mode,
+                    tls_files: &config.tls_files,
+                    tunnel_local_port: None,
+                },
+                &egress_policy,
+            )
         }
+    }
+
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        transport::connect(profile, password, transport)
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let conn = self.connect_with_secrets(profile, None, None)?;
         conn.ping()
+    }
+
+    fn uri_only_options(&self, values: &FormValues) -> Vec<&'static str> {
+        let Some(uri) = values.get("uri") else {
+            return Vec::new();
+        };
+        if !RdsIamEndpoint::requested_in_uri(uri)
+            && values.get("rds_iam").is_none_or(|v| v != "true")
+        {
+            return Vec::new();
+        }
+        let Some((_, query)) = uri.split_once('?') else {
+            return Vec::new();
+        };
+        ["awsProfile", "awsRegion", "sslrootcert"]
+            .into_iter()
+            .filter(|option| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(key, _)| key.eq_ignore_ascii_case(option))
+            })
+            .collect()
+    }
+
+    fn connection_form_flags(&self) -> &'static [&'static str] {
+        &["rds_iam"]
+    }
+
+    fn update_uri_flag(&self, uri: &str, flag: &str, checked: bool) -> Option<String> {
+        if flag != "rds_iam" {
+            return None;
+        }
+        RdsIamEndpoint::update_uri_marker(uri, checked)
     }
 
     fn form_definition(&self) -> &DriverFormDef {
@@ -800,6 +998,13 @@ impl DbDriver for PostgresDriver {
                 return Err(DbError::InvalidProfile(
                     "Connection URI is required when using URI mode".to_string(),
                 ));
+            }
+
+            if let Some(uri) = uri.as_deref()
+                && (RdsIamEndpoint::requested_in_uri(uri)
+                    || values.get("rds_iam").is_some_and(|v| v == "true"))
+            {
+                RdsIamEndpoint::parse_uri(uri)?;
             }
 
             return Ok(DbConfig::Postgres {
@@ -876,6 +1081,9 @@ impl DbDriver for PostgresDriver {
                 "use_uri".to_string(),
                 if *use_uri { "true" } else { "" }.to_string(),
             );
+            if *use_uri && uri.as_deref().is_some_and(RdsIamEndpoint::requested_in_uri) {
+                values.insert("rds_iam".into(), "true".into());
+            }
             values.insert("uri".to_string(), uri.clone().unwrap_or_default());
             values.insert("host".to_string(), host.clone());
             values.insert("port".to_string(), port.to_string());
@@ -891,9 +1099,10 @@ impl DbDriver for PostgresDriver {
         let port = values.get("port").map(|s| s.as_str()).unwrap_or("5432");
         let user = values.get("user").map(|s| s.as_str()).unwrap_or("");
         let database = values.get("database").map(|s| s.as_str()).unwrap_or("");
+        let rds_iam = values.get("rds_iam").is_some_and(|v| v == "true");
 
         let credentials = if !user.is_empty() {
-            if !password.is_empty() {
+            if !rds_iam && !password.is_empty() {
                 format!(
                     "{}:{}@",
                     urlencoding::encode(user),
@@ -906,13 +1115,18 @@ impl DbDriver for PostgresDriver {
             String::new()
         };
 
-        Some(format!(
+        let mut uri = format!(
             "postgresql://{}{}:{}/{}",
             credentials,
             uri_host(host),
             port,
             urlencoding::encode(database)
-        ))
+        );
+        if rds_iam {
+            uri.push('?');
+            uri.push_str(RdsIamEndpoint::URI_MARKER);
+        }
+        Some(uri)
     }
 
     fn with_database(&self, config: &DbConfig, database: &str) -> Option<DbConfig> {
@@ -954,6 +1168,10 @@ impl DbDriver for PostgresDriver {
             .or_else(|| uri.strip_prefix("postgres://"))?;
 
         let mut values = HashMap::new();
+        values.insert(
+            "rds_iam".into(),
+            RdsIamEndpoint::requested_in_uri(uri).to_string(),
+        );
         let (credentials, host_part) = if let Some(at_pos) = stripped.rfind('@') {
             (&stripped[..at_pos], &stripped[at_pos + 1..])
         } else {
@@ -1058,7 +1276,12 @@ fn extract_postgres_config(config: &DbConfig) -> Result<ExtractedPostgresConfig,
 }
 
 struct PostgresConnectParams<'a> {
+    /// Host name used for TLS verification (SNI and certificate identity) and
+    /// for error reporting: the profile's database host, also through a
+    /// tunnel. TCP dials [`Self::tunnel_local_port`] instead when it is set,
+    /// mirroring libpq's `hostaddr` split.
     host: &'a str,
+    /// The port error messages name: the profile's database port.
     port: u16,
     user: &'a str,
     password: Option<&'a str>,
@@ -1066,6 +1289,9 @@ struct PostgresConnectParams<'a> {
     /// Postgres native sslmode id (e.g. `"prefer"`, `"verify-ca"`).
     ssl_mode: &'a str,
     tls_files: &'a PgTlsFiles,
+    /// Local tunnel listener to dial instead of `host:port`, when the
+    /// connection goes through an SSH tunnel (C1' tunnel seam).
+    tunnel_local_port: Option<u16>,
 }
 
 /// Escapes a value for a libpq keyword/value connection string.
@@ -1095,18 +1321,32 @@ fn escape_keyword_value(value: &str) -> String {
 /// run, so a trailing empty `password=` swallows the following pair —
 /// `password= dbname=app` parses the password as `dbname=app` and leaves the
 /// database at its default (the user name).
+///
+/// `tunnel` names the local port of an SSH tunnel the connection dials: TCP
+/// then connects to `127.0.0.1:<tunnel>` through `hostaddr`, while `host`
+/// keeps supplying the TLS server name (C1' tunnel seam).
 fn build_keyword_conn_string(
     host: &str,
     port: u16,
     user: &str,
     password: Option<&str>,
     database: &str,
+    tunnel_local_port: Option<u16>,
 ) -> String {
-    let mut pairs = vec![
-        format!("host={}", escape_keyword_value(host)),
-        format!("port={}", port),
-        format!("user={}", escape_keyword_value(user)),
-    ];
+    let mut pairs = vec![format!("host={}", escape_keyword_value(host))];
+
+    match tunnel_local_port {
+        Some(local_port) => {
+            // libpq's hostaddr split (C1' tunnel seam): TCP dials the tunnel's
+            // loopback listener while `host` keeps supplying the TLS server
+            // name and certificate identity.
+            pairs.push("hostaddr=127.0.0.1".to_string());
+            pairs.push(format!("port={}", local_port));
+        }
+        None => pairs.push(format!("port={}", port)),
+    }
+
+    pairs.push(format!("user={}", escape_keyword_value(user)));
 
     if let Some(password) = password.filter(|password| !password.is_empty()) {
         pairs.push(format!("password={}", escape_keyword_value(password)));
@@ -1193,6 +1433,47 @@ where
         .connect(tls)
 }
 
+/// The keyword connection string a form or tunnel connection is made with.
+fn final_keyword_conn_string(params: &PostgresConnectParams, ssl_mode: PgSslMode) -> String {
+    with_client_identity(&with_keyword_sslmode(
+        &build_keyword_conn_string(
+            params.host,
+            params.port,
+            params.user,
+            params.password,
+            params.database,
+            params.tunnel_local_port,
+        ),
+        ssl_mode,
+    ))
+}
+
+/// C1': asks the client for the mode it would read from the final connection
+/// string, before the SSH tunnel is dialed. The mode does not depend on the
+/// tunnel's port, so a placeholder stands in for it.
+fn precheck_tunnel_stack_mode(
+    params: &PostgresConnectParams,
+    egress_policy: &EgressTlsPolicy,
+) -> Result<(), DbError> {
+    let ssl_mode = parse_pg_sslmode(params.ssl_mode);
+    let with_port = PostgresConnectParams {
+        host: params.host,
+        port: params.port,
+        user: params.user,
+        password: params.password,
+        database: params.database,
+        ssl_mode: params.ssl_mode,
+        tls_files: params.tls_files,
+        tunnel_local_port: Some(0),
+    };
+    enforce_stack_ssl_mode(
+        egress_policy,
+        &final_keyword_conn_string(&with_port, ssl_mode),
+        ssl_mode.protocol_sslmode(),
+    )
+    .map_err(DbError::from)
+}
+
 /// Establishes a PostgreSQL connection using the native sslmode identifier from the profile.
 ///
 /// Maps sslmode string values directly to the appropriate TLS strategy, matching PostgreSQL's
@@ -1204,39 +1485,47 @@ where
 /// - `"verify-full"` — TLS required, certificate chain and hostname validated
 fn connect_postgres(
     params: &PostgresConnectParams,
+    egress_policy: &EgressTlsPolicy,
     notices: &NoticeBuffer,
-) -> Result<Client, DbError> {
+) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
     let ssl_mode = parse_pg_sslmode(params.ssl_mode);
+    let conn_string = final_keyword_conn_string(params, ssl_mode);
 
-    let conn_string = with_client_identity(&with_keyword_sslmode(
-        &build_keyword_conn_string(
-            params.host,
-            params.port,
-            params.user,
-            params.password,
-            params.database,
-        ),
-        ssl_mode,
-    ));
+    // C1': the gate decides on what the stack will run, so it is asked on the
+    // final string the connection is made with.
+    enforce_stack_ssl_mode(egress_policy, &conn_string, ssl_mode.protocol_sslmode())
+        .map_err(DbError::from)?;
 
+    connect_with_tls_policy(&conn_string, ssl_mode, params.tls_files, notices, |error| {
+        format_pg_error(error, params.host, params.port)
+    })
+}
+
+/// Cancellation opens a new socket. Retain the connector that established the session
+/// so the cancel packet uses the same trust roots and hostname verification.
+fn connect_with_tls_policy(
+    uri: &str,
+    ssl_mode: PgSslMode,
+    files: &PgTlsFiles,
+    notices: &NoticeBuffer,
+    map_error: impl Fn(&postgres::Error) -> DbError,
+) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
+    let plaintext = || {
+        connect_client(uri, NoTls, notices)
+            .map(|client| (client, None))
+            .map_err(|error| map_error(&error))
+    };
     if ssl_mode == PgSslMode::Disable {
-        return connect_client(&conn_string, NoTls, notices)
-            .map_err(|e| format_pg_error(&e, params.host, params.port));
+        return plaintext();
     }
-
-    let tls = MakeTlsConnector::new(build_tls_connector(
-        ssl_mode.tls_verification(),
-        params.tls_files,
-    )?);
-
-    match connect_client(&conn_string, tls, notices) {
-        Ok(client) => Ok(client),
-        Err(e) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&e) => {
-            log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
-            connect_client(&conn_string, NoTls, notices)
-                .map_err(|e| format_pg_error(&e, params.host, params.port))
+    let tls = MakeTlsConnector::new(build_tls_connector(ssl_mode.tls_verification(), files)?);
+    match connect_client(uri, tls.clone(), notices) {
+        Ok(client) => Ok((client, Some(tls))),
+        Err(error) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&error) => {
+            log::info!("[SSL] TLS negotiation failed ({error}), retrying without TLS (prefer)");
+            plaintext()
         }
-        Err(e) => Err(format_pg_error(&e, params.host, params.port)),
+        Err(error) => Err(map_error(&error)),
     }
 }
 
@@ -1257,50 +1546,46 @@ impl PostgresDriver {
         &self,
         base_uri: &str,
         password: Option<&str>,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
         let uri = inject_password_into_pg_uri(base_uri, password);
         let uri = with_client_identity(&uri);
 
-        let ssl_mode = parse_pg_uri_sslmode(&uri);
+        // C1': the stack also accepts a keyword string in this field, which
+        // the URI-query reading below cannot see into.
+        enforce_postgres_uri_form(egress_policy, &uri).map_err(DbError::from)?;
+
+        // One parse feeds both halves of the connection: the strict egress
+        // gate and the TLS setup consume the same validated `sslmode`
+        // (C1': only verify-full connects, and the bastion-loopback
+        // exception can never apply because a URI profile carries no
+        // tunnel). A duplicated parameter is refused before either runs.
+        let declared_sslmode = uri_sslmode_value(&uri)?;
+        let effective_mode = declared_sslmode
+            .clone()
+            .unwrap_or_else(|| "prefer".to_string());
+        enforce_verified_tls(egress_policy, &effective_mode, &pg_uri_host(&uri), false)
+            .map_err(DbError::from)?;
+
+        let ssl_mode = declared_sslmode
+            .as_deref()
+            .map(parse_pg_sslmode)
+            .unwrap_or(PgSslMode::Prefer);
         let uri = with_protocol_sslmode(&uri);
         let (uri, tls_files) = take_uri_tls_files(&uri);
+
+        // C1': the reading above is ours. The stack reads credentials up to
+        // the first `@`, so a `?` in a password can hide the real query from
+        // it; the gate is only granted when the stack's own parse of the final
+        // string agrees.
+        enforce_stack_ssl_mode(egress_policy, &uri, ssl_mode.protocol_sslmode())
+            .map_err(DbError::from)?;
         let notices = NoticeBuffer::default();
 
-        if ssl_mode == PgSslMode::Disable {
-            let mut client = connect_client(&uri, NoTls, &notices)
-                .map_err(|e| format_pg_uri_error(&e, base_uri))?;
-
-            let cancel_token = client.cancel_token();
-            log::info!("[CONNECT] PostgreSQL connection established via URI");
-
-            let selected_schema = SelectedSchemaSession::capture(&mut client);
-
-            return Ok(Box::new(PostgresConnection {
-                client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
-                notices,
-                ssh_tunnel: None,
-                cancel_token,
-                active_query: Arc::new(RwLock::new(None)),
-                cancel_state: Arc::default(),
-                selected_schema,
-            }));
-        }
-
-        let tls = MakeTlsConnector::new(build_tls_connector(
-            ssl_mode.tls_verification(),
-            &tls_files,
-        )?);
-
-        let mut client = match connect_client(&uri, tls, &notices) {
-            Ok(c) => c,
-            Err(e) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&e) => {
-                log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
-                connect_client(&uri, NoTls, &notices)
-                    .map_err(|e| format_pg_uri_error(&e, base_uri))?
-            }
-            Err(e) => return Err(format_pg_uri_error(&e, base_uri)),
-        };
-
+        let (mut client, cancel_tls) =
+            connect_with_tls_policy(&uri, ssl_mode, &tls_files, &notices, |error| {
+                format_pg_uri_error(error, base_uri)
+            })?;
         let cancel_token = client.cancel_token();
         log::info!("[CONNECT] PostgreSQL connection established via URI");
 
@@ -1310,7 +1595,9 @@ impl PostgresDriver {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: None,
+            route: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1320,7 +1607,12 @@ impl PostgresDriver {
     fn connect_direct(
         &self,
         params: &PostgresConnectParams,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': strict egress requires verify-full on a direct connection.
+        enforce_verified_tls(egress_policy, params.ssl_mode, params.host, false)
+            .map_err(DbError::from)?;
+
         log::info!(
             "Connecting directly to PostgreSQL at {}:{} as {} (database: {})",
             params.host,
@@ -1330,7 +1622,7 @@ impl PostgresDriver {
         );
 
         let notices = NoticeBuffer::default();
-        let mut client = connect_postgres(params, &notices)?;
+        let (mut client, cancel_tls) = connect_postgres(params, egress_policy, &notices)?;
 
         let cancel_token = client.cancel_token();
         log::info!("Successfully connected to {}:{}", params.host, params.port);
@@ -1341,7 +1633,9 @@ impl PostgresDriver {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: None,
+            route: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1360,27 +1654,55 @@ impl PostgresDriver {
         db_password: Option<&str>,
         ssl_mode: &str,
         tls_files: &PgTlsFiles,
+        egress_policy: &EgressTlsPolicy,
+        host_key_pin: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': strict egress requires verify-full through a tunnel unless the
+        // bastion-loopback exception was explicitly requested and applies.
+        // Enforced before the tunnel is opened, so a refusal never dials SSH.
+        enforce_verified_tls(egress_policy, ssl_mode, db_host, true).map_err(DbError::from)?;
+
+        precheck_tunnel_stack_mode(
+            &PostgresConnectParams {
+                host: db_host,
+                port: db_port,
+                user: db_user,
+                password: db_password,
+                database,
+                ssl_mode,
+                tls_files,
+                tunnel_local_port: None,
+            },
+            egress_policy,
+        )?;
+
         let total_start = Instant::now();
 
-        let OpenedSshTunnel { tunnel, ssh_host } =
-            dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, db_host, db_port)?;
+        let OpenedSshTunnel { tunnel, ssh_host } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            db_host,
+            db_port,
+            host_key_pin,
+        )?;
         let local_port = tunnel.local_port();
 
         log::info!("[DB] Connecting to PostgreSQL via tunnel");
         let phase_start = Instant::now();
 
         let notices = NoticeBuffer::default();
-        let mut client = connect_postgres(
+        let (mut client, cancel_tls) = connect_postgres(
             &PostgresConnectParams {
-                host: "127.0.0.1",
-                port: local_port,
+                host: db_host,
+                port: db_port,
                 user: db_user,
                 password: db_password,
                 database,
                 ssl_mode,
                 tls_files,
+                tunnel_local_port: Some(local_port),
             },
+            egress_policy,
             &notices,
         )?;
 
@@ -1405,7 +1727,9 @@ impl PostgresDriver {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: Some(tunnel),
+            route: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1470,7 +1794,9 @@ fn with_keyword_sslmode(conn_string: &str, ssl_mode: PgSslMode) -> String {
 
 /// Rewrites a libpq `sslmode` in the URI query (`allow`, `verify-ca`,
 /// `verify-full`, any case) to the value the driver's parser accepts.
-/// Unknown values are left in place so the parser still rejects them.
+/// Unknown values are left in place so the parser still rejects them. The
+/// parameter's name is matched as the connection stack matches it —
+/// percent-decoded — so an encoded spelling (`%73slmode`) is rewritten too.
 fn with_protocol_sslmode(uri: &str) -> String {
     let Some((base, query)) = uri.split_once('?') else {
         return uri.to_string();
@@ -1479,8 +1805,11 @@ fn with_protocol_sslmode(uri: &str) -> String {
     let pairs: Vec<String> = query
         .split('&')
         .map(|pair| match pair.split_once('=') {
-            Some(("sslmode", value)) if is_libpq_sslmode(value) => {
-                format!("sslmode={}", parse_pg_sslmode(value).protocol_sslmode())
+            Some((name, value))
+                if percent_decode_parameter_name(name).as_deref() == Some("sslmode")
+                    && is_libpq_sslmode(value) =>
+            {
+                format!("{name}={}", parse_pg_sslmode(value).protocol_sslmode())
             }
             _ => pair.to_string(),
         })
@@ -1496,18 +1825,66 @@ fn is_libpq_sslmode(value: &str) -> bool {
     )
 }
 
-fn parse_pg_uri_sslmode(uri: &str) -> PgSslMode {
+/// A URI parameter name as the connection stack reads it: percent-decoded,
+/// the same decode `tokio-postgres` performs before matching a parameter
+/// (`Config::param`). A name that does not decode to UTF-8 reads back as
+/// `None`: it cannot be `sslmode`, and the stack's own parse refuses the
+/// URI, so the comparison stays fail-closed.
+fn percent_decode_parameter_name(name: &str) -> Option<std::borrow::Cow<'_, str>> {
+    urlencoding::decode(name).ok()
+}
+
+/// The single `sslmode` value a postgres URI's query declares, or `None`
+/// when it declares none. A URI that repeats `sslmode` is refused, the way
+/// libpq refuses a URI parameter given twice: the occurrences can
+/// contradict each other, and picking one silently would let a weaker mode
+/// ride along a stronger one — enforcement and connection setup both
+/// consume this one parsed value, so they can never disagree. The name is
+/// compared after the same percent-decode the connection stack performs,
+/// so an encoded spelling (`%73slmode`) counts as the same parameter.
+fn uri_sslmode_value(uri: &str) -> Result<Option<String>, DbError> {
     let Some(query_start) = uri.find('?') else {
-        return PgSslMode::Prefer;
+        return Ok(None);
     };
 
-    let query = &uri[query_start + 1..];
+    let mut declared: Option<String> = None;
+    for pair in uri[query_start + 1..].split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if percent_decode_parameter_name(name).as_deref() != Some("sslmode") {
+            continue;
+        }
+        if declared.is_some() {
+            return Err(DbError::connection_failed(
+                "the connection URI declares the sslmode parameter more than once; \
+                 remove the duplicate so the connection's TLS mode is unambiguous"
+                    .to_string(),
+            ));
+        }
+        declared = Some(value.to_string());
+    }
 
-    query
-        .split('&')
-        .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == "sslmode"))
-        .map(|(_, value)| parse_pg_sslmode(value))
-        .unwrap_or(PgSslMode::Prefer)
+    Ok(declared)
+}
+
+/// The host a postgres URI names, for error messages: the authority between
+/// the credentials and the path. Best effort — an unusual URI yields the
+/// empty string and the connect itself reports the real parse failure.
+fn pg_uri_host(uri: &str) -> String {
+    let Some(rest) = uri
+        .strip_prefix("postgresql://")
+        .or_else(|| uri.strip_prefix("postgres://"))
+    else {
+        return String::new();
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host_part = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let (host, _) = dbflux_core::split_uri_host_port(host_part);
+    host.to_string()
 }
 
 pub struct PostgresConnection {
@@ -1518,7 +1895,11 @@ pub struct PostgresConnection {
     notices: NoticeBuffer,
     #[allow(dead_code)]
     ssh_tunnel: Option<SshTunnel>,
+    /// The provided stream route the session was made over, when it was: a
+    /// cancel opens its stream through it, and it keeps the hop alive.
+    route: Option<transport::StreamRoute>,
     cancel_token: PgCancelToken,
+    cancel_tls: Option<MakeTlsConnector>,
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_state: Arc<CancelState>,
     selected_schema: SelectedSchemaSession,
@@ -1526,7 +1907,9 @@ pub struct PostgresConnection {
 
 struct PostgresCancelHandle {
     active_query: Arc<RwLock<Option<Uuid>>>,
+    route: Option<transport::StreamRoute>,
     cancel_token: PgCancelToken,
+    cancel_tls: Option<MakeTlsConnector>,
     cancel_state: Arc<CancelState>,
 }
 
@@ -1540,7 +1923,13 @@ impl QueryCancelHandle for PostgresCancelHandle {
         // Checked again under the marker: the statement read above may have
         // ended, and a later one must not be cancelled in its place.
         cancel_while_running(&self.active_query, &QueryHandle { id: query_id }, || {
-            send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
+            send_cancel(
+                &self.cancel_token,
+                self.cancel_tls.as_ref(),
+                self.route.as_ref(),
+                &self.cancel_state,
+                query_id,
+            )?;
             log::info!("[CANCEL] PostgreSQL cancel request sent");
             Ok(())
         })
@@ -1575,17 +1964,26 @@ fn running_query_id(active_query: &RwLock<Option<Uuid>>) -> Result<Option<Uuid>,
 /// cancel touched.
 fn send_cancel(
     cancel_token: &PgCancelToken,
+    tls: Option<&MakeTlsConnector>,
+    route: Option<&transport::StreamRoute>,
     state: &CancelState,
     query_id: Uuid,
 ) -> Result<(), DbError> {
     let send = state.begin_send(query_id);
-    let sent = cancel_token.cancel_query(NoTls);
+    let sent = match (route, tls) {
+        // A session made over a provided stream cancels over one too: the
+        // hop is the only way to the server, and no direct socket may open.
+        (Some(route), tls) => route.cancel(cancel_token, tls),
+        (None, Some(tls)) => cancel_token
+            .cancel_query(tls.clone())
+            .map_err(|e| DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())),
+        (None, None) => cancel_token
+            .cancel_query(NoTls)
+            .map_err(|e| DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())),
+    };
     state.finish_send(send, sent.is_ok());
 
-    sent.map_err(|e| {
-        log::error!("[CANCEL] Failed to cancel query: {}", e);
-        DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-    })
+    sent.inspect_err(|error| log::error!("[CANCEL] Failed to cancel query: {error}"))
 }
 
 impl PostgresConnection {
@@ -2062,6 +2460,26 @@ impl Connection for PostgresConnection {
             .unwrap_or(dbflux_core::WritePrivilege::Unknown)
     }
 
+    fn diagnose_tls(
+        &self,
+    ) -> Result<dbflux_core::DiagnosticProbe<dbflux_core::TlsObservation>, DbError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|error| DbError::QueryFailed(format!("Lock error: {}", error).into()))?;
+        crate::diagnostics::diagnose_tls(&mut client)
+    }
+
+    fn diagnose_privileges(
+        &self,
+    ) -> Result<dbflux_core::DiagnosticProbe<dbflux_core::PrivilegeObservation>, DbError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|error| DbError::QueryFailed(format!("Lock error: {}", error).into()))?;
+        crate::diagnostics::diagnose_privileges(&mut client)
+    }
+
     fn table_view_features(&self) -> dbflux_core::TableViewFeatures {
         dbflux_core::TableViewFeatures::COLUMN_PROFILE
             | dbflux_core::TableViewFeatures::COLUMN_PROJECTION
@@ -2321,14 +2739,22 @@ impl Connection for PostgresConnection {
         cancel_while_running(&self.active_query, query, || {
             log::info!("[CANCEL] Sending cancel request for query {}", query.id);
 
-            send_cancel(&self.cancel_token, &self.cancel_state, query.id)
+            send_cancel(
+                &self.cancel_token,
+                self.cancel_tls.as_ref(),
+                self.route.as_ref(),
+                &self.cancel_state,
+                query.id,
+            )
         })
     }
 
     fn cancel_handle(&self) -> Arc<dyn QueryCancelHandle> {
         Arc::new(PostgresCancelHandle {
             active_query: self.active_query.clone(),
+            route: self.route.clone(),
             cancel_token: self.cancel_token.clone(),
+            cancel_tls: self.cancel_tls.clone(),
             cancel_state: self.cancel_state.clone(),
         })
     }
@@ -2945,16 +3371,18 @@ impl Connection for PostgresConnection {
     }
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
-        let query = match &request.query {
-            Some(q) => q.clone(),
+        // A query of the caller's goes through the single-statement guard: the
+        // text is sent as one string, so a second statement after the first
+        // would run, EXPLAIN or not.
+        let sql = match &request.query {
+            Some(query) => crate::plan::explain_statement(query)?,
             None => format!(
-                "SELECT * FROM {} LIMIT 100",
+                "EXPLAIN (FORMAT JSON) SELECT * FROM {} LIMIT 100",
                 request.table.quoted_with(self.dialect())
             ),
         };
 
-        let sql = format!("EXPLAIN (FORMAT JSON) {}", query);
-        self.execute(&QueryRequest::new(sql))
+        self.execute(&QueryRequest::new(sql).with_read_only(request.read_only))
     }
 
     fn query_plan(
@@ -3231,91 +3659,96 @@ fn get_schemas(client: &mut Client) -> Result<Vec<DbSchemaInfo>, DbError> {
         phase_start.elapsed().as_secs_f64() * 1000.0
     );
 
-    let mut schemas = Vec::new();
+    // Two queries for the whole catalog instead of two per schema: each
+    // round trip counts over a tunnel, and a database with hundreds of
+    // schemas made connecting slow.
+    let phase_start = Instant::now();
+    let mut tables_by_schema = get_tables_by_schema(client)?;
+    let mut views_by_schema = get_views_by_schema(client)?;
 
-    for row in schema_rows {
-        let schema_name: String = row.get(0);
-        let schema_start = Instant::now();
-
-        let tables = get_tables_for_schema(client, &schema_name)?;
-        let views = get_views_for_schema(client, &schema_name)?;
-
-        log::debug!(
-            "[SCHEMA] Schema '{}': {} tables, {} views in {:.2}ms",
-            schema_name,
-            tables.len(),
-            views.len(),
-            schema_start.elapsed().as_secs_f64() * 1000.0
-        );
-
-        schemas.push(DbSchemaInfo {
-            name: schema_name,
-            tables,
-            views,
-            custom_types: None,
-        });
-    }
-
-    Ok(schemas)
-}
-
-fn get_tables_for_schema(client: &mut Client, schema: &str) -> Result<Vec<TableInfo>, DbError> {
-    let rows = client
-        .query(
-            r#"
-            SELECT table_name
-            FROM information_schema.tables
-            WHERE table_type = 'BASE TABLE'
-              AND table_schema = $1
-            ORDER BY table_name
-            "#,
-            &[&schema],
-        )
-        .map_err(|e| format_pg_query_error(&e))?;
-
-    let tables = rows
+    let schemas: Vec<DbSchemaInfo> = schema_rows
         .iter()
         .map(|row| {
-            let name: String = row.get(0);
-            TableInfo {
-                name,
-                schema: Some(schema.to_string()),
-                columns: None,
-                indexes: None,
-                foreign_keys: None,
-                constraints: None,
-                sample_fields: None,
-                presentation: dbflux_core::CollectionPresentation::DataGrid,
-                child_items: None,
-                storage_hints: None,
-                pseudo_columns: Box::default(),
+            let schema_name: String = row.get(0);
+            DbSchemaInfo {
+                tables: tables_by_schema.remove(&schema_name).unwrap_or_default(),
+                views: views_by_schema.remove(&schema_name).unwrap_or_default(),
+                name: schema_name,
+                custom_types: None,
             }
         })
         .collect();
 
-    Ok(tables)
+    log::debug!(
+        "[SCHEMA] Listed tables and views of {} schemas in {:.2}ms",
+        schemas.len(),
+        phase_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    Ok(schemas)
 }
 
-fn get_views_for_schema(client: &mut Client, schema: &str) -> Result<Vec<ViewInfo>, DbError> {
+/// The base tables of every user schema, grouped by schema and sorted by name.
+fn get_tables_by_schema(client: &mut Client) -> Result<HashMap<String, Vec<TableInfo>>, DbError> {
     let rows = client
         .query(
             r#"
-            SELECT table_name
-            FROM information_schema.views
-            WHERE table_schema = $1
-            ORDER BY table_name
+            SELECT table_schema, table_name
+            FROM information_schema.tables
+            WHERE table_type = 'BASE TABLE'
+              AND table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+            ORDER BY table_schema, table_name
             "#,
-            &[&schema],
+            &[],
         )
         .map_err(|e| format_pg_query_error(&e))?;
 
-    Ok(rows
-        .iter()
-        .map(|row| ViewInfo {
-            name: row.get(0),
-            schema: Some(schema.to_string()),
-        })
-        .collect())
+    let mut tables: HashMap<String, Vec<TableInfo>> = HashMap::new();
+    for row in &rows {
+        let schema: String = row.get(0);
+        let name: String = row.get(1);
+        tables.entry(schema.clone()).or_default().push(TableInfo {
+            name,
+            schema: Some(schema),
+            columns: None,
+            indexes: None,
+            foreign_keys: None,
+            constraints: None,
+            sample_fields: None,
+            presentation: dbflux_core::CollectionPresentation::DataGrid,
+            child_items: None,
+            storage_hints: None,
+            pseudo_columns: Box::default(),
+        });
+    }
+
+    Ok(tables)
+}
+
+/// The views of every user schema, grouped by schema and sorted by name.
+fn get_views_by_schema(client: &mut Client) -> Result<HashMap<String, Vec<ViewInfo>>, DbError> {
+    let rows = client
+        .query(
+            r#"
+            SELECT table_schema, table_name
+            FROM information_schema.views
+            WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+            ORDER BY table_schema, table_name
+            "#,
+            &[],
+        )
+        .map_err(|e| format_pg_query_error(&e))?;
+
+    let mut views: HashMap<String, Vec<ViewInfo>> = HashMap::new();
+    for row in &rows {
+        let schema: String = row.get(0);
+        views.entry(schema.clone()).or_default().push(ViewInfo {
+            name: row.get(1),
+            schema: Some(schema),
+        });
+    }
+
+    Ok(views)
 }
 
 #[allow(dead_code)]
@@ -3829,13 +4262,9 @@ fn value_to_pg_literal_typed(value: &Value, col_type: Option<&str>) -> String {
 fn pg_array_element_type(type_name: &str) -> Option<&'static str> {
     let normalized = type_name.trim().to_ascii_lowercase();
 
-    let elem = if let Some(stripped) = normalized.strip_prefix('_') {
-        stripped
-    } else if let Some(stripped) = normalized.strip_suffix("[]") {
-        stripped.trim()
-    } else {
-        return None;
-    };
+    let elem = normalized
+        .strip_prefix('_')
+        .or_else(|| normalized.strip_suffix("[]").map(str::trim))?;
 
     // Map driver-reported element names to a canonical PostgreSQL type name
     // suitable for use in an `::T[]` cast. Unknown element types fall back
@@ -7048,11 +7477,11 @@ mod tests {
         decode_numeric, decode_pgvector_halfvec, decode_pgvector_sparsevec, decode_pgvector_vector,
         decode_tsquery, decode_tsvector, decoded_to_value, format_pgvector_dense,
         format_pgvector_float4, format_pgvector_sparse, inject_password_into_pg_uri,
-        naive_timestamp_to_value, numeric_array_to_value, parse_pg_sslmode, parse_pg_uri_sslmode,
-        pg_date_to_value, pg_timestamp_to_value, pgvector_array_decode_to_value,
-        pgvector_array_values_to_value, plan_postgres_semantic_request, prokind_to_routine_kind,
-        text_search_array_values_to_value, undecodable_to_value, unsupported_type_names,
-        with_client_identity, with_keyword_sslmode, with_protocol_sslmode,
+        naive_timestamp_to_value, numeric_array_to_value, parse_pg_sslmode, pg_date_to_value,
+        pg_timestamp_to_value, pgvector_array_decode_to_value, pgvector_array_values_to_value,
+        plan_postgres_semantic_request, prokind_to_routine_kind, text_search_array_values_to_value,
+        undecodable_to_value, unsupported_type_names, uri_sslmode_value, with_client_identity,
+        with_keyword_sslmode, with_protocol_sslmode,
     };
     use super::{PgSystemInteger, PgTid, system_integer_value};
     use dbflux_core::{
@@ -8151,6 +8580,26 @@ mod tests {
     }
 
     #[test]
+    fn build_uri_preserves_rds_iam_without_copying_a_password() {
+        let driver = PostgresDriver::new();
+        let values = FormValues::from([
+            ("host".into(), "db.example".into()),
+            ("port".into(), "5433".into()),
+            ("database".into(), "app db".into()),
+            ("user".into(), "db reader".into()),
+            ("rds_iam".into(), "true".into()),
+        ]);
+        let uri = driver.build_uri(&values, "previous password").unwrap();
+        assert_eq!(
+            uri,
+            "postgresql://db%20reader@db.example:5433/app%20db?dbfluxAuth=rds-iam"
+        );
+        let fields = driver.parse_uri(&uri).unwrap();
+        assert_eq!(fields.get("rds_iam").map(String::as_str), Some("true"));
+        assert!(super::RdsIamEndpoint::parse_uri(&uri).is_ok());
+    }
+
+    #[test]
     fn parse_uri_handles_ipv6_hosts_encoded_databases_and_passwords() {
         let driver = PostgresDriver::new();
 
@@ -8310,7 +8759,8 @@ mod tests {
 
     #[test]
     fn keyword_conn_string_omits_password_key_when_password_is_none() {
-        let conn_string = build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb");
+        let conn_string =
+            build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb", None);
 
         assert_eq!(
             conn_string,
@@ -8321,7 +8771,7 @@ mod tests {
     #[test]
     fn keyword_conn_string_omits_password_key_when_password_is_empty() {
         let conn_string =
-            build_keyword_conn_string("127.0.0.1", 5432, "testuser", Some(""), "testdb");
+            build_keyword_conn_string("127.0.0.1", 5432, "testuser", Some(""), "testdb", None);
 
         assert!(!conn_string.contains("password="));
         assert!(conn_string.contains("dbname=testdb"));
@@ -8329,8 +8779,14 @@ mod tests {
 
     #[test]
     fn keyword_conn_string_includes_password_key_when_password_is_set() {
-        let conn_string =
-            build_keyword_conn_string("127.0.0.1", 5432, "testuser", Some("secret"), "testdb");
+        let conn_string = build_keyword_conn_string(
+            "127.0.0.1",
+            5432,
+            "testuser",
+            Some("secret"),
+            "testdb",
+            None,
+        );
 
         assert_eq!(
             conn_string,
@@ -8346,6 +8802,7 @@ mod tests {
             "testuser",
             Some("pa ss'wo\\rd"),
             "testdb",
+            None,
         );
 
         assert!(conn_string.contains("password='pa ss\\'wo\\\\rd'"));
@@ -8356,7 +8813,8 @@ mod tests {
         // Regression: an empty `password=` used to be emitted between `user=`
         // and `dbname=`, and libpq's parser consumed `dbname=testdb` as the
         // password value, leaving the database at its default (the user name).
-        let conn_string = build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb");
+        let conn_string =
+            build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb", None);
         let config = postgres::Config::from_str(&conn_string)
             .expect("keyword string without password should parse");
 
@@ -8373,6 +8831,7 @@ mod tests {
             "testuser",
             Some("pa ss'wo\\rd"),
             "testdb",
+            None,
         );
         let config = postgres::Config::from_str(&conn_string)
             .expect("keyword string with quoted password should parse");
@@ -8383,7 +8842,7 @@ mod tests {
 
     #[test]
     fn keyword_conn_string_quotes_empty_values_so_pairs_survive_parsing() {
-        let conn_string = build_keyword_conn_string("", 5432, "", Some("secret"), "testdb");
+        let conn_string = build_keyword_conn_string("", 5432, "", Some("secret"), "testdb", None);
         let config = postgres::Config::from_str(&conn_string)
             .expect("keyword string with empty host and user should parse");
 
@@ -8500,26 +8959,81 @@ mod tests {
     }
 
     #[test]
-    fn parse_pg_uri_sslmode_uses_reasonable_defaults() {
+    fn uri_sslmode_value_returns_the_single_declared_mode() {
         assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app"),
-            PgSslMode::Prefer
+            uri_sslmode_value("postgresql://localhost:5432/app").expect("no query declares none"),
+            None
         );
-        assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app?sslmode=disable"),
-            PgSslMode::Disable
+        for (uri, expected) in [
+            ("postgresql://h/db?sslmode=disable", "disable"),
+            ("postgresql://h/db?sslmode=require", "require"),
+            ("postgresql://h/db?sslmode=verify-full", "verify-full"),
+            ("postgresql://h/db?sslmode=verify-ca", "verify-ca"),
+        ] {
+            assert_eq!(
+                uri_sslmode_value(uri).expect("a single sslmode parses"),
+                Some(expected.to_string()),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn uri_sslmode_value_refuses_a_duplicated_parameter() {
+        let error = uri_sslmode_value("postgresql://h/db?sslmode=require&sslmode=verify-full")
+            .expect_err("a duplicated sslmode must refuse the connection");
+        assert!(
+            error.to_string().contains("more than once"),
+            "the refusal must name the duplicated parameter: {error}"
         );
-        assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app?sslmode=require"),
-            PgSslMode::Require
+    }
+
+    #[test]
+    fn uri_sslmode_value_decodes_the_parameter_name_before_comparing() {
+        // The postgres stack percent-decodes URI parameter names, so an
+        // encoded spelling of sslmode is the same parameter and a duplicate
+        // declaration — refusing it is what keeps a weaker mode from riding
+        // along a stronger one.
+        let error = uri_sslmode_value("postgresql://h/db?sslmode=verify-full&%73slmode=disable")
+            .expect_err("an encoded second sslmode is still a duplicate");
+        assert!(
+            error.to_string().contains("more than once"),
+            "the refusal must name the duplicated parameter: {error}"
         );
-        assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app?sslmode=verify-full"),
-            PgSslMode::VerifyFull
+
+        let error = uri_sslmode_value("postgresql://h/db?%73slmode=disable&%73slmode=require")
+            .expect_err("two encoded spellings decode to the same duplicate");
+        assert!(
+            error.to_string().contains("more than once"),
+            "the refusal must name the duplicated parameter: {error}"
         );
+
+        // A single encoded sslmode is the declared mode, the way the
+        // connection stack will read it.
         assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app?sslmode=verify-ca"),
-            PgSslMode::VerifyCa
+            uri_sslmode_value("postgresql://h/db?%73slmode=verify-full")
+                .expect("a single encoded sslmode parses"),
+            Some("verify-full".to_string())
+        );
+    }
+
+    #[test]
+    fn uri_sslmode_value_matches_names_the_way_libpq_does() {
+        // libpq parameter names are case-sensitive: SSLMode is not sslmode,
+        // so it is not a duplicate and the declared mode is unchanged. The
+        // connection stack refuses the unknown parameter on its own.
+        assert_eq!(
+            uri_sslmode_value("postgresql://h/db?sslmode=verify-full&SSLMode=disable")
+                .expect("a case-mixed name is not a second sslmode"),
+            Some("verify-full".to_string())
+        );
+
+        // A percent-encoded name of some other parameter is not sslmode
+        // either, and must not trip the duplicate check.
+        assert_eq!(
+            uri_sslmode_value("postgresql://h/db?sslmode=verify-full&%61pplication_name=dbflux")
+                .expect("a harmless encoded parameter parses"),
+            Some("verify-full".to_string())
         );
     }
 
@@ -8557,7 +9071,7 @@ mod tests {
             ("prefer", SslMode::Prefer),
         ] {
             let conn_string = with_keyword_sslmode(
-                &build_keyword_conn_string("db.example.com", 5432, "app", None, "app"),
+                &build_keyword_conn_string("db.example.com", 5432, "app", None, "app", None),
                 parse_pg_sslmode(form_value),
             );
             let config: postgres::Config = conn_string.parse().expect("conn string should parse");
@@ -8962,6 +9476,55 @@ mod tests {
         assert_eq!(
             statements,
             vec!["ALTER TABLE \"users\" ADD COLUMN \"nickname\" TEXT;"]
+        );
+    }
+
+    #[test]
+    fn postgres_codegen_generates_rename_column() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = PostgresCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "users",
+            schema_name: Some("public"),
+            from_column: "name",
+            to_column: "full_name",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("postgres should generate rename column sql");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE \"public\".\"users\" RENAME COLUMN \"name\" TO \"full_name\";"]
+        );
+        assert!(
+            generator
+                .capabilities()
+                .contains(dbflux_core::CodeGenCapabilities::RENAME_COLUMN)
+        );
+    }
+
+    #[test]
+    fn postgres_codegen_rename_column_quotes_hostile_identifiers() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = PostgresCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "us\"ers",
+            schema_name: None,
+            from_column: "a\"b",
+            to_column: "c d",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("postgres should quote identifiers");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE \"us\"\"ers\" RENAME COLUMN \"a\"\"b\" TO \"c d\";"]
         );
     }
 
@@ -9994,3 +10557,9 @@ mod notice_buffer_tests {
 
 #[cfg(test)]
 mod prefer_fallback_tests;
+
+#[cfg(test)]
+mod egress_tls_tests;
+
+#[cfg(test)]
+mod constraint_codegen_tests;

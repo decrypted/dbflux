@@ -33,6 +33,7 @@ use log::info;
 use rusqlite::{Connection, Transaction};
 
 use crate::error::StorageError;
+use crate::repositories::audit_chain;
 
 // ---------------------------------------------------------------------------
 // Migration trait and error types
@@ -198,6 +199,9 @@ impl MigrationRegistry {
         registry.register(mod_053_snp_snippets::MigrationImpl);
         registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
         registry.register(mod_055_general_settings_key_hints::MigrationImpl);
+        registry.register(mod_056_cfg_environments::MigrationImpl);
+        registry.register(mod_057_aud_audit_hash_chain::MigrationImpl);
+        registry.register(mod_058_cfg_linked_machines::MigrationImpl);
         registry.register(mod_058_general_settings_grid_header_click_sorts::MigrationImpl);
         registry
     }
@@ -226,13 +230,15 @@ impl MigrationRegistry {
     /// - A database error occurs while checking applied migrations
     /// - A migration's `run()` method returns an error
     pub(crate) fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
-        let mut remaining_migrations = {
-            let outer_tx =
-                conn.unchecked_transaction()
-                    .map_err(|source| MigrationError::Sqlite {
-                        path: conn_path(conn),
-                        source,
-                    })?;
+        if self.nothing_pending(conn)? {
+            return finish_audit_backfill(conn);
+        }
+
+        let remaining_migrations = {
+            let outer_tx = begin_immediate(conn).map_err(|source| MigrationError::Sqlite {
+                path: conn_path(conn),
+                source,
+            })?;
 
             self.ensure_sys_migrations(&outer_tx)?;
 
@@ -296,17 +302,44 @@ impl MigrationRegistry {
             pending
         };
 
-        for migration in remaining_migrations.drain(..) {
+        self.apply_remaining(conn, remaining_migrations)?;
+
+        finish_audit_backfill(conn)
+    }
+
+    /// Applies `remaining` one migration per write transaction. The list was
+    /// read before this connection held the lock, so each migration is looked
+    /// up again under its own lock: another process may have recorded it in
+    /// between, and running it twice fails on the unique name.
+    fn apply_remaining(
+        &self,
+        connection: &Connection,
+        remaining: Vec<&dyn Migration>,
+    ) -> Result<(), MigrationError> {
+        for migration in remaining {
             let name = migration.name();
 
-            info!("MigrationRegistry: applying migration '{}'", name);
+            let tx = begin_immediate(connection).map_err(|source| MigrationError::Sqlite {
+                path: conn_path(connection),
+                source,
+            })?;
 
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|source| MigrationError::Sqlite {
-                    path: conn_path(conn),
-                    source,
-                })?;
+            let applied =
+                self.get_applied_migrations(&tx)
+                    .map_err(|source| MigrationError::Sqlite {
+                        path: conn_path(connection),
+                        source,
+                    })?;
+
+            if applied.contains(name) {
+                info!(
+                    "MigrationRegistry: '{}' was applied by another process",
+                    name
+                );
+                continue;
+            }
+
+            info!("MigrationRegistry: applying migration '{}'", name);
 
             migration.run(&tx)?;
 
@@ -315,12 +348,12 @@ impl MigrationRegistry {
                 rusqlite::params![name],
             )
             .map_err(|source| MigrationError::Sqlite {
-                path: conn_path(conn),
+                path: conn_path(connection),
                 source,
             })?;
 
             tx.commit().map_err(|source| MigrationError::Sqlite {
-                path: conn_path(conn),
+                path: conn_path(connection),
                 source,
             })?;
 
@@ -328,6 +361,39 @@ impl MigrationRegistry {
         }
 
         Ok(())
+    }
+
+    /// Whether every registered migration is recorded, read without the write
+    /// lock: opening a current database must not wait on, or fail because of,
+    /// a writer that holds the lock. A migration that is pending is checked
+    /// again once `run_all` holds the lock.
+    fn nothing_pending(&self, connection: &Connection) -> Result<bool, MigrationError> {
+        let sqlite_error = |source| MigrationError::Sqlite {
+            path: conn_path(connection),
+            source,
+        };
+
+        let table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'sys_migrations')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+
+        if !table_exists {
+            return Ok(false);
+        }
+
+        let applied = self
+            .get_applied_migrations(connection)
+            .map_err(sqlite_error)?;
+
+        Ok(self
+            .migrations
+            .iter()
+            .all(|migration| applied.contains(migration.name())))
     }
 
     /// Returns a list of migrations that have not yet been applied.
@@ -381,6 +447,32 @@ impl MigrationRegistry {
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         Ok(names)
     }
+}
+
+/// Takes the write lock before the runner reads anything. A deferred
+/// transaction that read `sys_migrations` and then writes fails with
+/// `database is locked` when another process committed in between, because
+/// SQLite cannot upgrade a stale WAL snapshot; migrations that inspect the
+/// schema before altering it (057) need the lock held across both steps.
+fn begin_immediate(connection: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+}
+
+/// Chains the audit rows that predate the hash chain, a batch per write
+/// transaction, when migration 057 or an earlier run left that unfinished.
+fn finish_audit_backfill(connection: &Connection) -> Result<(), MigrationError> {
+    let failed = |details: String| MigrationError::Failed {
+        name: "057_aud_audit_hash_chain".to_string(),
+        details,
+    };
+
+    if !audit_chain::backfill_in_progress(connection).map_err(|error| failed(error.to_string()))? {
+        return Ok(());
+    }
+
+    info!("MigrationRegistry: chaining the audit rows that predate the hash chain");
+
+    audit_chain::finish_backfill(connection, None).map_err(|error| failed(error.to_string()))
 }
 
 impl Default for MigrationRegistry {
@@ -448,6 +540,9 @@ mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
 mod mod_054_general_settings_reduce_motion;
 mod mod_055_general_settings_key_hints;
+mod mod_056_cfg_environments;
+mod mod_057_aud_audit_hash_chain;
+mod mod_058_cfg_linked_machines;
 mod mod_058_general_settings_grid_header_click_sorts;
 
 // ---------------------------------------------------------------------------
@@ -512,7 +607,9 @@ fn conn_path(conn: &Connection) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     mod aud_schema_tests;
+    mod audit_hash_chain_migration_057;
     mod audit_settings_migration_014;
+    mod concurrent_pending_migrations;
     mod editor_row_limit_migration;
     mod general_settings_fonts_migration;
     mod general_settings_inspector_width_migration;
@@ -1131,6 +1228,92 @@ mod tests {
     }
 
     #[test]
+    fn test_056_existing_profiles_keep_environment_and_no_override() {
+        let temp_dir = temp_dir("056_cfg_environments");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("test.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let registry = MigrationRegistry::new();
+        registry.run_all(&conn).expect("create schema");
+        conn.execute_batch(
+            "ALTER TABLE cfg_connection_profiles DROP COLUMN custom_environment_id;
+             ALTER TABLE cfg_connection_profiles DROP COLUMN environment_rule_override;
+             DROP TABLE cfg_environments;
+             DELETE FROM sys_migrations WHERE name = '056_cfg_environments';
+             INSERT INTO cfg_connection_profiles (id, name, environment)
+                 VALUES ('legacy', 'Legacy', 'production');",
+        )
+        .expect("restore pre-056 schema with an existing profile");
+
+        registry.run_all(&conn).expect("upgrade schema");
+        let row: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT environment, custom_environment_id, environment_rule_override
+                 FROM cfg_connection_profiles WHERE id = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read the migrated profile");
+        assert_eq!(row, (Some("production".to_string()), None, None));
+
+        let rules: Vec<(String, String)> = conn
+            .prepare("SELECT id, rule FROM cfg_environments ORDER BY position")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rules,
+            [
+                ("development".to_string(), "none".to_string()),
+                ("staging".to_string(), "none".to_string()),
+                ("production".to_string(), "none".to_string()),
+            ]
+        );
+
+        registry.run_all(&conn).expect("rerun schema upgrade");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_056_rerun_keeps_user_edited_built_in_rule() {
+        let temp_dir = temp_dir("056_rerun_keeps_rule");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("test.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let registry = MigrationRegistry::new();
+        registry.run_all(&conn).expect("create schema");
+        conn.execute_batch(
+            "UPDATE cfg_environments SET rule = 'read_only' WHERE id = 'production';
+             DELETE FROM sys_migrations WHERE name = '056_cfg_environments';",
+        )
+        .expect("edit the production rule and forget the migration");
+
+        registry.run_all(&conn).expect("rerun schema upgrade");
+        let rule: String = conn
+            .query_row(
+                "SELECT rule FROM cfg_environments WHERE id = 'production'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the production rule");
+        assert_eq!(
+            rule, "read_only",
+            "a rerun must not reset a rule the user set"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
     fn test_migration_name_order_invariant() {
         let temp_dir = temp_dir("name_order");
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1199,6 +1382,9 @@ mod tests {
             "053_snp_snippets",
             "054_general_settings_reduce_motion",
             "055_general_settings_key_hints",
+            "056_cfg_environments",
+            "057_aud_audit_hash_chain",
+            "058_cfg_linked_machines",
             "058_general_settings_grid_header_click_sorts",
         ];
 

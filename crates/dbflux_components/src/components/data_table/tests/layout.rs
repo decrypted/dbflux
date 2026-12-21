@@ -1,4 +1,4 @@
-use gpui::{Modifiers, MouseButton, TestAppContext};
+use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
 
 use super::super::model::CellValue;
 use super::super::selection::CellCoord;
@@ -168,5 +168,61 @@ fn copy_follows_the_screen_and_a_reload_keeps_the_layout(cx: &mut TestAppContext
         shown,
         [0, 3, 1],
         "created_at, id, email; `name` stays hidden"
+    );
+}
+
+/// Only the columns in view are built, and the range that picks them counts
+/// places on screen: with a hidden and a moved column the ones drawn are the
+/// ones the user scrolled to, at the place their widths put them.
+#[gpui::test]
+fn scrolled_columns_are_picked_by_their_place_on_screen(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..30).map(|col| format!("c{col}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (state, visual) = render_table(
+        cx,
+        model(&names, 2, |row, col| {
+            CellValue::text(&format!("{row}-{col}"))
+        }),
+    );
+
+    visual.update(|_, cx| {
+        state.update(cx, |state, cx| {
+            for col in 0..30 {
+                state.set_column_width(col, 100.0, cx);
+            }
+            // On screen: c29, c0, c2, c3, ... c28.
+            state.hide_column(1, cx);
+            state.move_column(29, 0, cx);
+        });
+    });
+    visual.run_until_parked();
+    let first = visual
+        .debug_bounds("header-col-29")
+        .expect("the moved column leads");
+
+    visual.update(|_, cx| {
+        state.update(cx, |state, cx| {
+            state
+                .horizontal_scroll_handle()
+                .set_offset(point(px(-1000.0), px(0.0)));
+            state.sync_horizontal_offset(cx);
+        });
+    });
+    visual.run_until_parked();
+
+    assert!(
+        visual.debug_bounds("header-col-29").is_none(),
+        "the leading column scrolled out and is not built"
+    );
+    // With c1 hidden and c29 first, c10 starts 1000 px in.
+    let scrolled = visual
+        .debug_bounds("header-col-10")
+        .expect("the column scrolled to is drawn");
+    assert_eq!(scrolled.origin.x, first.origin.x);
+
+    let range = visual.update(|_, cx| state.read(cx).visible_column_range());
+    assert!(
+        range.is_some_and(|range| range.contains(&10) && range.end <= 29),
+        "the range stays within the 29 shown columns"
     );
 }

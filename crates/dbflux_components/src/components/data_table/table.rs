@@ -11,8 +11,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     Action, AnyElement, App, ClickEvent, Context, Entity, FontWeight, Hsla, InteractiveElement,
     IntoElement, Keystroke, ListSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled,
-    Window, canvas, div, px, uniform_list,
+    ParentElement, Pixels, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, px, uniform_list,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme, Sizable};
@@ -419,7 +419,7 @@ impl gpui::Render for DataTable {
 
                 if state.edit_buffer_mut().undo() {
                     // Validate selection after undo - indices may have shifted
-                    let visual_count = state.edit_buffer().compute_visual_order().len();
+                    let visual_count = state.edit_buffer().visual_row_count();
                     if let Some(active) = state.selection().active
                         && active.row >= visual_count
                     {
@@ -446,7 +446,7 @@ impl gpui::Render for DataTable {
 
                 if state.edit_buffer_mut().redo() {
                     // Validate selection after redo - indices may have shifted
-                    let visual_count = state.edit_buffer().compute_visual_order().len();
+                    let visual_count = state.edit_buffer().visual_row_count();
                     if let Some(active) = state.selection().active
                         && active.row >= visual_count
                     {
@@ -504,7 +504,7 @@ impl gpui::Render for DataTable {
         // sync runs one frame later and the table reads as jittery during
         // trackpad momentum.
         let state_for_wheel = self.state.clone();
-        let on_scroll_wheel = move |event: &ScrollWheelEvent, window: &mut Window, cx: &mut App| {
+        let on_scroll_handler = move |event: &ScrollEvent, window: &mut Window, cx: &mut App| {
             let delta_x = event.delta.pixel_delta(window.line_height()).x;
             if delta_x == px(0.0) {
                 return;
@@ -552,7 +552,7 @@ impl gpui::Render for DataTable {
                 .flex()
                 .flex_col()
                 .size_full()
-                .on_scroll_wheel(on_scroll_wheel)
+                .on_scroll(on_scroll_handler)
                 .child(header)
                 .when(row_count > 0, |this| this.child(body))
                 .when(row_count == 0 && col_count > 0, |this| {
@@ -763,9 +763,30 @@ impl DataTable {
         let pinned_count = state.pinned_shown_count();
         let reorderable = state.columns_reorderable();
 
-        let mut header_cells: Vec<AnyElement> = state
-            .visible_columns()
+        // Only the columns the body draws get a header cell: the pinned ones,
+        // and those of the others in view. One spacer stands in for the ones
+        // left of them, and the row's minimum width keeps the rest of the
+        // scroll extent. The range counts places on screen.
+        let screen_columns = state.visible_columns();
+        let drawn_columns = state
+            .visible_column_range()
+            .unwrap_or(pinned_count..screen_columns.len());
+        let leading_width: f32 = screen_columns
             .iter()
+            .take(drawn_columns.start)
+            .skip(pinned_count)
+            .map(|&col_ix| column_widths.get(col_ix).copied().unwrap_or(120.0))
+            .sum();
+
+        let mut header_cells: Vec<AnyElement> = screen_columns
+            .iter()
+            .take(pinned_count)
+            .chain(
+                screen_columns
+                    .iter()
+                    .skip(drawn_columns.start)
+                    .take(drawn_columns.len()),
+            )
             .filter_map(|&col_ix| model.columns.get(col_ix).map(|spec| (col_ix, spec)))
             .map(|(col_ix, col_spec)| {
                 let width = column_widths.get(col_ix).copied().unwrap_or(120.0);
@@ -956,7 +977,11 @@ impl DataTable {
                     .h_full()
                     .min_w(px(total_width))
                     .ml(-h_offset)
-                    .child(div().flex_shrink_0().w(ROW_NUMBER_WIDTH + px(pinned_width)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(ROW_NUMBER_WIDTH + px(pinned_width + leading_width)),
+                    )
                     .children(scrolled)
                     .when(pinned_count > 0, |row| {
                         row.child(pinned_strip(
@@ -1358,7 +1383,7 @@ impl DataTable {
                                     // The second press of a Ctrl+double-click
                                     // opens the editor on release; toggling
                                     // again would take the cell back out first.
-                                    if event.click_count >= 2 && event.modifiers.secondary() {
+                                    if event.click_count >= 2 && event.modifiers.secondary(cx) {
                                         return;
                                     }
                                     state.begin_drag_select(coord, event.modifiers, cx);
@@ -1392,6 +1417,7 @@ impl DataTable {
                             },
                         )
                     }),
+                    visible_columns: state.visible_column_range(),
                 };
                 // The inline editor the editing cell draws: a dropdown when
                 // the cell enumerates values, the text input otherwise.
@@ -1440,7 +1466,7 @@ impl DataTable {
         // into delta.y on this vertical-only list. The platform layer maps
         // shift+wheel to delta.x with delta.y == 0, and without this flag the
         // list would scroll vertically using that delta.x while the outer
-        // on_scroll_wheel handler also scrolls horizontally — both axes move
+        // on_scroll_handler also scrolls horizontally — both axes move
         // at once. With restrict_scroll_to_axis set, shift+wheel becomes a
         // pure horizontal scroll driven by the outer handler.
         list.style().restrict_scroll_to_axis = Some(true);
@@ -1769,7 +1795,7 @@ mod tests {
             let row_count = visual.update(|_, cx| state.read(cx).row_count());
             let first = element_center(visual, "header-col-0").expect("header 0 drawn");
             let second = element_center(visual, "header-col-1").expect("header 1 drawn");
-            let secondary = gpui::Modifiers::secondary_key();
+            let secondary = visual.update(|_, cx| gpui::Modifiers::secondary_key(cx));
 
             visual.simulate_click(first, gpui::Modifiers::default());
             visual.simulate_click(second, secondary);
@@ -2019,7 +2045,7 @@ mod tests {
                 y(row),
             )
         };
-        let secondary = gpui::Modifiers::secondary_key();
+        let secondary = visual.update(|_, cx| gpui::Modifiers::secondary_key(cx));
 
         visual.simulate_click(gutter(1), gpui::Modifiers::default());
         visual.simulate_click(gutter(3), secondary);
@@ -2264,7 +2290,7 @@ mod tests {
         use super::super::selection::CellCoord;
 
         let mut fx = DragFixture::new(cx);
-        let secondary = gpui::Modifiers::secondary_key();
+        let secondary = fx.visual.update(|_, cx| gpui::Modifiers::secondary_key(cx));
         let (a, b, other) = (fx.cell(0, 0), fx.cell(5, 1), fx.cell(2, 1));
         fx.visual.simulate_click(a, gpui::Modifiers::default());
         fx.visual.simulate_click(b, secondary);
@@ -2302,7 +2328,7 @@ mod tests {
         let state = fx.state.clone();
         fx.visual
             .update(|_, cx| state.update(cx, |s, _| s.set_pk_columns(vec![0])));
-        let secondary = gpui::Modifiers::secondary_key();
+        let secondary = fx.visual.update(|_, cx| gpui::Modifiers::secondary_key(cx));
 
         let double_click = |fx: &mut DragFixture, at: gpui::Point<Pixels>| {
             for click_count in 1..=2 {

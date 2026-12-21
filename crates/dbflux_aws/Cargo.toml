@@ -15,9 +15,15 @@ path = "src/lib.rs"
 [lints]
 workspace = true
 
+[features]
+rds-iam = ["dep:aws-sdk-rds", "dep:urlencoding"]
+
 [dependencies]
+urlencoding = { workspace = true, optional = true }
+aws-sdk-rds = { version = "1", default-features = false, optional = true }
 dbflux_core = { path = "../dbflux_core" }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-credential-types = "1"
 aws-runtime = "1"
 aws-sdk-sso = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-ssooidc = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -40,4 +46,3 @@ futures-lite = "2"
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
 tempfile = "3"
-filetime = "0.2"

@@ -260,6 +260,7 @@ impl ConnectionManagerWindow {
         let focus = self.form_focus;
         let test_focused = show_focus && focus == FormFocus::TestConnection;
         let save_focused = show_focus && focus == FormFocus::Save;
+        let diagnose_focused = show_focus && focus == FormFocus::Diagnose;
 
         let tab_bar = self.render_tab_bar(cx).into_any_element();
 
@@ -269,6 +270,7 @@ impl ConnectionManagerWindow {
             ActiveTab::Access => self.render_main_tab(cx),
             ActiveTab::Settings => self.render_settings_tab(cx),
             ActiveTab::Mcp => self.render_mcp_tab(cx),
+            ActiveTab::Diagnostics => self.render_diagnostics_tab(cx),
         };
 
         let test_banner = self.render_test_banner(cx);
@@ -344,6 +346,19 @@ impl ConnectionManagerWindow {
                         .disabled(self.test_status == TestStatus::Testing)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.test_connection(window, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            "conn-diagnose",
+                            dbflux_i18n::t!("connection_diagnostics.action.diagnose"),
+                        )
+                        .secondary()
+                        .icon(AppIcon::Activity)
+                        .focused(diagnose_focused)
+                        .disabled(self.diagnostics.is_running())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_diagnostics(window, cx);
                         })),
                     )
                     .child(div().flex_1())
@@ -825,7 +840,7 @@ impl ConnectionManagerWindow {
                                 if field_id == "ssh_enabled" {
                                     this.access.ssh_enabled = *checked;
                                 } else {
-                                    this.form.checkbox_states.insert(field_id.clone(), *checked);
+                                    this.set_driver_checkbox(&field_id, *checked, window, cx);
                                 }
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
@@ -994,27 +1009,7 @@ impl ConnectionManagerWindow {
                 let use_uri = selected.as_ref() == "uri";
 
                 entity.update(cx, |this, cx| {
-                    let current = this
-                        .form
-                        .checkbox_states
-                        .get("use_uri")
-                        .copied()
-                        .unwrap_or(false);
-
-                    if current == use_uri {
-                        return;
-                    }
-
-                    this.form
-                        .checkbox_states
-                        .insert("use_uri".to_string(), use_uri);
-
-                    if use_uri {
-                        this.sync_fields_to_uri(window, cx);
-                    } else {
-                        this.sync_uri_to_fields(window, cx);
-                    }
-
+                    this.set_uri_mode(use_uri, window, cx);
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 });

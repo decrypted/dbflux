@@ -978,34 +978,6 @@ fn aws_edit_capabilities() -> AuthEditCapabilities {
     }
 }
 
-fn aws_profile_name_fallback_allowed(profile: &AuthProfile) -> bool {
-    matches!(
-        profile.provider_id.as_str(),
-        "aws-sso" | "aws-shared-credentials"
-    )
-}
-
-fn effective_aws_profile_name(profile: &AuthProfile) -> Option<&str> {
-    if let Some(profile_name) = profile
-        .fields
-        .get("profile_name")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Some(profile_name);
-    }
-
-    if aws_profile_name_fallback_allowed(profile) {
-        let fallback = profile.name.trim();
-        if !fallback.is_empty() {
-            return Some(fallback);
-        }
-    }
-
-    None
-}
-
 const FALLBACK_REGION: &str = "us-east-1";
 
 fn configured_region(profile: &AuthProfile) -> Option<&str> {
@@ -1016,11 +988,27 @@ fn configured_region(profile: &AuthProfile) -> Option<&str> {
         .filter(|region| !region.is_empty())
 }
 
+/// AWS SSO and shared credentials profiles historically use their name as the SDK
+/// profile when the optional profile_name field is empty.
+pub fn aws_profile_name(profile: &AuthProfile) -> Option<&str> {
+    profile
+        .fields
+        .get("profile_name")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let name = profile.name.trim();
+            (matches!(
+                profile.provider_id.as_str(),
+                "aws-sso" | "aws-shared-credentials"
+            ) && !name.is_empty())
+            .then_some(name)
+        })
+}
+
 fn profile_name_and_region(profile: &AuthProfile) -> (Option<&str>, Option<&str>) {
-    (
-        effective_aws_profile_name(profile),
-        configured_region(profile),
-    )
+    (aws_profile_name(profile), configured_region(profile))
 }
 
 fn region_provider(
@@ -1043,6 +1031,33 @@ fn sdk_region_provider(
     }
 
     region_provider(configured, default_chain.build())
+}
+
+/// Resolve the selected SDK profile anew for each database authentication handshake.
+pub fn named_profile_credentials(
+    name: &str,
+    region: Option<&str>,
+) -> aws_sdk_sts::config::SharedCredentialsProvider {
+    use aws_config::{profile::ProfileFileCredentialsProvider, provider_config::ProviderConfig};
+    use aws_credential_types::{
+        credential_fn::provide_credentials_fn, provider::SharedCredentialsProvider,
+    };
+
+    let name = name.to_owned();
+    let region = region.map(str::to_owned);
+    SharedCredentialsProvider::new(provide_credentials_fn(move || {
+        let regions = sdk_region_provider(region.as_deref(), Some(&name));
+        let name = name.clone();
+        async move {
+            // A named profile must not be shadowed by credentials exported for another account.
+            ProfileFileCredentialsProvider::builder()
+                .configure(&ProviderConfig::without_region().with_region(regions.region().await))
+                .profile_name(name)
+                .build()
+                .provide_credentials()
+                .await
+        }
+    }))
 }
 
 fn build_aws_value_providers_blocking(
@@ -1156,7 +1171,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
     }
 
     async fn validate_session(&self, profile: &AuthProfile) -> Result<AuthSessionState, DbError> {
-        let profile_name = effective_aws_profile_name(profile).unwrap_or("");
+        let profile_name = aws_profile_name(profile).unwrap_or("");
         let sso_start_url = profile
             .fields
             .get("sso_start_url")
@@ -1184,7 +1199,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         profile: &AuthProfile,
         url_callback: UrlCallback,
     ) -> Result<AuthSession, DbError> {
-        let profile_name = effective_aws_profile_name(profile)
+        let profile_name = aws_profile_name(profile)
             .map(ToOwned::to_owned)
             .unwrap_or_default();
         let raw_sso_start_url = profile
@@ -1474,9 +1489,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         profile: &AuthProfile,
         request: FetchOptionsRequest,
     ) -> Result<FetchOptionsResponse, FetchOptionsError> {
-        let profile_name = effective_aws_profile_name(profile)
-            .unwrap_or("")
-            .to_string();
+        let profile_name = aws_profile_name(profile).unwrap_or("").to_string();
         let region = profile
             .fields
             .get("region")
@@ -2267,7 +2280,7 @@ fn sso_cache_state_from_contents(
 /// is safe to call from async contexts without an active Tokio reactor
 /// (e.g. the GPUI background executor).
 async fn resolve_aws_credentials(profile: &AuthProfile) -> Result<ResolvedCredentials, DbError> {
-    let profile_name = effective_aws_profile_name(profile).map(ToOwned::to_owned);
+    let profile_name = aws_profile_name(profile).map(ToOwned::to_owned);
     let region = configured_region(profile).map(ToOwned::to_owned);
 
     log::debug!(

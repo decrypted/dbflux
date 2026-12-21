@@ -27,7 +27,7 @@ Abre el Connection Manager para crear o editar conexiones:
 El Connection Manager muestra un selector de drivers. Los drivers disponibles
 dependen de los features con los que se compiló el binario; el build estándar
 incluye SQLite, PostgreSQL, MySQL/MariaDB, Microsoft SQL Server, Amazon
-Redshift, ClickHouse, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch
+Redshift, ClickHouse, Trino, Presto, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch
 Logs, Amazon S3 y AWS Secrets. El selector agrupa los drivers por categoría:
 Relacional, Documentos, Clave-valor, Series temporales y logs, Almacenamiento de
 objetos, y Almacenes de secretos.
@@ -55,6 +55,13 @@ MCP toma cualquiera de los dos cambios en su siguiente llamada. El editor clasif
 su texto, así que una función con efectos secundarios llamada desde un `SELECT`, como
 `setval` de PostgreSQL, se sigue ejecutando: las credenciales de solo lectura en la
 base de datos siguen siendo el límite más fuerte.
+
+La pestaña Main también tiene un selector **Entorno** (Desarrollo, Staging,
+Producción, **Ninguno** o un entorno personalizado) y una fila **Regla de
+seguridad** que por defecto muestra **Usar la regla del entorno**. La regla del
+entorno decide qué hace DBFlux antes de ejecutar una sentencia que cambia datos, y
+una regla de la conexión solo puede hacerla más estricta. Ver
+[Entornos y reglas de seguridad](ENVIRONMENTS.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/connections/driver-picker-dark.webp">
@@ -109,6 +116,8 @@ conexión conserva un ícono de error rojo. Pasa el puntero sobre el ícono para
 leer el error. Elige **Reintentar** en el menú contextual de la fila, o presiona `Enter`
 sobre la fila, para volver a conectar. La marca se borra cuando empieza un nuevo
 intento, cuando la conexión tiene éxito o cuando editas la conexión.
+
+Para saber qué paso falló y por qué, ejecuta **Diagnosticar** desde el menú contextual de la fila (**Diagnosticar…**) o desde el toast del error. Consulta [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md).
 
 ## Desconectar con una consulta en ejecución
 
@@ -184,6 +193,32 @@ siguen verificando contra el almacén propio de DBFlux en su directorio de
 datos, no contra tu `~/.ssh/known_hosts`, así que un host al que llevas años
 llegando desde una terminal igual te pide confirmar su clave la primera vez.
 
+### Claves de host registradas
+
+Un túnel solo se conecta a un host cuya clave DBFlux haya fijado. **Settings →
+Túneles SSH → Claves de host registradas** lista todas las claves en las que
+este equipo confía, ordenadas por host y luego por puerto, con el total en la
+cabecera (`· 1.284`).
+
+- **Búsqueda** — el campo sobre la lista conserva las claves cuyo `host:puerto`
+  o huella SHA256 contiene lo que escribes, sin distinguir mayúsculas; escribir
+  `bastion.example.com:22` coincide con ese host y puerto tal cual. Mientras una
+  consulta filtra, la cabecera dice `· 3 de 1.284`. **Esc** o **Quitar filtro**
+  la vacía.
+- **Listas largas** — la lista tiene su propia área de desplazamiento que crece
+  con la ventana y dibuja solo las filas visibles, así que miles de claves van
+  tan rápido como unas pocas.
+- **Teclado** — **↑ ↓** mueven, **PgUp PgDn** saltan una página, **Enter**
+  elimina la clave bajo el cursor y **↓** en el campo de búsqueda entra en la
+  lista.
+- **Desde una advertencia de clave cambiada** — **Open Settings** en el aviso de
+  clave cambiada del Connection Manager abre esta lista ya filtrada por ese host
+  y puerto. Al eliminar su clave se quita el filtro, ves de nuevo la lista
+  completa y puedes probar el túnel para comparar la nueva huella.
+
+Eliminar una clave hace que la próxima conexión a ese host lo rechace hasta que
+vuelvas a confiar en él.
+
 ### Dónde viven los secretos SSH
 
 Las passphrases y contraseñas se guardan en el **keyring del sistema
@@ -234,6 +269,28 @@ aquí; ver [RPC Services](RPC_SERVICES_CONFIG.md).
 > como **de solo lectura** — puedes seleccionarlos pero no editarlos aquí; edita
 > los archivos de AWS directamente.
 
+### PostgreSQL en Amazon RDS con IAM
+
+En una compilación con PostgreSQL y AWS, activa **AWS RDS IAM** en **Main → Authentication**. Introduce el endpoint real de RDS, el puerto, la base de datos y el usuario de PostgreSQL habilitado para IAM. Deja la contraseña vacía. En **Access**, selecciona el perfil de AWS SSO o de credenciales compartidas para firmar el token. En una conexión directa sin perfil, el SDK de AWS usa su cadena predeterminada de credenciales.
+
+Para un endpoint privado, selecciona **AWS SSM** en **Access** y usa el puerto de la base de datos como puerto remoto. El perfil de acceso SSM abre el túnel y firma el token, salvo que selecciones otro perfil para la base de datos o indiques `awsProfile` en la URI. DBFlux conecta al puerto local del túnel y usa el endpoint real para firmar el token y verificar el nombre de host TLS. IAM siempre verifica TLS. Selecciona **verify-full** para especificar el archivo de CA de RDS si lo necesitas. El SDK genera un token para cada conexión nueva. El túnel SSM sigue requiriendo la CLI de AWS y el complemento Session Manager.
+
+En modo URI puedes usar el siguiente ejemplo. Omite `awsProfile` si seleccionas un perfil de autenticación de DBFlux. El parámetro opcional `awsRegion` indica la región de la base de datos. Si se omite, DBFlux busca la región en el nombre de host estándar de RDS, después en el perfil de autenticación seleccionado y, por último, en la cadena de regiones del SDK de AWS.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
+### MongoDB Atlas con AWS IAM
+
+En una compilación compatible con MongoDB y AWS, selecciona **Connection URI** y acceso **Direct**. En **Access**, elige un perfil de AWS SSO o de credenciales compartidas, o deja el perfil vacío para usar la cadena de credenciales predeterminada del SDK de AWS. Deja vacíos el usuario y la contraseña. El controlador obtiene credenciales vigentes cada vez que se autentica.
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+Las conexiones SRV usan TLS verificado de forma predeterminada. Para una lista de servidores `mongodb://`, incluye `tls=true`. Mantén el modo URI para conservar el mecanismo de autenticación y la preferencia de lectura. MongoDB IAM no admite acceso mediante SSH, proxy ni SSM.
+
 ### Crear un perfil AWS SSO
 
 El formulario está guiado por el provider. Para AWS SSO rellenas:
@@ -270,7 +327,7 @@ DBFlux abre un modal de login:
 
 ### Seleccionar un Auth Profile por conexión
 
-- **Modo Direct** — el Auth Profile es *opcional*. Se usa solo para resolver
+- **Modo Direct** — el Auth Profile es *opcional*. Se usa para autenticarse en MongoDB Atlas, firmar tokens de RDS IAM o resolver
   fuentes de valores Secret/Parameter/Auth (siguiente sección).
 - **Modo SSM** — el Auth Profile es **obligatorio**.
 - Si algún campo usa una fuente de valores Secret/Parameter cuyo provider es un
@@ -510,9 +567,7 @@ interruptor **Use URI** en la pestaña Main alterna entre ambos.
   campos.
 - Una contraseña embebida en una URI se extrae y se guarda por separado (en el
   keyring al guardarla), no se conserva en el texto de la URI.
-- Al conectar a través de un túnel SSH/proxy/SSM, DBFlux siempre usa la
-  configuración basada en campos (reescrita a `127.0.0.1:<local port>`), incluso
-  si escribiste una URI.
+- En conexiones por túnel SSH, proxy o SSM, DBFlux usa los campos con el destino local del túnel. Con RDS IAM por SSM conserva el endpoint original de la URI o los campos para firmar el token y verificar TLS, y usa el puerto local solo para abrir el socket.
 
 ---
 
@@ -542,6 +597,8 @@ interruptor **Use URI** en la pestaña Main alterna entre ambos.
 
 - [Primeros pasos](GETTING_STARTED.md) — el flujo básico de conectar/consultar/resultados.
 - [Settings & Hooks](SETTINGS.md) — gestión de perfiles SSH/proxy/auth y hooks.
+- [Entornos y reglas de seguridad](ENVIRONMENTS.md) — entornos, etiquetas y las reglas que controlan los cambios.
 - [Datos y privacidad](PRIVACY.md#tus-datos-en-este-equipo) — dónde se almacenan las
   credenciales y los datos.
+- [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md) — un informe paso a paso de por qué falla una conexión.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — drivers externos y auth providers.

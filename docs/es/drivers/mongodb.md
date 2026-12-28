@@ -21,6 +21,7 @@ Driver de documentos MongoDB para DBFlux.
   registros SRV se parsean para el descubrimiento de replica-set).
 - Múltiples databases lógicas (`MULTIPLE_DATABASES`) con browsing de collections
   y conteo de documentos.
+- Las conexiones directas a MongoDB Atlas admiten `MONGODB-AWS` en modo URI con TLS verificado y un perfil de AWS SSO o de credenciales compartidas, o la cadena de credenciales predeterminada del SDK de AWS.
 - Autenticación (`AUTHENTICATION`) y TLS/SSL con tres modos (`off`, `on`,
   `verify`), soportando un certificado raíz y un certificado de cliente
   opcional.
@@ -30,7 +31,12 @@ Driver de documentos MongoDB para DBFlux.
   y `db.method(...)`, con un fallback de documento JSON para
   retrocompatibilidad. Métodos soportados: `find`, `findOne`, `aggregate`,
   `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`,
-  `updateMany`, `deleteOne`, `deleteMany`. Los errores de parseo llevan
+  `updateMany`, `deleteOne`, `deleteMany`. `updateOne` y `updateMany` aceptan
+  un documento de actualización o un pipeline de agregación con etapas de
+  actualización (MongoDB 4.2+), tanto en una sentencia suelta como en scripts,
+  así que un campo se puede actualizar a partir de su propio valor
+  (`[{ $set: { name: { $trim: { input: "$name" } } } }]`);
+  un pipeline vacío se rechaza antes de llegar al servidor. Allí donde un filtro o documento llega al driver como JSON (sentencias de shell, scripts, campos de consulta, herramientas de documentos de MCP), una cadena de 24 dígitos hexadecimales se lee como `ObjectId` solo como valor de `_id` (incluidas rutas como `author._id` y operadores como `$in` dentro de ellas); en cualquier otro lugar sigue siendo una cadena. `{ "$oid": "…" }` escribe un `ObjectId` de forma explícita en todas partes, y `ObjectId("…")` también en sentencias de shell y scripts. Los errores de parseo llevan
   posiciones de byte-offset para los diagnósticos del editor.
 - Pipelines de agregación (`AGGREGATION`); las capacidades de query anuncian
   order-by, group-by, having, limit y offset.
@@ -103,6 +109,7 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 
 ## Limitaciones
 
+- Una conexión importada cuya URI (o host) pide el inicio de sesión `MONGODB-AWS`, `MONGODB-OIDC` o `GSSAPI` solo lo conserva si lo permites en la vista previa de la importación.
 - `execute()` aplica `QueryRequest::limit` (`REQUEST_ROW_LIMIT`) a Find, Aggregate y los listados de colecciones. Find y Aggregate dejan de leer el cursor un documento después del presupuesto; los listados de colecciones se recortan después de leerse, y los resultados de un script después de ejecutarlo. Un script comparte un único presupuesto entre sus sentencias, y el `.limit(n)` propio de una query sigue aplicándose. Las escrituras, los conteos y los comandos ignoran el límite. Un tiempo de espera de sentencia, y un límite de filas en queries de métricas o inspectores de instancia, se siguen rechazando antes de ejecutarse.
 
 - SQL no está soportado; las queries deben usar sintaxis estilo shell de MongoDB
@@ -123,6 +130,7 @@ Expone snapshots tabulares del estado del servidor en ejecución:
   sin batch, sin update masivo y sin delete masivo a nivel de capacidad
   (`supports_batch`, `supports_bulk_update`, `supports_bulk_delete` son todos
   `false`), aunque el generador pueda emitir texto `updateMany`/`deleteMany`.
+- Un servidor headless en modo de egress estricto no sirve MongoDB. En [modo relajado](../../HEADLESS_SERVER.md#egress-mode) sí; un perfil con URI detrás de un túnel SSH o un proxy se sigue rechazando, y un perfil de host y puerto detrás de uno usa un puerto local al que puede llegar cualquier usuario local del servidor.
 - La cobertura del parser está intencionalmente acotada al conjunto de métodos
   soportado arriba, no al lenguaje completo del shell interactivo; `distinct` no
   se expone como capacidad de query (`supports_distinct: false`).
@@ -160,6 +168,6 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 - Los enteros escritos desde el grid se guardan como `Int32` si caben y como `Int64` si no, sin importar el ancho que tenía el campo.
 - El parser de shell del editor no lee constructores como `NumberDecimal(...)` o `ISODate(...)` dentro de argumentos JSON; las escrituras con tipo pasan por la edición de campos del grid.
 - La comprobación de cambios en el servidor compara una lectura nueva del documento con la copia de la página justo antes de escribir; un cambio que llegue entre esa lectura y la escritura no se detecta.
-- Un valor de texto de 24 dígitos hexadecimales en los campos de consulta se ejecuta como `ObjectId`, así que una cadena así no se puede buscar como texto desde los campos ni desde el constructor visual.
+- En el constructor visual, una condición de texto rechaza un valor de 24 dígitos hexadecimales y una condición ObjectId lo envía como `ObjectId`. Una cadena así no se puede buscar como texto desde el constructor. En los campos de consulta es un `ObjectId` solo como valor de `_id`; en otro lugar escribe `{"$oid": "…"}`.
 - Los valores decimales en las condiciones del constructor se comparan como double, así que no coinciden con campos `Decimal128`.
 - `{"$date": ...}` solo acepta una cadena RFC 3339; las formas numérica y `{"$numberLong": ...}` del JSON extendido no se decodifican.

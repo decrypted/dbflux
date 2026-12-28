@@ -18,6 +18,7 @@ use dbflux_policy::{
     ConnectionPolicyAssignment, ExecutionClassification, PolicyBindingScope, PolicyEngine,
     ToolPolicy, TrustedClient, TrustedClientRegistry,
 };
+use std::sync::Arc;
 
 const ACTOR: &str = "agent-a";
 const CONNECTION: &str = "conn-a";
@@ -42,7 +43,7 @@ fn audit_service_for_test(file_name: &str) -> AuditService {
 fn runtime_for_test(file_name: &str) -> McpRuntime {
     McpRuntime::new(
         audit_service_for_test(file_name),
-        Box::new(InMemoryPendingExecutionStore::default()),
+        Arc::new(InMemoryPendingExecutionStore::default()),
     )
 }
 
@@ -90,6 +91,8 @@ fn request(tool_id: &str, classification: ExecutionClassification) -> Authorizat
         classification,
         mcp_enabled_for_connection: true,
         read_only_connection: false,
+        environment_decision: dbflux_core::EnvironmentDecision::Allow,
+        environment: None,
         correlation_id: None,
     }
 }

@@ -10,6 +10,7 @@ use dbflux_core::{
     DriverFormDef, DriverKey, DriverMetadata, FormValues, GeneralSettings, GlobalOverrides,
 };
 use dbflux_ui_base::AppStateEntity;
+use dbflux_ui_base::driver_settings_writer::driver_settings_as_saved;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
 use gpui::prelude::*;
 use gpui::*;
@@ -87,6 +88,10 @@ pub(super) struct DriversSection {
 impl EventEmitter<SectionFocusEvent> for DriversSection {}
 
 impl DriversSection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -211,14 +216,12 @@ impl DriversSection {
             },
         );
 
-        let (drv_overrides, drv_settings, gen_settings) = {
-            let state = app_state.read(cx);
-            (
-                state.driver_overrides().clone(),
-                state.driver_settings().clone(),
-                state.general_settings().clone(),
-            )
-        };
+        // A save that is still being written has not reached `AppState`, so
+        // the maps start from the saved request, not from what `AppState`
+        // lags with.
+        let saved = driver_settings_as_saved(&app_state, cx);
+        let (drv_overrides, drv_settings) = (saved.overrides, saved.settings);
+        let gen_settings = app_state.read(cx).general_settings().clone();
 
         let mut section = Self {
             app_state,
@@ -338,6 +341,10 @@ impl SettingsSection for DriversSection {
         SettingsSectionId::Drivers
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn handle_key_event(
         &mut self,
         event: &KeyDownEvent,

@@ -447,6 +447,10 @@ impl Button {
 }
 
 impl RenderOnce for Button {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| ButtonState {
             focus_handle: cx.focus_handle(),
@@ -748,7 +752,8 @@ mod tests {
 
     #[test]
     fn only_unmodified_enter_and_space_activate() {
-        let parse = |source: &str| gpui::Keystroke::parse(source).expect("valid keystroke");
+        let parse =
+            |source: &str| crate::key_hints::parse_keystroke(source).expect("valid keystroke");
 
         assert!(is_activation_key(&parse("enter")));
         assert!(is_activation_key(&parse("space")));
@@ -830,7 +835,7 @@ mod tests {
     /// Presses and releases a key; `simulate_keystrokes` only sends the key
     /// down, and GPUI turns the release of Enter or Space into the click.
     fn press(window: &mut gpui::VisualTestContext, key: &str) {
-        let keystroke = gpui::Keystroke::parse(key).expect("valid keystroke");
+        let keystroke = crate::key_hints::parse_keystroke(key).expect("valid keystroke");
 
         window.simulate_event(KeyDownEvent {
             keystroke: keystroke.clone(),

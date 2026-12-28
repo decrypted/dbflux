@@ -379,6 +379,17 @@ donde se cambian como cualquier otro atajo. Al grabar teclas que empiezan por
 la tecla líder se guarda la propia líder, mostrada como `Leader`, así que el
 atajo sigue a la tecla líder cuando esta cambia.
 
+**Pistas de teclas.** Un momento después de pulsar la tecla líder (200 ms por
+defecto), una pista lista las teclas que pueden seguir y el comando que ejecuta
+cada una, leídas del mapa de teclas vigente, así que los atajos que cambiaste
+aparecen tal como los dejaste. Mientras la pista está abierta, la espera de un
+segundo queda en pausa, así que permanece hasta que pulses la siguiente tecla;
+cualquier tecla que no continúe la secuencia la cierra. Desactívala, elige su
+estilo (Isla, Barra o Esquina), su retardo y su orden, o muéstrala para
+cualquier secuencia pendiente (como `d d` en la cuadrícula de resultados) en
+**Settings → Keybindings → Key hints**. Consulta
+[Configuración](SETTINGS.md#keybindings).
+
 **Editores de solo lectura** (definiciones de rutinas): aceptan los
 movimientos, `yy` y `y` con movimiento; `x`, `r`, `R`, `o`, `O`, `p`, `P`, `Ctrl+Shift+V`, `dd`, `cc`, `c` / `d` con movimiento, `c` en Visual y `u`
 no hacen nada. Borrar tampoco modifica el portapapeles.
@@ -525,7 +536,27 @@ Aplicar sigue pidiendo la misma confirmación que el botón.
 | `Alt` + `h` / `j` / `k` / `l` (o flechas)   | Mover la tabla seleccionada                                 |
 | `r` / `s` / `c`                             | Diseño De izquierda a derecha / Copo de nieve / Compacto    |
 | `m`                                         | Abrir menú contextual: acercar / alejar, restablecer la vista al 100%, ajustar a la vista, disposición, reorganizar las tablas, copiar como DBML o SQL, mostrar tipos de columna, mostrar índices y, con una tabla seleccionada, inspeccionar y enfocar |
+| `/`                                         | Buscar una tabla por nombre: escribe para filtrar, `Up` / `Down` para elegir, `Enter` la selecciona, la centra y acerca la vista si está alejada, `Escape` cancela |
 | `Escape`                                    | Quitar la selección                                         |
+
+En el modo de edición (consulta [Modo de edición](SCHEMA_BROWSER.md#modo-de-edición-el-diseñador-de-esquemas)) el diagrama también acepta estas teclas. Cada una explica el motivo cuando la conexión no puede hacerlo.
+
+| Teclas | Acción |
+|--------|--------|
+| `e` | Cambiar entre Ver y Editar |
+| `n` / `a` | Agregar una tabla / agregar una columna a la tabla seleccionada |
+| `f` | Crear una clave foránea: elige la columna de origen y luego la de destino |
+| `Ctrl+z` | Deshacer el último cambio |
+| `Shift+d` | Descartar todos los cambios pendientes (pregunta antes) |
+| `Ctrl+Enter` | Abrir Revisar cambios; con la revisión abierta, aplicarlos |
+| `g` | En la revisión, agrupar por tabla o por orden de aplicación |
+| `j` / `k` (revisión abierta) | Moverse entre las filas de la revisión |
+| `Enter` (fila de la revisión) | Ir al cambio: seleccionar la tabla, centrarla y abrir el inspector en la columna o restricción |
+| `Derecha` / `Izquierda` (fila de la revisión) | Mostrar / ocultar el plan del driver de una tabla reconstruida |
+| `Escape` (revisión abierta) | Cerrar la revisión |
+| Paleta de comandos | **Esquema:** Diseñar esquema…, Cambiar entre Ver y Editar, Agregar tabla, Agregar columna, Crear clave foránea, Renombrar tabla, Buscar tabla…, Revisar cambios, Aplicar cambios… y Descartar cambios. Una entrada solo aparece cuando aplica: las de edición solo en modo de edición, y las que necesitan una tabla seleccionada o cambios pendientes solo entonces |
+| `Ctrl+l` / `Ctrl+h` | Pasar del diagrama al inspector de la tabla / volver |
+| `a` / `c` / `d` / `u` (inspector) | Agregar una columna / agregar una restricción / eliminar la fila / revertir la fila |
 
 ## Gráficos
 
@@ -617,10 +648,13 @@ El panel de tareas está debajo de los documentos y empieza colapsado. Colapsado
 | `c`                                           | Cancelar la tarea seleccionada           |
 | `x`                                           | Descartar la tarea seleccionada cuando terminó |
 | `Shift+x`                                     | Limpiar las tareas terminadas            |
+| `Shift+c`                                     | Vaciar la cola de consultas de la conexión de la tarea seleccionada |
 | `m` / `Shift+F10`                             | Abrir el menú de acciones del panel      |
 | `z`                                           | Alternar colapso del panel               |
 
 La tarea seleccionada se resalta mientras el panel tiene el foco; hacer clic en una fila también la selecciona. El menú de acciones lista **Mostrar salida**, **Cancelar tarea** y **Descartar** de la tarea seleccionada, y después **Limpiar terminadas** y **Ocultar el panel de tareas**, cada una con su atajo; se maneja con las teclas del menú contextual. **Borrar tareas terminadas** también está en la paleta de comandos.
+
+El trabajo que espera un hueco libre (ver los límites de queries en [Configuración](SETTINGS.md)) se lista con un reloj y con lo que espera, y se puede cancelar como el trabajo en curso. **Vaciar cola (N)** en la cabecera del panel cancela todo lo que espera en una conexión; con colas en varias conexiones hay un botón por conexión.
 
 **Cancelar tarea** solo se ofrece para el trabajo que se detiene al cancelarlo, como una consulta, una exportación o un escaneo de claves. Una escritura ya enviada al servidor, una lectura de clave o una única consulta de metadatos llega hasta el final y no muestra cancelar.
 

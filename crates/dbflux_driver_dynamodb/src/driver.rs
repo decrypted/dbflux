@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use aws_config::{AppName, BehaviorVersion, Region};
+#[cfg(test)]
+use aws_config::{BehaviorVersion, Region};
 use aws_sdk_dynamodb::config::{Builder as DynamoConfigBuilder, Credentials};
 use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use aws_sdk_dynamodb::operation::batch_write_item::BatchWriteItemError;
@@ -19,6 +20,7 @@ use aws_sdk_dynamodb::types::{
     ScalarAttributeType, Select, WriteRequest,
 };
 use aws_sdk_dynamodb::{Client, types::TableDescription};
+use dbflux_aws::egress::AwsEgress;
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
     CollectionBrowseRequest, CollectionCountRequest, CollectionIndexInfo, CollectionInfo,
@@ -29,9 +31,9 @@ use dbflux_core::{
     DriverCapabilities, DriverFormDef, DriverLimits, DriverMetadata, EditorDiagnostic,
     EditorLanguageProfile, ExecutionClassification, FieldInfo, FormFieldKind, FormSection, FormTab,
     FormValues, FormattedError, Icon, IndexData, IndexDirection, KeyValueConnection,
-    LanguageService, MutationCapabilities, Pagination, PaginationStyle, QueryCapabilities,
-    QueryErrorFormatter, QueryGenerator, QueryLanguage, QueryRequest, QueryResult,
-    RelationalConnection, SchemaDropTarget, SchemaLoadingStrategy, SchemaObjectKind,
+    LanguageService, LocalAccess, MutationCapabilities, Pagination, PaginationStyle,
+    QueryCapabilities, QueryErrorFormatter, QueryGenerator, QueryLanguage, QueryRequest,
+    QueryResult, RelationalConnection, SchemaDropTarget, SchemaLoadingStrategy, SchemaObjectKind,
     SchemaSnapshot, SemanticFieldRef, SemanticFilter, SemanticPlan, SemanticPlanKind,
     SemanticRequest, SqlDialect, TableInfo, TextPosition, TextPositionRange,
     TransactionCapabilities, TransferFamily, ValidationResult, Value, WhereOperator, field,
@@ -297,7 +299,8 @@ pub static DYNAMODB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| Driver
             | DriverCapabilities::DELETE.bits()
             | DriverCapabilities::NESTED_DOCUMENTS.bits()
             | DriverCapabilities::ARRAYS.bits()
-            | DriverCapabilities::REQUEST_ROW_LIMIT.bits(),
+            | DriverCapabilities::REQUEST_ROW_LIMIT.bits()
+            | DriverCapabilities::PROVIDED_STREAM.bits(),
     ),
     default_port: None,
     uri_scheme: "dynamodb".into(),
@@ -449,6 +452,17 @@ impl Default for DynamoDriver {
 }
 
 impl DbDriver for DynamoDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            let config = profile_config(&hardened.config)?;
+            AwsEgress::strict().check_endpoint(config.endpoint.as_deref())
+        })
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::DynamoDB
     }
@@ -471,6 +485,15 @@ impl DbDriver for DynamoDriver {
 
     fn form_definition(&self) -> &DriverFormDef {
         &DYNAMODB_FORM
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        values
+            .get("endpoint")
+            .filter(|endpoint| !endpoint.trim().is_empty())
+            .map(|_| ("endpoint", LocalAccess::CustomEndpoint))
+            .into_iter()
+            .collect()
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
@@ -533,24 +556,41 @@ impl DbDriver for DynamoDriver {
         _password: Option<&SecretString>,
         _ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let config = profile_config(&profile.config)?;
-        let client = build_client(&config)?;
+        connect(profile, &AwsEgress::from_profile(profile)?)
+    }
 
-        probe_connection(&client, &config)?;
-
-        Ok(Box::new(DynamoConnection {
-            client,
-            default_region: config.region,
-            default_table: config.table,
-        }))
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        _password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        connect(profile, &AwsEgress::through(transport))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let config = profile_config(&profile.config)?;
-        let client = build_client(&config)?;
+        let client = build_client(&config, &AwsEgress::from_profile(profile)?)?;
 
         probe_connection(&client, &config)
     }
+}
+
+fn connect(
+    profile: &ConnectionProfile,
+    egress: &AwsEgress,
+) -> Result<Box<dyn Connection>, DbError> {
+    let config = profile_config(&profile.config)?;
+    let client = build_client(&config, egress)?;
+
+    probe_connection(&client, &config)?;
+
+    Ok(Box::new(DynamoConnection {
+        client,
+        default_region: config.region,
+        default_table: config.table,
+    }))
 }
 
 struct DynamoConnection {
@@ -590,6 +630,10 @@ impl Connection for DynamoConnection {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         let started = std::time::Instant::now();
 
@@ -949,6 +993,10 @@ impl Connection for DynamoConnection {
         Ok(crud_result_with_affected_rows(plan.total_items))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn update_document(&self, update: &DocumentUpdate) -> Result<dbflux_core::CrudResult, DbError> {
         if update.many && update.upsert {
             return Err(unsupported_operation(
@@ -3732,21 +3780,11 @@ fn unsupported_operation(operation: &str, message: &str) -> DbError {
     DbError::NotSupported(format!("{message} (operation={operation})"))
 }
 
-fn build_client(config: &DynamoProfileConfig) -> Result<Client, DbError> {
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(config.region.clone()));
+fn build_client(config: &DynamoProfileConfig, egress: &AwsEgress) -> Result<Client, DbError> {
+    egress.check_endpoint(config.endpoint.as_deref())?;
 
-    match AppName::new(dbflux_core::client_identity_token()) {
-        Ok(app_name) => loader = loader.app_name(app_name),
-        Err(error) => log::warn!("failed to set AWS SDK app name: {error}"),
-    }
-
-    if let Some(profile) = &config.profile {
-        loader = loader.profile_name(profile);
-    }
-
-    let runtime = runtime();
-    let sdk_config = runtime.block_on(loader.load());
+    let sdk_config =
+        runtime().block_on(egress.load_sdk_config(&config.region, config.profile.as_deref()))?;
 
     let mut builder = DynamoConfigBuilder::from(&sdk_config);
     if let Some(endpoint) = &config.endpoint {
@@ -4117,6 +4155,20 @@ impl DynamoErrorFormatter {
         formatted
     }
 
+    /// A transport fault the egress client caused (a certificate that does not
+    /// verify, a plain-http request, a hop that failed) keeps its own reason
+    /// instead of reading as a transient dispatch failure.
+    fn format_sdk_error(
+        &self,
+        error: &(dyn std::error::Error + 'static),
+        config: &DynamoProfileConfig,
+    ) -> FormattedError {
+        match dbflux_aws::egress::egress_failure(error) {
+            Some(failure) => failure,
+            None => self.format_sdk_message(&error.to_string(), config),
+        }
+    }
+
     fn format_sdk_message(&self, message: &str, config: &DynamoProfileConfig) -> FormattedError {
         let lower = message.to_lowercase();
 
@@ -4163,7 +4215,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_describe_error(
@@ -4177,7 +4229,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_scan_error(
@@ -4191,7 +4243,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_query_op_error(
@@ -4205,7 +4257,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_execute_statement_error(
@@ -4219,7 +4271,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_put_error(
@@ -4233,7 +4285,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_batch_write_error(
@@ -4247,7 +4299,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_update_error(
@@ -4261,7 +4313,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_delete_error(
@@ -4275,7 +4327,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 
     fn format_delete_table_error(
@@ -4289,7 +4341,7 @@ impl DynamoErrorFormatter {
             return self.format_from_code(code, message, config);
         }
 
-        self.format_sdk_message(&error.to_string(), config)
+        self.format_sdk_error(error, config)
     }
 }
 
@@ -4371,6 +4423,67 @@ fn partiql_verb(query: &str) -> Option<PartiqlVerb> {
     }
 }
 
+/// The text with every carriage return as a newline, for an engine that ends
+/// a `--` comment there. Safety answers take the worse of both readings.
+fn comments_ended_at_returns(query: &str) -> Option<String> {
+    query.contains('\r').then(|| query.replace('\r', "\n"))
+}
+
+fn dangerous_reading(query: &str) -> Option<DangerousQueryKind> {
+    if let Some(verb) = partiql_verb(query) {
+        return match verb {
+            PartiqlVerb::Delete if !partiql_has_where(query) => {
+                Some(DangerousQueryKind::DeleteNoWhere)
+            }
+            PartiqlVerb::Update if !partiql_has_where(query) => {
+                Some(DangerousQueryKind::UpdateNoWhere)
+            }
+            _ => None,
+        };
+    }
+
+    let normalized = query.trim().to_ascii_lowercase();
+
+    if normalized.contains("\"op\":\"delete\"") {
+        return Some(DangerousQueryKind::DeleteNoWhere);
+    }
+
+    if normalized.contains("\"op\":\"update\"") {
+        return Some(DangerousQueryKind::UpdateNoWhere);
+    }
+
+    None
+}
+
+fn execution_class_of_reading(query: &str) -> ExecutionClassification {
+    if let Some(verb) = partiql_verb(query) {
+        return match verb {
+            PartiqlVerb::Select => ExecutionClassification::Read,
+            PartiqlVerb::Insert | PartiqlVerb::Update => ExecutionClassification::Write,
+            PartiqlVerb::Delete => ExecutionClassification::Destructive,
+        };
+    }
+
+    let normalized = query.trim().to_ascii_lowercase();
+    let holds = |operation: &str| normalized.contains(&format!("\"op\":\"{operation}\""));
+
+    // The parsed operation decides, so nested values or spacing cannot lower it.
+    match parse_command_envelope(query) {
+        Ok(DynamoCommandEnvelope::Delete { .. }) => ExecutionClassification::Destructive,
+        // A nested `"op":"delete"` keeps the higher rating it always had.
+        Ok(DynamoCommandEnvelope::Put { .. } | DynamoCommandEnvelope::Update { .. }) => {
+            if holds("delete") {
+                ExecutionClassification::Destructive
+            } else {
+                ExecutionClassification::Write
+            }
+        }
+        _ if holds("scan") || holds("query") => ExecutionClassification::Read,
+        _ if holds("delete") => ExecutionClassification::Destructive,
+        _ => ExecutionClassification::Write,
+    }
+}
+
 /// Whether a PartiQL statement carries a `WHERE` clause. `WHERE` is matched as a
 /// case-insensitive token bounded by ASCII whitespace on both sides, so a clause
 /// whose keyword is followed by a newline or tab is still recognized.
@@ -4398,29 +4511,7 @@ impl LanguageService for DynamoLanguageService {
     }
 
     fn detect_dangerous(&self, query: &str) -> Option<DangerousQueryKind> {
-        if let Some(verb) = partiql_verb(query) {
-            return match verb {
-                PartiqlVerb::Delete if !partiql_has_where(query) => {
-                    Some(DangerousQueryKind::DeleteNoWhere)
-                }
-                PartiqlVerb::Update if !partiql_has_where(query) => {
-                    Some(DangerousQueryKind::UpdateNoWhere)
-                }
-                _ => None,
-            };
-        }
-
-        let normalized = query.trim().to_ascii_lowercase();
-
-        if normalized.contains("\"op\":\"delete\"") {
-            return Some(DangerousQueryKind::DeleteNoWhere);
-        }
-
-        if normalized.contains("\"op\":\"update\"") {
-            return Some(DangerousQueryKind::UpdateNoWhere);
-        }
-
-        None
+        dangerous_reading(query).or_else(|| dangerous_reading(&comments_ended_at_returns(query)?))
     }
 
     fn editor_diagnostics(&self, query: &str) -> Vec<EditorDiagnostic> {
@@ -4445,25 +4536,11 @@ impl LanguageService for DynamoLanguageService {
     }
 
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
-        if let Some(verb) = partiql_verb(query) {
-            return Some(match verb {
-                PartiqlVerb::Select => ExecutionClassification::Read,
-                PartiqlVerb::Insert | PartiqlVerb::Update => ExecutionClassification::Write,
-                PartiqlVerb::Delete => ExecutionClassification::Destructive,
-            });
-        }
+        let written = execution_class_of_reading(query);
 
-        let normalized = query.trim().to_ascii_lowercase();
-
-        if normalized.contains("\"op\":\"scan\"") || normalized.contains("\"op\":\"query\"") {
-            return Some(ExecutionClassification::Read);
-        }
-
-        if normalized.contains("\"op\":\"delete\"") {
-            return Some(ExecutionClassification::Destructive);
-        }
-
-        Some(ExecutionClassification::Write)
+        Some(comments_ended_at_returns(query).map_or(written, |reading| {
+            written.max(execution_class_of_reading(&reading))
+        }))
     }
 }
 
@@ -5961,6 +6038,41 @@ mod tests {
     }
 
     #[test]
+    fn classify_execution_rates_the_parsed_envelope_and_both_comment_endings() {
+        use dbflux_core::ExecutionClassification as Class;
+
+        let service = DynamoLanguageService;
+
+        for (query, expected) in [
+            (
+                r#"{"op":"delete","table":"t","key":{"op":"scan"}}"#,
+                Class::Destructive,
+            ),
+            (
+                r#"{"op":"put","table":"t","item":{"op":"scan"}}"#,
+                Class::Write,
+            ),
+            (
+                r#"{"op":"update","table":"t","key":{"op":"query"},"update":{"a":1}}"#,
+                Class::Write,
+            ),
+            ("-- c\rDELETE FROM t --\nSELECT x", Class::Destructive),
+        ] {
+            assert_eq!(
+                service.classify_execution(query),
+                Some(expected),
+                "{query:?}"
+            );
+        }
+
+        assert!(
+            service
+                .detect_dangerous("-- c\rDELETE FROM t --\nSELECT x")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn classify_execution_handles_command_envelopes() {
         let service = DynamoLanguageService;
 
@@ -6095,5 +6207,138 @@ mod tests {
             dbflux_core::ExportFieldHint::RequiredOnImport,
             "DynamoDB 'profile' field must be RequiredOnImport on export"
         );
+    }
+
+    mod strict_egress {
+        use std::sync::Arc;
+
+        use dbflux_aws::egress::{AwsEgress, STRICT_EGRESS_TLS_SETTING};
+        use dbflux_core::{
+            ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues,
+            ProvidedStream, StreamDialer, TransportKind, TransportRoute,
+        };
+
+        use super::super::{DYNAMODB_METADATA, DynamoDriver, build_client, profile_config};
+
+        struct NeverDialer;
+
+        impl StreamDialer for NeverDialer {
+            fn dial(&self, _host: &str, _port: u16) -> Result<ProvidedStream, DbError> {
+                panic!("a profile that is refused must not use the hop");
+            }
+
+            fn route(&self) -> TransportRoute {
+                TransportRoute {
+                    kind: TransportKind::Proxy,
+                    via: "test".to_string(),
+                }
+            }
+        }
+
+        fn profile(endpoint: Option<&str>, setting: Option<&str>) -> ConnectionProfile {
+            let mut profile = ConnectionProfile::new(
+                "aws",
+                DbConfig::DynamoDB {
+                    region: "us-east-1".to_string(),
+                    profile: None,
+                    endpoint: endpoint.map(str::to_string),
+                    table: None,
+                },
+            );
+            if let Some(value) = setting {
+                profile.connection_settings = Some(FormValues::from([(
+                    STRICT_EGRESS_TLS_SETTING.to_string(),
+                    value.to_string(),
+                )]));
+            }
+            profile
+        }
+
+        fn message(error: DbError) -> String {
+            assert!(matches!(error, DbError::InvalidProfile(_)), "{error:?}");
+            error.to_string()
+        }
+
+        #[test]
+        fn the_driver_advertises_the_provided_stream_transport_and_the_shared_gate() {
+            assert!(
+                DYNAMODB_METADATA
+                    .capabilities
+                    .contains(DriverCapabilities::PROVIDED_STREAM)
+            );
+            assert_eq!(crate::STRICT_EGRESS_TLS_SETTING, "egress_tls");
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_a_plain_http_endpoint_on_every_connect_path() {
+            let strict = profile(Some("http://localhost:4566"), Some("true"));
+            let driver = DynamoDriver::new();
+
+            let direct = driver.connect_with_secrets(&strict, None, None).err();
+            assert!(message(direct.expect("refused")).contains("https"));
+            let tested = driver.test_connection(&strict).err();
+            assert!(message(tested.expect("refused")).contains("https"));
+            let routed = driver
+                .connect_with_transport(&strict, None, None, Arc::new(NeverDialer))
+                .err();
+            assert!(message(routed.expect("refused")).contains("https"));
+        }
+
+        #[test]
+        fn a_hop_makes_the_profile_strict_without_the_setting() {
+            let routed =
+                driver_connect_with_transport_on(&profile(Some("http://example.com"), None));
+            assert!(message(routed).contains("https"));
+        }
+
+        fn driver_connect_with_transport_on(profile: &ConnectionProfile) -> DbError {
+            DynamoDriver::new()
+                .connect_with_transport(profile, None, None, Arc::new(NeverDialer))
+                .err()
+                .expect("refused")
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_an_address_or_localhost_endpoint() {
+            for endpoint in [
+                "https://127.0.0.1:8000",
+                "https://10.0.0.5",
+                "https://169.254.169.254",
+                "https://[::1]:8000",
+                "https://localhost:4566",
+            ] {
+                let strict = profile(Some(endpoint), Some("true"));
+                let error = DynamoDriver::new()
+                    .connect_with_secrets(&strict, None, None)
+                    .err()
+                    .expect("refused");
+                assert!(message(error).contains("DNS name"), "{endpoint}");
+            }
+        }
+
+        #[test]
+        fn a_malformed_gate_value_refuses_the_connection() {
+            let error = DynamoDriver::new()
+                .connect_with_secrets(&profile(None, Some("yes")), None, None)
+                .err()
+                .expect("refused");
+            let text = message(error);
+            assert!(text.contains(STRICT_EGRESS_TLS_SETTING), "{text}");
+        }
+
+        #[test]
+        fn without_the_gate_the_desktop_keeps_its_endpoints() {
+            for setting in [None, Some("false")] {
+                let desktop = profile(Some("http://localhost:4566"), setting);
+                let egress = AwsEgress::from_profile(&desktop).expect("policy");
+                assert!(!egress.is_strict());
+                egress
+                    .check_endpoint(Some("http://localhost:4566"))
+                    .expect("the desktop accepts a local endpoint");
+                let config = profile_config(&desktop.config).expect("config");
+                build_client(&config, &egress)
+                    .expect("a desktop client builds against a local endpoint");
+            }
+        }
     }
 }

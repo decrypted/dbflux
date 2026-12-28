@@ -3,7 +3,7 @@
 
 use super::KeyValueDocument;
 use super::context_menu::KvMenuTarget;
-use super::key_tree::{KeyListLayout, KeyListRow, folder_count_label, group_thousands};
+use super::key_tree::{KeyListLayout, KeyListRow, folder_count_label};
 use super::metadata::{KeyExpiry, TtlTone, format_size, format_ttl, ttl_tone};
 use super::render::type_badge_element;
 use crate::handle::DocumentEvent;
@@ -12,6 +12,7 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Icon, Text};
 use dbflux_components::tokens::{Borders, ChromeColors, KeyValueMetrics, Spacing};
 use dbflux_components::typography::AppFonts;
+use dbflux_i18n::group_thousands;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -265,6 +266,10 @@ impl KeyValueDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_key_entry_row(
         &self,
         row_index: usize,
@@ -482,6 +487,10 @@ impl KeyValueDocument {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_key_list_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let strong = ChromeColors::strong(theme);

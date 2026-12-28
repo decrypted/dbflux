@@ -287,6 +287,7 @@ fn prepare_connect_attempt(
                     ErrorKind::Storage,
                     "Could not read the connection password from the system keyring",
                 )
+                .with_diagnose_profile(profile_id)
                 .with_cause(error),
                 cx,
             );
@@ -340,6 +341,11 @@ pub(super) fn admit_connect(
         .iter()
         .find(|profile| profile.id == profile_id)
         .map(|profile| profile.name.clone())
+        .or_else(|| {
+            state
+                .remote_profile(profile_id)
+                .map(|entry| entry.summary.name.clone())
+        })
     else {
         let error = format!("Profile {} not found", profile_id);
         state.record_connect_failure(profile_id, error.clone());
@@ -376,6 +382,9 @@ fn resolve_connect_password(
     driver: &dyn dbflux_core::DbDriver,
     typed: Option<dbflux_core::secrecy::SecretString>,
 ) -> Result<Option<dbflux_core::secrecy::SecretString>, String> {
+    if driver.generated_password(&input.profile).is_some() {
+        return Ok(None);
+    }
     match typed {
         Some(password) => Ok(Some(password)),
         None => dbflux_core::keyring_password_for_connect(
@@ -483,18 +492,6 @@ pub(super) struct ConnectFailure {
     /// A remembered password may be the reason the connect failed, so the
     /// next attempt asks again.
     forget_password: bool,
-    /// Asks to trust the SSH host key the connect was refused for, instead
-    /// of reporting the refusal, and retries with this password once trusted.
-    host_key_retry: Option<HostKeyRetry>,
-}
-
-/// What a connect refused for an unknown SSH host key needs to ask about the
-/// key and to connect again once it is trusted.
-#[derive(Clone)]
-pub(super) struct HostKeyRetry {
-    /// Nobody waits for a connect on startup, so its refusal is reported.
-    pub(super) from_startup: bool,
-    pub(super) password: Option<dbflux_core::secrecy::SecretString>,
 }
 
 impl ConnectFailure {
@@ -505,13 +502,7 @@ impl ConnectFailure {
             message: None,
             stage: None,
             forget_password: false,
-            host_key_retry: None,
         }
-    }
-
-    pub(super) fn offering_host_key_trust(mut self, retry: HostKeyRetry) -> Self {
-        self.host_key_retry = Some(retry);
-        self
     }
 
     pub(super) fn message(mut self, message: impl Into<String>) -> Self {
@@ -563,11 +554,10 @@ pub(super) fn fail_connect(
         message,
         stage,
         forget_password,
-        host_key_retry,
     } = failure;
     let message = message.unwrap_or_else(|| error.clone());
     // A refused host key says nothing about the password.
-    let refused_host_key = dbflux_ssh::unknown_host_key_in_error(&error).is_some();
+    let refused_host_key = dbflux_ssh::is_reviewable_host_key_refusal(&error);
 
     cx.update(|cx| {
         app_state.update(cx, |state, cx| {
@@ -585,24 +575,11 @@ pub(super) fn fail_connect(
             cx.emit(dbflux_ui_base::AppStateChanged);
         });
 
-        // The prompt to trust the key replaces the error report.
-        let prompted = sidebar.update(cx, |sidebar, cx| {
-            let prompted = refused_host_key
-                && host_key_retry.is_some_and(|retry| {
-                    sidebar.offer_host_key_trust(
-                        attempt.profile_id(),
-                        &error,
-                        retry.from_startup,
-                        retry.password,
-                        cx,
-                    )
-                });
-            sidebar.refresh_tree(cx);
-            prompted
-        });
-        if !prompted {
-            report_error(UserFacingError::new(kind, message), cx);
-        }
+        sidebar.update(cx, |sidebar, cx| sidebar.refresh_tree(cx));
+        report_error(
+            UserFacingError::new(kind, message).with_diagnose_profile(attempt.profile_id()),
+            cx,
+        );
     });
 }
 
@@ -657,6 +634,12 @@ pub(super) fn record_connect_failure_audit(
         event.driver_id = driver_id;
         event.summary = format!("Connection to '{}' failed: {}", profile_name, error);
         event.error_message = Some(error.to_string());
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!("Failed to record connect failure audit event: {}", e);
         }
@@ -685,6 +668,12 @@ fn record_connect_cancelled_audit(
         event.connection_id = Some(profile_id.to_string());
         event.driver_id = Some(driver_name);
         event.summary = format!("Connection to '{}' cancelled", profile_name);
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!("Failed to record connect cancelled audit event: {}", e);
         }
@@ -704,9 +693,6 @@ pub(super) struct ConnectRun {
     pub(super) profile_id: Uuid,
     pub(super) profile_name: String,
     pub(super) hook_context: HookContext,
-    /// For a connect refused for an unknown SSH host key: whether to ask
-    /// about the key, and the password to retry with once it is trusted.
-    pub(super) host_key_retry: HostKeyRetry,
 }
 
 /// What differs between the pre- and post-connect hook phases.
@@ -795,9 +781,7 @@ pub(in crate::operations) fn connect_driver_blocking(
     );
 
     if access_handle.is_tunneled() {
-        profile
-            .config
-            .redirect_to_tunnel(access_handle.local_port());
+        driver.redirect_to_tunnel(&mut profile, access_handle.local_port());
     }
 
     let connection = driver
@@ -1044,11 +1028,8 @@ impl ConnectRun {
             cx,
         );
 
-        // The SSH tunnel opens in the access stage, so an unknown host key
-        // surfaces here.
         let mut failure =
-            ConnectFailure::new(error_kind_of_stage(&pipeline_error.stage), error_msg)
-                .offering_host_key_trust(self.host_key_retry.clone());
+            ConnectFailure::new(error_kind_of_stage(&pipeline_error.stage), error_msg);
         if let Some(stage) = ConnectStage::of_failure(&pipeline_error.stage) {
             failure = failure.at(stage);
         }
@@ -1126,12 +1107,9 @@ impl ConnectRun {
                     &self.app_state,
                     &self.sidebar,
                     &self.attempt,
-                    // A driver that opens its own SSH tunnel refuses an
-                    // unknown host key at this stage.
                     ConnectFailure::new(ErrorKind::Driver, error)
                         .at(ConnectStage::ConnectingDriver)
-                        .forgetting_password()
-                        .offering_host_key_trust(self.host_key_retry.clone()),
+                        .forgetting_password(),
                     cx,
                 );
                 return None;
@@ -1362,6 +1340,12 @@ pub(super) fn record_connect_success_audit(
         event.connection_id = Some(profile_id.to_string());
         event.driver_id = driver_id;
         event.summary = format!("Connected to '{}'", profile_name);
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!(
                 "Failed to record pipeline connect success audit event: {}",
@@ -1379,14 +1363,9 @@ impl Sidebar {
         &mut self,
         profile_id: Uuid,
         password: Option<dbflux_core::secrecy::SecretString>,
-        from_startup: bool,
         cx: &mut Context<Self>,
     ) {
         let session_password = password.clone();
-        let host_key_retry = HostKeyRetry {
-            from_startup,
-            password: password.clone(),
-        };
         let prepared = self.app_state.update(cx, |state, cx| {
             prepare_connect_attempt(state, profile_id, password, cx)
         });
@@ -1403,7 +1382,7 @@ impl Sidebar {
         } = match prepared {
             Ok(prepared) => prepared,
             Err(stop) => {
-                self.settle_prepare_stop(stop, cx);
+                self.settle_prepare_stop(profile_id, stop, cx);
                 return;
             }
         };
@@ -1435,7 +1414,6 @@ impl Sidebar {
             profile_id,
             profile_name,
             hook_context,
-            host_key_retry,
         };
         let plan = ConnectPlan {
             input,
@@ -1470,14 +1448,46 @@ impl Sidebar {
         .detach();
     }
 
+    /// Adds the "Diagnose" toast action when `profile_id` is a profile that
+    /// exists; a missing profile has nothing to diagnose.
+    pub(super) fn offer_diagnose_for_known_profile(
+        &self,
+        error: UserFacingError,
+        profile_id: Uuid,
+        cx: &Context<Self>,
+    ) -> UserFacingError {
+        let known = self
+            .app_state
+            .read(cx)
+            .profiles()
+            .iter()
+            .any(|profile| profile.id == profile_id);
+
+        if known {
+            error.with_diagnose_profile(profile_id)
+        } else {
+            error
+        }
+    }
+
     /// Tells the user why a connect did not start, when it is theirs to know.
-    pub(super) fn settle_prepare_stop(&mut self, stop: PrepareStop, cx: &mut Context<Self>) {
+    pub(super) fn settle_prepare_stop(
+        &mut self,
+        profile_id: Uuid,
+        stop: PrepareStop,
+        cx: &mut Context<Self>,
+    ) {
         match stop {
             // A real preparation failure is actionable (e.g. a missing auth
             // profile) and must reach the user, not just logs.
             PrepareStop::Failed(message) => {
                 log::warn!("Pipeline connect failed: {}", message);
-                report_error(UserFacingError::new(ErrorKind::Config, message), cx);
+                let error = self.offer_diagnose_for_known_profile(
+                    UserFacingError::new(ErrorKind::Config, message),
+                    profile_id,
+                    cx,
+                );
+                report_error(error, cx);
                 self.refresh_tree(cx);
                 cx.notify();
             }
@@ -1521,7 +1531,7 @@ mod connect_capture_tests {
         SchemaSnapshot, SnapshotDepth, TableInfo, WritePrivilege,
     };
     use dbflux_storage::bootstrap::StorageRuntime;
-    use dbflux_storage::repositories::sch_schema_snapshots::SchemaSnapshotRepo;
+    use dbflux_storage::test_support;
     use dbflux_ui_base::AppStateEntity;
     use gpui::{AppContext as _, TestAppContext};
     use std::sync::{Arc, mpsc};
@@ -1529,11 +1539,18 @@ mod connect_capture_tests {
     use uuid::Uuid;
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_capture_stale_pre_capture_cannot_prune_new_generation(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -1667,9 +1684,12 @@ mod connect_capture_tests {
     #[gpui::test]
     fn connect_capture_discovery_failure_reports_error_without_disconnect(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -1747,9 +1767,12 @@ mod connect_capture_tests {
     #[gpui::test]
     fn connect_capture_resolves_active_database_without_schema(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -1832,17 +1855,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_persists_deep_not_shallow() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Ok(Vec::new()),
             active_database: None,
@@ -1963,17 +1984,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_discovers_tables_despite_empty_initial_schema_and_dedups() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Ok(vec![shallow_table("users")]),
             active_database: None,
@@ -2012,17 +2031,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_lookup_failure_persists_no_deep_row() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Ok(vec![shallow_table("broken")]),
             active_database: None,
@@ -2117,13 +2134,20 @@ mod connect_capture_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_capture_replacement_after_background_completion_does_not_seed_new_connection(
         cx: &mut TestAppContext,
     ) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -2246,11 +2270,18 @@ mod connect_capture_tests {
     }
 
     #[gpui::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn connect_capture_profile_deleted_before_hydration_stays_deleted(cx: &mut TestAppContext) {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let repo = Arc::new(SchemaSnapshotRepo::new(
-            runtime.viz_connection().expect("connection"),
-        ));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let app_state = cx.update(|cx| {
             cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
         });
@@ -2392,17 +2423,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_unknown_single_database_refuses_false_deep_empty() {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Err(DbError::NotSupported("single database".into())),
             active_database: None,
@@ -2424,17 +2453,15 @@ mod connect_capture_tests {
     #[test]
     fn connect_capture_known_single_database_falls_back_to_nested_schema() {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let connection = runtime.viz_connection().expect("storage connection");
         let profile_id = Uuid::now_v7().to_string();
-        connection
-            .lock()
-            .expect("storage lock")
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'capture-test')",
-                rusqlite::params![profile_id],
-            )
+        test_support::insert_connection_profile(&runtime, &profile_id, "capture-test")
             .expect("insert profile");
-        let repo = Arc::new(SchemaSnapshotRepo::new(connection));
+        let repo = Arc::new(
+            runtime
+                .shared_repositories()
+                .expect("repositories")
+                .schema_snapshots,
+        );
         let mock = MockConnection {
             discovery: Err(DbError::NotSupported("single database".into())),
             active_database: None,

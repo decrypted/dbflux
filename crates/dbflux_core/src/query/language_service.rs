@@ -2,12 +2,14 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use crate::QueryLanguage;
+use crate::driver::capabilities::sql_statement_ranges;
 use crate::query::sql_format::{SqlFormatDialect, format_sql, format_sql_text};
+use crate::{QueryLanguage, SqlSplitOptions};
 use dbflux_policy::ExecutionClassification;
 use tree_sitter::{Node, Parser};
 
 use super::safety::classify_sql_execution;
+use super::safety::dangerous::{detect_dangerous_statement, holds_code};
 use super::sql_context::SqlContextEngine;
 
 /// Severity level for a diagnostic message.
@@ -205,6 +207,14 @@ pub enum DangerousQueryKind {
 }
 
 impl DangerousQueryKind {
+    /// Governance ceiling a confirmed or allowed run of this kind may use.
+    pub fn confirmed_ceiling(self) -> crate::ExecutionClassification {
+        match self {
+            Self::AdminScript => crate::ExecutionClassification::AdminDestructive,
+            _ => crate::ExecutionClassification::Destructive,
+        }
+    }
+
     pub fn message(&self) -> &'static str {
         match self {
             Self::DeleteNoWhere => "DELETE without WHERE may affect all rows",
@@ -314,15 +324,15 @@ pub fn classify_query_for_language(
 /// languages to the driver's own [`LanguageService`].
 ///
 /// `Sql` has a shared heuristic in core; a `service` that rates the text itself
-/// (the SQL Server driver) can only raise that rating. `RedisCommands` is
-/// classified directly from the language, ignoring `service`. `MongoQuery`
+/// (the SQL Server driver) can only raise that rating. `RedisCommands` works
+/// the same way, over a shared heuristic on the command name. `MongoQuery`
 /// consults `service.classify_execution` first — this is how a mongosh-style
 /// script's dispatch-boundary classification (computed method names, ops
 /// reached only inside a loop or conditional) reaches governance instead of
 /// the core text heuristic, which cannot see past source text. Every other
 /// language — `Custom(_)` as well as the fixed non-SQL variants that still have
 /// no shared core heuristic (`CloudWatchLogsInsightsQl`, `OpenSearchPpl`,
-/// `OpenSearchSql`, `InfluxQuery`, `Flux`) — also consults
+/// `OpenSearchSql`, `InfluxQuery`, `Flux`, `Cql`, `Cypher`) — also consults
 /// `service.classify_execution` (when present) first, so a driver-defined
 /// surface is classified by the driver rather than dead-ending at a
 /// conservative default. With no service, or when the service's
@@ -363,9 +373,20 @@ pub fn classify_query_for_language_with_service(
         QueryLanguage::MongoQuery => service
             .and_then(|service| service.classify_execution(query))
             .unwrap_or_else(|| classify_mongo_query(query)),
-        QueryLanguage::RedisCommands => classify_redis_query(query),
+        // As for `Sql`, the driver can only raise the shared rating.
+        QueryLanguage::RedisCommands => {
+            let shared = classify_redis_query(query);
 
-        QueryLanguage::InfluxQuery | QueryLanguage::Flux | QueryLanguage::Custom(_) => service
+            service
+                .and_then(|service| service.classify_execution(query))
+                .map_or(shared, |rated| rated.max(shared))
+        }
+
+        QueryLanguage::InfluxQuery
+        | QueryLanguage::Flux
+        | QueryLanguage::Cql
+        | QueryLanguage::Cypher
+        | QueryLanguage::Custom(_) => service
             .and_then(|service| service.classify_execution(query))
             .unwrap_or(ExecutionClassification::Write),
 
@@ -457,11 +478,12 @@ fn without_js_comments(text: &str) -> String {
     kept
 }
 
-/// Whether `normalized` calls a method that writes, such as a `forEach`
-/// callback that inserts what a `find` returned.
-fn calls_mongo_write_method(normalized: &str) -> bool {
-    normalized.match_indices('.').any(|(index, _)| {
-        let rest = normalized.get(index + 1..).unwrap_or_default();
+/// Whether `calls`, the lowercased text with its quoted strings masked, calls a
+/// method that writes, such as a `forEach` callback that inserts what a `find`
+/// returned.
+fn calls_mongo_write_method(calls: &str) -> bool {
+    calls.match_indices('.').any(|(index, _)| {
+        let rest = calls.get(index + 1..).unwrap_or_default();
         let name_len = rest
             .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
             .unwrap_or(rest.len());
@@ -498,12 +520,23 @@ fn classify_mongo_statement(query: &str) -> ExecutionClassification {
         return ExecutionClassification::Metadata;
     }
 
+    let calls = mask_mongo_strings(&normalized);
+
+    // An arbitrary command document can do anything, as the driver rates it.
+    if calls.contains(".runcommand(") || calls.contains(".admincommand(") {
+        return ExecutionClassification::AdminDestructive;
+    }
+
     if normalized.contains(".dropdatabase(") {
         return ExecutionClassification::Destructive;
     }
 
     if normalized.contains(".drop(") && !normalized.contains(".dropdatabase(") {
         return ExecutionClassification::Destructive;
+    }
+
+    if calls.contains(".createcollection(") {
+        return ExecutionClassification::AdminSafe;
     }
 
     if let Some(pos) = normalized.find(".deletemany(") {
@@ -520,7 +553,7 @@ fn classify_mongo_statement(query: &str) -> ExecutionClassification {
         }
     }
 
-    if aggregate_writes_output(&normalized) || calls_mongo_write_method(&normalized) {
+    if aggregate_writes_output(&normalized) || calls_mongo_write_method(&calls) {
         return ExecutionClassification::Write;
     }
 
@@ -551,44 +584,132 @@ fn classify_mongo_statement(query: &str) -> ExecutionClassification {
     ExecutionClassification::Write
 }
 
-/// Classifies every command, one per line (or `;`-separated), and keeps the
-/// most restrictive class, so `GET a` cannot carry a `FLUSHALL` behind it.
+/// `query` without the contents of its quoted strings, so a method name written
+/// there is not read as a call.
+///
+/// A `/` or a backtick outside a string (comment, regex or template literal) or
+/// an open string leaves the quoting unclear, and the text is then returned as
+/// written, which rates it as if nothing were quoted.
+fn mask_mongo_strings(query: &str) -> Cow<'_, str> {
+    let mut code = String::with_capacity(query.len());
+    let mut chars = query.chars();
+
+    while let Some(character) = chars.next() {
+        match character {
+            '\'' | '"' => loop {
+                match chars.next() {
+                    Some('\\') => {
+                        chars.next();
+                    }
+                    Some(end) if end == character => break,
+                    Some('\n' | '\r') | None => return Cow::Borrowed(query),
+                    Some(_) => {}
+                }
+            },
+            '/' | '`' => return Cow::Borrowed(query),
+            _ => code.push(character),
+        }
+    }
+
+    Cow::Owned(code)
+}
+
+/// Rates the text as one command, as the Redis driver parses it, and also every
+/// command in it, one per line or `;`, and keeps the most restrictive class, so
+/// `GET a` cannot carry a `FLUSHALL` behind it.
 fn classify_redis_query(query: &str) -> ExecutionClassification {
     query
         .split(['\n', '\r', ';'])
         .filter(|command| !command.trim_start().starts_with('#'))
         .map(classify_redis_command)
         .fold(
-            ExecutionClassification::Metadata,
+            rate_parsed_redis_command(query),
             ExecutionClassification::max,
         )
 }
 
-fn classify_redis_command(query: &str) -> ExecutionClassification {
-    let normalized = query.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return ExecutionClassification::Metadata;
-    }
-
-    let Some(command) = normalized.split_whitespace().next() else {
+/// Rates the command both as written and as the Redis driver parses it, so
+/// quotes and escapes cannot lower the rating.
+fn classify_redis_command(command: &str) -> ExecutionClassification {
+    let mut written = command.split_whitespace();
+    let Some(name) = written.next() else {
         return ExecutionClassification::Metadata;
     };
 
-    match command {
-        "flushall" | "flushdb" => return ExecutionClassification::Destructive,
-        "del" if normalized.split_whitespace().skip(1).count() > 1 => {
-            return ExecutionClassification::Write;
+    redis_words_classification(name, written.next().unwrap_or_default())
+        .max(rate_parsed_redis_command(command))
+}
+
+fn rate_parsed_redis_command(command: &str) -> ExecutionClassification {
+    let ([name, subcommand], complete) = redis_command_words(command);
+    let rating = redis_words_classification(&name, &subcommand);
+
+    if complete {
+        rating
+    } else {
+        rating.max(ExecutionClassification::Write)
+    }
+}
+
+/// The first two tokens of `query` as the Redis driver's `parse_command` reads
+/// them, and whether the whole text parses (no open quote or dangling escape).
+fn redis_command_words(query: &str) -> ([String; 2], bool) {
+    let without_comments = query
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut words = [String::new(), String::new()];
+    let mut index = 0;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for character in without_comments.trim().trim_end_matches(';').trim().chars() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+            continue;
+        } else if quote == Some(character) {
+            quote = None;
+            continue;
+        } else if quote.is_none() && matches!(character, '"' | '\'') {
+            quote = Some(character);
+            continue;
+        } else if quote.is_none() && character.is_whitespace() {
+            if words.get(index).is_some_and(|word| !word.is_empty()) {
+                index += 1;
+            }
+            continue;
         }
-        "keys" => return ExecutionClassification::Read,
-        _ => {}
+
+        if let Some(word) = words.get_mut(index) {
+            word.push(character);
+        }
     }
 
-    match command {
+    (words, quote.is_none() && !escaped)
+}
+
+/// `MEMORY PURGE` is the only command rated by its subcommand.
+fn redis_words_classification(name: &str, subcommand: &str) -> ExecutionClassification {
+    if name.eq_ignore_ascii_case("memory") && subcommand.eq_ignore_ascii_case("purge") {
+        return ExecutionClassification::Admin;
+    }
+
+    redis_command_classification(name)
+}
+
+fn redis_command_classification(command: &str) -> ExecutionClassification {
+    match command.to_ascii_lowercase().as_str() {
+        "" => ExecutionClassification::Metadata,
+        "flushall" | "flushdb" => ExecutionClassification::Destructive,
         // Commands that only read. Left out on purpose: those with a form that
         // stores (`sort`, `georadius`), blocks (`xread`) or consumes (`getdel`),
         // and `pfcount`, which rewrites a cached cardinality on older servers.
-        "info" | "dbsize" | "type" | "ttl" | "pttl" | "expiretime" | "pexpiretime" | "exists"
-        | "randomkey" | "get" | "mget" | "getrange" | "substr" | "strlen" | "getbit"
+        "keys" | "info" | "dbsize" | "type" | "ttl" | "pttl" | "expiretime" | "pexpiretime"
+        | "exists" | "randomkey" | "get" | "mget" | "getrange" | "substr" | "strlen" | "getbit"
         | "bitcount" | "bitpos" | "lcs" | "scan" | "hget" | "hmget" | "hgetall" | "hkeys"
         | "hvals" | "hlen" | "hstrlen" | "hexists" | "hscan" | "hrandfield" | "llen" | "lrange"
         | "lindex" | "lpos" | "smembers" | "scard" | "sismember" | "smismember" | "sscan"
@@ -600,12 +721,18 @@ fn classify_redis_command(query: &str) -> ExecutionClassification {
         | "ts.range" | "ts.revrange" | "ts.mrange" | "ts.mrevrange" | "ts.get" | "ts.mget"
         | "ts.info" | "ts.queryindex" | "json.get" | "json.mget" => ExecutionClassification::Read,
         "command" | "help" => ExecutionClassification::Metadata,
-        // Server control, replication and scripts, which can run any command
-        // (`EVAL "redis.call('FLUSHALL')" 0`).
-        "config" | "acl" | "script" | "module" | "eval" | "evalsha" | "fcall" | "function"
-        | "shutdown" | "debug" | "save" | "bgsave" | "bgrewriteaof" | "replicaof" | "slaveof"
-        | "failover" | "cluster" | "client" | "monitor" | "sync" | "psync" | "migrate"
-        | "swapdb" => ExecutionClassification::Admin,
+        // Server administration.
+        "config" | "acl" | "module" | "client" | "cluster" | "debug" | "shutdown" | "replicaof"
+        | "slaveof" | "replconf" | "sync" | "psync" | "failover" | "migrate" | "swapdb"
+        | "monitor" | "slowlog" | "latency" | "save" | "bgsave" | "bgrewriteaof" | "sentinel"
+        | "auth" | "hello" | "reset" | "pfdebug" | "commandlog" | "ft.config" => {
+            ExecutionClassification::Admin
+        }
+        // Scripting: a script can run any command.
+        "script" | "function" | "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall"
+        | "fcall_ro" | "tfunction" | "tfcall" | "tfcallasync" | "rg.pyexecute" => {
+            ExecutionClassification::Admin
+        }
         _ => ExecutionClassification::Write,
     }
 }
@@ -835,7 +962,9 @@ fn sql_code_actions(query: &str, offset: usize, schema: &dyn SchemaColumns) -> V
 }
 
 /// Offers to append a no-op `WHERE 1 = 0` to an UPDATE/DELETE statement that
-/// has no WHERE clause, using the same detection as `detect_dangerous_sql`.
+/// has no WHERE clause. Narrower than `detect_dangerous_sql`: the edit goes at
+/// the end of the statement, so it is not offered when the word WHERE appears
+/// anywhere, not even in a comment or a subquery.
 fn add_where_action(statement: &str, base_offset: usize) -> Option<CodeAction> {
     let normalized = statement.trim().to_lowercase();
     if normalized.is_empty() {
@@ -1484,36 +1613,49 @@ fn collect_error_nodes(node: Node, source: &str, diagnostics: &mut Vec<EditorDia
 
 /// Detect dangerous SQL queries using heuristic pattern matching.
 ///
-/// For multi-statement scripts (containing `;`), returns `Script` if any
-/// statement is dangerous. Not a full parser — may have false positives.
+/// A multi-statement script returns `Script` if any statement is dangerous.
+/// Statements are split on `;` outside comments, quoted text and dollar-quoted
+/// bodies, so a `;` inside a comment hides nothing and invents nothing. Not a
+/// full parser — may have false positives.
 pub fn detect_dangerous_sql(query: &str) -> Option<DangerousQueryKind> {
-    let clean = strip_leading_comments(query);
-    if clean.is_empty() {
-        return None;
+    // Some databases end a line comment at a carriage return; a statement either
+    // reading finds is confirmed.
+    detect_dangerous_reading(query).or_else(|| {
+        crate::query::safety::carriage_returns_as_newlines(query)
+            .and_then(|reading| detect_dangerous_reading(&reading))
+    })
+}
+
+fn detect_dangerous_reading(query: &str) -> Option<DangerousQueryKind> {
+    // The dialect is unknown here. Whether a backslash escapes a quote changes
+    // where a string ends, so split both ways and judge every statement either
+    // reading finds: a dangerous statement is never hidden by the wrong guess.
+    let escaping = split_executable_statements(query, true);
+    let literal = split_executable_statements(query, false);
+
+    if escaping.len() > 1 || literal.len() > 1 {
+        return escaping
+            .iter()
+            .chain(&literal)
+            .any(|statement| detect_dangerous_single(statement).is_some())
+            .then_some(DangerousQueryKind::Script);
     }
 
-    let statements: Vec<&str> = clean
-        .split(';')
-        .map(strip_leading_comments)
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if statements.is_empty() {
-        return None;
-    }
-
-    if statements.len() > 1 {
-        for stmt in &statements {
-            if detect_dangerous_single(stmt).is_some() {
-                return Some(DangerousQueryKind::Script);
-            }
-        }
-        return None;
-    }
-
-    statements
+    escaping
         .first()
-        .and_then(|&statement| detect_dangerous_single(statement))
+        .and_then(|statement| detect_dangerous_single(statement))
+}
+
+fn split_executable_statements(query: &str, backslash_escapes: bool) -> Vec<&str> {
+    let options = SqlSplitOptions {
+        string_backslash_escapes: backslash_escapes,
+    };
+
+    sql_statement_ranges(query, options)
+        .into_iter()
+        .filter_map(|range| query.get(range))
+        .filter(|statement| holds_code(statement))
+        .collect()
 }
 
 /// Unified entry point for shared SQL dangerous-query checks.
@@ -1522,30 +1664,124 @@ pub fn detect_dangerous_query(query: &str) -> Option<DangerousQueryKind> {
 }
 
 fn detect_dangerous_single(sql: &str) -> Option<DangerousQueryKind> {
-    let normalized = sql.trim().to_lowercase();
-    let main_stmt = skip_cte_prefix(&normalized);
-
-    if main_stmt.starts_with("delete") && !contains_where_clause(&normalized) {
-        return Some(DangerousQueryKind::DeleteNoWhere);
+    if let Some(body) = do_block_body(strip_leading_comments(sql)) {
+        return do_body_is_dangerous(&body).then_some(DangerousQueryKind::Script);
     }
 
-    if main_stmt.starts_with("update") && !contains_where_clause(&normalized) {
-        return Some(DangerousQueryKind::UpdateNoWhere);
+    detect_dangerous_statement(sql)
+}
+
+/// The code of a PostgreSQL `DO` statement, which the server runs: a
+/// dollar-quoted or single-quoted body, with an optional `LANGUAGE` clause
+/// before it. A dollar-quoted literal anywhere else is inert text and is not
+/// returned.
+fn do_block_body(sql: &str) -> Option<String> {
+    let (keyword, mut rest) = split_leading_word(sql.trim_start());
+    if !keyword.eq_ignore_ascii_case("do") {
+        return None;
     }
 
-    if main_stmt.starts_with("truncate") {
-        return Some(DangerousQueryKind::Truncate);
+    loop {
+        rest = rest.trim_start();
+        let (word, after) = split_leading_word(rest);
+        if !word.eq_ignore_ascii_case("language") {
+            break;
+        }
+        let after = after.trim_start();
+        rest = match after.strip_prefix('\'') {
+            Some(quoted) => quoted.split_once('\'').map_or("", |(_, tail)| tail),
+            None => split_leading_word(after).1,
+        };
     }
 
-    if main_stmt.starts_with("drop") {
-        return Some(DangerousQueryKind::Drop);
+    let rest = rest.trim_start();
+    if rest.starts_with('$') {
+        return dollar_quoted_body(rest);
+    }
+    let literal = rest
+        .strip_prefix('E')
+        .or_else(|| rest.strip_prefix('e'))
+        .unwrap_or(rest);
+    literal.strip_prefix('\'').map(single_quoted_body)
+}
+
+fn split_leading_word(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
+/// The text between `$tag$` and its closing tag, or to the end when the
+/// literal is unterminated (a dangerous tail is never hidden by that).
+fn dollar_quoted_body(text: &str) -> Option<String> {
+    let tag_end = 1 + text[1..].find('$')?;
+    let name = &text[1..tag_end];
+    let valid_name = name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    if !valid_name {
+        return None;
     }
 
-    if main_stmt.starts_with("alter") {
-        return Some(DangerousQueryKind::Alter);
+    let tag = &text[..=tag_end];
+    let body = &text[tag_end + 1..];
+    Some(
+        body.split_once(tag)
+            .map_or(body, |(inner, _)| inner)
+            .to_string(),
+    )
+}
+
+/// The text of a single-quoted literal whose opening quote is consumed, with
+/// `''` read as one quote.
+fn single_quoted_body(text: &str) -> String {
+    let mut body = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                body.push('\'');
+            }
+            '\'' => break,
+            _ => body.push(c),
+        }
+    }
+    body
+}
+
+/// True when a statement of a `DO` body is one the editor would confirm.
+/// PL/pgSQL puts statements after `BEGIN`, `THEN`, `ELSE` and `LOOP` inside
+/// the same `;`-separated fragment, so each fragment is also judged from
+/// after each of those words.
+fn do_body_is_dangerous(body: &str) -> bool {
+    [true, false]
+        .into_iter()
+        .flat_map(|backslash_escapes| split_executable_statements(body, backslash_escapes))
+        .any(|fragment| {
+            plpgsql_statement_candidates(fragment)
+                .iter()
+                .any(|candidate| detect_dangerous_single(candidate).is_some())
+        })
+}
+
+fn plpgsql_statement_candidates(fragment: &str) -> Vec<String> {
+    let stripped = strip_single_quoted_literals(fragment);
+    let mut candidates = vec![stripped.clone()];
+    let mut word_start = None;
+
+    for (index, c) in stripped.char_indices().chain([(stripped.len(), ' ')]) {
+        if c.is_alphanumeric() || c == '_' {
+            word_start.get_or_insert(index);
+        } else if let Some(start) = word_start.take() {
+            let word = stripped[start..index].to_lowercase();
+            if matches!(word.as_str(), "begin" | "then" | "else" | "loop") {
+                candidates.push(stripped[index..].to_string());
+            }
+        }
     }
 
-    None
+    candidates
 }
 
 fn skip_cte_prefix(sql: &str) -> &str {
@@ -1649,22 +1885,19 @@ fn is_empty_filter(args_start: &str) -> bool {
         return true;
     }
 
-    if let Some(brace_end) = trimmed.find('}') {
-        let inside = &trimmed[1..brace_end];
-        if inside.trim().is_empty() {
-            return true;
-        }
-    }
-
-    false
+    trimmed
+        .find('}')
+        .and_then(|brace_end| trimmed.get(1..brace_end))
+        .is_some_and(|inside| inside.trim().is_empty())
 }
 
-/// Strip leading SQL comments (line and block).
+/// Strip leading SQL comments (line and block) and a byte order mark, which a
+/// script opened from a file may start with.
 ///
 /// Returns the SQL after removing leading `-- ...` and `/* ... */` comments.
 /// If a block comment is incomplete, returns empty string (safe default).
 pub fn strip_leading_comments(sql: &str) -> &str {
-    let mut s = sql.trim_start();
+    let mut s = sql.trim_start().trim_start_matches('\u{feff}').trim_start();
 
     loop {
         if s.starts_with("--") {
@@ -1739,6 +1972,39 @@ mod tests {
             ExecutionClassification::Read,
             "a read cannot carry a write behind it"
         );
+    }
+
+    #[test]
+    fn a_comment_ending_at_a_carriage_return_does_not_skip_confirmation() {
+        for sql in [
+            "-- c\rDELETE FROM t",
+            "SELECT 1 -- c\r; DELETE FROM t",
+            "DO $$ BEGIN -- c\rDELETE FROM t; END $$",
+        ] {
+            assert!(detect_dangerous_query(sql).is_some(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_statements_ask_for_no_new_confirmation() {
+        for sql in [
+            "UPDATE t SET [Customer's Name] = 'x' WHERE id = 1",
+            "DELETE FROM [O'Brien] WHERE id = 1",
+            "-- note\r\nDELETE FROM t\r\nWHERE id = 1",
+        ] {
+            assert_eq!(detect_dangerous_query(sql), None, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_mongo_filters_do_not_panic() {
+        for query in [
+            "db.u.updateMany(}",
+            "db.u.deleteMany(}",
+            "db.u.updateMany(\u{e9}}",
+        ] {
+            classify_query_for_language(&QueryLanguage::MongoQuery, query);
+        }
     }
 
     // ==================== DELETE tests ====================
@@ -2004,6 +2270,94 @@ mod tests {
             detect_dangerous_query(sql),
             Some(DangerousQueryKind::Script)
         );
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_comment_does_not_make_a_script_dangerous() {
+        for sql in [
+            "SELECT 1; /* ; DROP TABLE t; */ SELECT 2",
+            "SELECT 1; -- ; DROP TABLE t;\nSELECT 2",
+            "SELECT 1; SELECT ';DELETE FROM t;'",
+            "SELECT 1; SELECT \"a;b\" FROM t",
+        ] {
+            assert_eq!(detect_dangerous_query(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_real_dangerous_statement_after_a_comment_is_still_a_script() {
+        for sql in [
+            "SELECT 1; /* note */ DELETE FROM t",
+            "DELETE FROM t; SELECT 1",
+            "SELECT 'it''s; fine'; DROP TABLE t",
+            "SELECT '\\'; DROP TABLE t; --'",
+        ] {
+            assert_eq!(
+                detect_dangerous_query(sql),
+                Some(DangerousQueryKind::Script),
+                "{sql}"
+            );
+        }
+    }
+
+    // ==================== DO block tests ====================
+
+    #[test]
+    fn do_block_with_a_dangerous_statement_in_a_dollar_quoted_body_is_a_script() {
+        for query in [
+            "DO $$ BEGIN PERFORM 1; DELETE FROM t; END $$;",
+            "DO $body$ BEGIN PERFORM 1; DELETE FROM t; END $body$;",
+            "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; DELETE FROM t; END $$;",
+            "do $$ begin delete from t; end $$",
+            "DO $$ BEGIN DROP TABLE t; END $$",
+            "DO $$ BEGIN IF true THEN TRUNCATE t; END IF; END $$",
+            "DO $$ DECLARE n int; BEGIN UPDATE t SET a = 1; END $$",
+            "SELECT 1; DO $$ BEGIN PERFORM 1; DELETE FROM t; END $$",
+        ] {
+            assert_eq!(
+                detect_dangerous_query(query),
+                Some(DangerousQueryKind::Script),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn do_block_with_a_dangerous_statement_in_a_single_quoted_body_is_a_script() {
+        for query in [
+            "DO 'BEGIN PERFORM 1; DELETE FROM t; END';",
+            "DO LANGUAGE plpgsql 'BEGIN DELETE FROM t; END'",
+            "DO 'BEGIN RAISE NOTICE ''hi''; DELETE FROM t; END'",
+        ] {
+            assert_eq!(
+                detect_dangerous_query(query),
+                Some(DangerousQueryKind::Script),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn do_block_with_only_safe_statements_is_safe() {
+        for query in [
+            "DO $$ BEGIN PERFORM 1; DELETE FROM t WHERE id = 1; END $$;",
+            "DO $tag$ BEGIN RAISE NOTICE 'then delete from t'; END $tag$",
+            "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$",
+            "DO 'BEGIN PERFORM 1; END'",
+        ] {
+            assert_eq!(detect_dangerous_query(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn an_inert_dollar_quoted_literal_stays_safe() {
+        for query in [
+            "SELECT $$; DELETE FROM t;$$",
+            "SELECT $tag$; DROP TABLE t;$tag$",
+            "INSERT INTO notes VALUES ($$do $$ begin delete from t; end $$$$)",
+        ] {
+            assert_eq!(detect_dangerous_query(query), None, "{query}");
+        }
     }
 
     #[test]
@@ -2507,6 +2861,85 @@ END $$;"#;
             classify_query_for_language(&QueryLanguage::RedisCommands, "CONFIG SET a b"),
             ExecutionClassification::Admin
         );
+    }
+
+    #[test]
+    fn mongo_create_collection_without_a_service_is_admin_safe() {
+        let classify = |query: &str| classify_query_for_language(&QueryLanguage::MongoQuery, query);
+
+        assert_eq!(
+            classify("db.createCollection('audit')"),
+            ExecutionClassification::AdminSafe
+        );
+        assert_eq!(
+            classify("db.users.drop()"),
+            ExecutionClassification::Destructive
+        );
+        assert_eq!(
+            classify("db.dropDatabase()"),
+            ExecutionClassification::Destructive
+        );
+        assert_eq!(
+            classify("db.users.deleteOne({a: 1})"),
+            ExecutionClassification::Write
+        );
+        assert_eq!(
+            classify("db.users.insertOne({a: 1})"),
+            ExecutionClassification::Write
+        );
+    }
+
+    #[test]
+    fn redis_server_and_session_commands_are_admin() {
+        let classify =
+            |query: &str| classify_query_for_language(&QueryLanguage::RedisCommands, query);
+
+        for command in [
+            "TFUNCTION LOAD code",
+            "TFCALL lib.f 0",
+            "TFCALLASYNC lib.f 0",
+            "RG.PYEXECUTE code",
+            "FT.CONFIG SET a b",
+            "SENTINEL MASTERS",
+            "AUTH secret",
+            "HELLO 3",
+            "RESET",
+            "PFDEBUG GETREG k",
+            "COMMANDLOG GET",
+            "MEMORY PURGE",
+            "\"memory\" 'PURGE';",
+            "# note\nMEMORY purge",
+        ] {
+            assert_eq!(
+                classify(command),
+                ExecutionClassification::Admin,
+                "{command}"
+            );
+        }
+
+        for command in ["MEMORY USAGE k", "MEMORY STATS", "SET purge 1", "MEMORY"] {
+            assert_eq!(
+                classify(command),
+                ExecutionClassification::Write,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn cql_and_cypher_ask_the_driver_service() {
+        let service = DestructiveOnDropService;
+
+        for language in [QueryLanguage::Cql, QueryLanguage::Cypher] {
+            assert_eq!(
+                classify_query_for_language_with_service(&language, "DROP x", Some(&service)),
+                ExecutionClassification::Destructive
+            );
+            assert_eq!(
+                classify_query_for_language(&language, "DROP x"),
+                ExecutionClassification::Write
+            );
+        }
     }
 
     #[test]

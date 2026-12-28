@@ -16,7 +16,7 @@ pub struct SavedQueriesRepository {
 }
 
 impl SavedQueriesRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 
@@ -422,7 +422,7 @@ impl SavedQueriesRepository {
 }
 
 /// DTO for saved query folders.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedQueryFolderDto {
     pub id: String,
     pub parent_id: Option<String>,
@@ -433,7 +433,7 @@ pub struct SavedQueryFolderDto {
 }
 
 /// DTO for saved queries.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedQueryDto {
     pub id: String,
     pub folder_id: Option<String>,
@@ -471,8 +471,20 @@ mod tests {
     fn temp_db(name: &str) -> std::path::PathBuf {
         let path =
             std::env::temp_dir().join(format!("dbflux_repo_sq_{}_{}", name, std::process::id()));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
         path
     }

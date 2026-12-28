@@ -124,6 +124,15 @@ Un host elimina su archivo de socket al cerrarse. Un archivo de socket del mismo
 usuario que dejó un host caído se reemplaza en el siguiente bind; nunca se
 elimina un socket activo ni un archivo que no sea un socket.
 
+### Quién puede ser dueño del socket de un servicio
+
+Los nombres de socket son predecibles y en Linux no tienen permisos de archivo, así que otro usuario local podría enlazar uno antes. En Linux y macOS, antes de escribir nada (incluido el token de autenticación), DBFlux le pregunta al kernel qué usuario es dueño del proceso que escucha en el socket. Si no es el usuario con el que corre DBFlux, o no se puede averiguar, DBFlux cierra la conexión con un error. Esto vale para las conexiones de drivers, auth providers, secret providers y app-control.
+
+- Ejecuta un servicio iniciado externamente con el mismo usuario que DBFlux. Un servicio que corre como `root` o como cuenta de servicio se rechaza.
+- Un socket activado por el gestor de servicios del sistema pertenece a `root` y se rechaza; usa una unidad de usuario.
+- En Linux, un servicio cuyo proceso no es visible desde el namespace de PID de DBFlux (por ejemplo, DBFlux se ejecuta en un contenedor y el servicio no), o cuyo usuario no está mapeado en su namespace de usuario, no se puede identificar y se rechaza.
+- Las named pipes de Windows no se comprueban.
+
 ## Configuración en runtime
 
 Almacenamiento primario: `~/.local/share/dbflux/dbflux.db` (`cfg_services`,
@@ -535,6 +544,8 @@ El formulario de conexión mostrado en DBFlux se construye a partir de
   `DbConfig::External.values` en el JSON de profile de `OpenSession`.
 
 Si `form_definition.tabs` está vacío, el formulario de conexión no mostrará
+
+Una sección cuyo `icon` es `Startup` declara que sus campos ejecutan o cargan algo al abrir la conexión. DBFlux los quita de una conexión importada salvo que el usuario lo permita, así que coloca ahí todos esos campos. Un campo de tipo `AuthProfileRef` se trata igual.
 ningún input específico del driver.
 
 ## Ciclo de vida de la sesión

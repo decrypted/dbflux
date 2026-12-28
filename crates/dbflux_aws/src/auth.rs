@@ -89,11 +89,22 @@ pub struct SsoLoginHandle {
 /// during that scan. Returning `false` aborts the login at once and makes this
 /// function return a cancellation error. The same error is returned when the
 /// login is aborted during the scan.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn start_sso_login_blocking(
     profile_name: &str,
     on_abort_ready: impl FnOnce(&std::sync::mpsc::SyncSender<()>) -> bool,
 ) -> Result<SsoLoginHandle, DbError> {
     use std::process::{Command, Stdio};
+
+    crate::egress::refuse_in_daemon_mode(
+        "AWS SSO login",
+        "it runs the `aws` command line tool and waits for a person at a browser, outside \
+         the verified HTTP client; log in on a machine with a browser and give the daemon \
+         the resulting credentials, or use static keys, a role or a web identity",
+    )?;
 
     log::debug!(
         "Spawning 'aws sso login --no-browser --use-device-code --profile {}'",
@@ -237,6 +248,10 @@ pub fn start_sso_login_blocking(
                     if let Ok(mut guard) = child_for_reader.lock()
                         && let Some(mut child) = guard.take()
                     {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                        )]
                         let _ = child.kill();
                     }
                     return;
@@ -978,34 +993,6 @@ fn aws_edit_capabilities() -> AuthEditCapabilities {
     }
 }
 
-fn aws_profile_name_fallback_allowed(profile: &AuthProfile) -> bool {
-    matches!(
-        profile.provider_id.as_str(),
-        "aws-sso" | "aws-shared-credentials"
-    )
-}
-
-fn effective_aws_profile_name(profile: &AuthProfile) -> Option<&str> {
-    if let Some(profile_name) = profile
-        .fields
-        .get("profile_name")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Some(profile_name);
-    }
-
-    if aws_profile_name_fallback_allowed(profile) {
-        let fallback = profile.name.trim();
-        if !fallback.is_empty() {
-            return Some(fallback);
-        }
-    }
-
-    None
-}
-
 const FALLBACK_REGION: &str = "us-east-1";
 
 fn configured_region(profile: &AuthProfile) -> Option<&str> {
@@ -1016,11 +1003,27 @@ fn configured_region(profile: &AuthProfile) -> Option<&str> {
         .filter(|region| !region.is_empty())
 }
 
+/// AWS SSO and shared credentials profiles historically use their name as the SDK
+/// profile when the optional profile_name field is empty.
+pub fn aws_profile_name(profile: &AuthProfile) -> Option<&str> {
+    profile
+        .fields
+        .get("profile_name")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let name = profile.name.trim();
+            (matches!(
+                profile.provider_id.as_str(),
+                "aws-sso" | "aws-shared-credentials"
+            ) && !name.is_empty())
+            .then_some(name)
+        })
+}
+
 fn profile_name_and_region(profile: &AuthProfile) -> (Option<&str>, Option<&str>) {
-    (
-        effective_aws_profile_name(profile),
-        configured_region(profile),
-    )
+    (aws_profile_name(profile), configured_region(profile))
 }
 
 fn region_provider(
@@ -1036,6 +1039,22 @@ fn sdk_region_provider(
     configured: Option<&str>,
     profile_name: Option<&str>,
 ) -> RegionProviderChain {
+    // The default chain can ask the instance metadata service for a region,
+    // over plain http and with the SDK's own client. A daemon's chain is the
+    // configured region, the environment, the selected profile and then the
+    // fallback, with no network step.
+    if crate::egress::is_daemon_mode() {
+        let mut profile_regions = aws_config::profile::ProfileFileRegionProvider::builder();
+        if let Some(name) = profile_name {
+            profile_regions = profile_regions.profile_name(name);
+        }
+        return RegionProviderChain::first_try(
+            configured.map(|region| Region::new(region.to_owned())),
+        )
+        .or_else(aws_config::environment::region::EnvironmentVariableRegionProvider::new())
+        .or_else(profile_regions.build())
+        .or_else(Region::from_static(FALLBACK_REGION));
+    }
     let mut default_chain = DefaultRegionChain::builder();
 
     if let Some(name) = profile_name {
@@ -1043,6 +1062,79 @@ fn sdk_region_provider(
     }
 
     region_provider(configured, default_chain.build())
+}
+
+/// The SDK's default chain, loaded through this process's egress for each
+/// handshake, so a daemon refuses what it refuses for every other AWS call.
+pub fn default_chain_credentials() -> aws_sdk_sts::config::SharedCredentialsProvider {
+    use aws_credential_types::provider::error::CredentialsError;
+    use aws_credential_types::{
+        credential_fn::provide_credentials_fn,
+        provider::{ProvideCredentials, SharedCredentialsProvider},
+    };
+
+    SharedCredentialsProvider::new(provide_credentials_fn(|| async {
+        let loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+        let config = crate::egress::process_egress()
+            .load_configured(loader, None)
+            .await
+            .map_err(CredentialsError::provider_error)?;
+        config
+            .credentials_provider()
+            .ok_or_else(|| CredentialsError::not_loaded("no credential provider configured"))?
+            .provide_credentials()
+            .await
+    }))
+}
+
+/// Resolve the selected SDK profile anew for each database authentication handshake.
+pub fn named_profile_credentials(
+    name: &str,
+    region: Option<&str>,
+) -> aws_sdk_sts::config::SharedCredentialsProvider {
+    use aws_config::{profile::ProfileFileCredentialsProvider, provider_config::ProviderConfig};
+    use aws_credential_types::{
+        credential_fn::provide_credentials_fn, provider::SharedCredentialsProvider,
+    };
+
+    let name = name.to_owned();
+    let region = region.map(str::to_owned);
+    SharedCredentialsProvider::new(provide_credentials_fn(move || {
+        let regions = sdk_region_provider(region.as_deref(), Some(&name));
+        let name = name.clone();
+        async move {
+            let egress = crate::egress::process_egress();
+            // A profile that runs a command, or names an endpoint, is refused
+            // in a daemon before the provider reads it.
+            egress
+                .check_shared_config_files(
+                    &aws_types::os_shim_internal::Env::real(),
+                    &aws_types::os_shim_internal::Fs::real(),
+                    Some(&name),
+                    crate::egress::CredentialSource::Chain,
+                )
+                .await
+                .map_err(aws_credential_types::provider::error::CredentialsError::provider_error)?;
+            let provider_config = match egress.http_client() {
+                Ok(Some(client)) => ProviderConfig::without_region().with_http_client(client),
+                Ok(None) => ProviderConfig::without_region(),
+                Err(error) => {
+                    return Err(
+                        aws_credential_types::provider::error::CredentialsError::provider_error(
+                            error,
+                        ),
+                    );
+                }
+            };
+            // A named profile must not be shadowed by credentials exported for another account.
+            ProfileFileCredentialsProvider::builder()
+                .configure(&provider_config.with_region(regions.region().await))
+                .profile_name(name)
+                .build()
+                .provide_credentials()
+                .await
+        }
+    }))
 }
 
 fn build_aws_value_providers_blocking(
@@ -1063,7 +1155,7 @@ fn build_aws_value_providers_blocking(
             ))
         })?;
 
-    let sdk_config = runtime.block_on(load_value_source_sdk_config(profile_name, region, None));
+    let sdk_config = runtime.block_on(load_value_source_sdk_config(profile_name, region, None))?;
 
     Ok((
         AwsSecretsManagerProvider::new(sdk_config.clone()),
@@ -1081,10 +1173,10 @@ async fn load_value_source_sdk_config(
     profile_name: Option<String>,
     region: RegionProviderChain,
     profile_files: Option<aws_runtime::env_config::file::EnvConfigFiles>,
-) -> aws_config::SdkConfig {
+) -> Result<aws_config::SdkConfig, DbError> {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest()).region(region);
 
-    if let Some(name) = profile_name {
+    if let Some(name) = &profile_name {
         loader = loader.profile_name(name);
     }
 
@@ -1092,7 +1184,9 @@ async fn load_value_source_sdk_config(
         loader = loader.profile_files(files);
     }
 
-    loader.load().await
+    crate::egress::process_egress()
+        .load_configured(loader, profile_name.as_deref())
+        .await
 }
 
 const ENDPOINT_URL_FIELD: &str = "endpoint_url";
@@ -1143,6 +1237,10 @@ fn new_profile_endpoint_url(profile: &AuthProfile) -> String {
 /// Builds an `SdkConfig` from explicit static credentials stored in the
 /// auth profile's `fields` map, bypassing the default credential chain.
 ///
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 #[async_trait::async_trait]
 impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
     fn provider_id(&self) -> &'static str {
@@ -1170,7 +1268,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
     }
 
     async fn validate_session(&self, profile: &AuthProfile) -> Result<AuthSessionState, DbError> {
-        let profile_name = effective_aws_profile_name(profile).unwrap_or("");
+        let profile_name = aws_profile_name(profile).unwrap_or("");
         let sso_start_url = profile
             .fields
             .get("sso_start_url")
@@ -1185,6 +1283,11 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
             return Ok(AuthSessionState::LoginRequired);
         };
 
+        // A daemon only reads the cache the desktop's login filled.
+        if crate::egress::is_daemon_mode() {
+            return validate_sso_session(&url);
+        }
+
         Ok(validate_or_refresh_sso_session(
             &sso_cache_dir(),
             &url,
@@ -1198,7 +1301,12 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         profile: &AuthProfile,
         url_callback: UrlCallback,
     ) -> Result<AuthSession, DbError> {
-        let profile_name = effective_aws_profile_name(profile)
+        crate::egress::refuse_in_daemon_mode(
+            "AWS SSO login",
+            "it needs a person at a browser and runs the `aws` command line tool; an SSO \
+             session already in the token cache is used, an expired one is not renewed",
+        )?;
+        let profile_name = aws_profile_name(profile)
             .map(ToOwned::to_owned)
             .unwrap_or_default();
         let raw_sso_start_url = profile
@@ -1491,9 +1599,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         profile: &AuthProfile,
         request: FetchOptionsRequest,
     ) -> Result<FetchOptionsResponse, FetchOptionsError> {
-        let profile_name = effective_aws_profile_name(profile)
-            .unwrap_or("")
-            .to_string();
+        let profile_name = aws_profile_name(profile).unwrap_or("").to_string();
         let region = profile
             .fields
             .get("region")
@@ -1599,6 +1705,10 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
                 _ => unreachable!("field_id validated above"),
             };
 
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = result_tx.send(result);
         });
 
@@ -1748,6 +1858,10 @@ impl dbflux_core::auth::DynAuthProvider for AwsSharedCredentialsAuthProvider {
     /// Secret fields: `aws_secret_access_key` and `aws_session_token` transit
     /// only transiently inside the write transform and are never persisted to
     /// DBFlux storage or logs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn save_edit(
         &self,
         name: &str,
@@ -2294,7 +2408,7 @@ fn sso_cache_state_from_contents(
 /// is safe to call from async contexts without an active Tokio reactor
 /// (e.g. the GPUI background executor).
 async fn resolve_aws_credentials(profile: &AuthProfile) -> Result<ResolvedCredentials, DbError> {
-    let profile_name = effective_aws_profile_name(profile).map(ToOwned::to_owned);
+    let profile_name = aws_profile_name(profile).map(ToOwned::to_owned);
     let region = configured_region(profile).map(ToOwned::to_owned);
 
     log::debug!(
@@ -2327,6 +2441,10 @@ where
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
 
     std::thread::spawn(move || {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the receiver is gone when the caller gave up waiting"
+        )]
         let _ = result_tx.send(work());
     });
 
@@ -2372,11 +2490,13 @@ fn resolve_aws_credentials_blocking(
         let mut config_loader =
             aws_config::defaults(aws_config::BehaviorVersion::latest()).region(region_provider);
 
-        if let Some(name) = profile_name {
+        if let Some(name) = &profile_name {
             config_loader = config_loader.profile_name(name);
         }
 
-        let sdk_config = config_loader.load().await;
+        let sdk_config = crate::egress::process_egress()
+            .load_configured(config_loader, profile_name.as_deref())
+            .await?;
         let region = sdk_config
             .region()
             .map(ToString::to_string)
@@ -2807,6 +2927,10 @@ impl std::future::Future for SleepFuture {
 
                 std::thread::spawn(move || {
                     std::thread::sleep(duration);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                    )]
                     let _ = tx.send(());
                     waker.wake();
                 });
@@ -4810,6 +4934,7 @@ sso_region = us-east-1
     fn value_source_sdk_config_scopes_services_endpoint_to_value_source_clients() {
         use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
 
+        let _sockets = crate::SOCKET_TESTS.blocking_lock();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4841,7 +4966,8 @@ sso_region = us-east-1
                 sdk_region_provider(Some("us-east-1"), Some("local")),
                 Some(profile_files),
             )
-            .await;
+            .await
+            .unwrap();
 
             // Services without a `[services]` entry, such as DynamoDB, fall
             // back to this profile-wide endpoint, which must stay unset.
@@ -5257,13 +5383,14 @@ sso_region = us-east-1
             .write_all(response.as_bytes())
             .await
             .expect("write response");
-        let _ = stream.shutdown().await;
+        stream.shutdown().await.expect("close response");
 
         String::from_utf8_lossy(&request).to_string()
     }
 
     #[test]
     fn oidc_refresher_renews_the_cache_through_create_token() {
+        let _sockets = crate::SOCKET_TESTS.blocking_lock();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

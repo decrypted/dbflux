@@ -153,6 +153,15 @@ async fn wait_for_connection_teardown(
 }
 
 impl Sidebar {
+    /// Forgets the profile's last connect failure without reconnecting, so
+    /// its error block and indicator leave the tree.
+    pub(crate) fn dismiss_connect_failure(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
+        self.app_state.update(cx, |state, cx| {
+            state.clear_connect_failure(profile_id);
+            cx.emit(AppStateChanged);
+        });
+    }
+
     pub fn connect_to_profile(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
         let (prompt, remembered_password) = {
             let state = self.app_state.read(cx);
@@ -243,111 +252,6 @@ impl Sidebar {
         // returned before reaching that point.
         self.startup_connects.remove(&profile_id);
         None
-    }
-
-    /// Turns a connect refused for an unknown SSH host key into a request to
-    /// confirm the key. Returns `false` (the caller shows the error) for any
-    /// other error, and for a connect on startup: nobody is watching that
-    /// one, so it keeps the refusal, whose text says how to connect once by
-    /// hand to review the key.
-    pub(crate) fn offer_host_key_trust(
-        &mut self,
-        profile_id: Uuid,
-        error: &str,
-        from_startup: bool,
-        password: Option<SecretString>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if from_startup {
-            return false;
-        }
-        let Some(key) = dbflux_ssh::unknown_host_key_in_error(error) else {
-            return false;
-        };
-        let prompt = crate::HostKeyPrompt {
-            profile_id,
-            key,
-            password,
-        };
-        let prompts = &mut self.host_key_prompts;
-        match &mut prompts.current {
-            // The same refusal again: only the password of the latest attempt
-            // changes. A different key for that profile waits like any other,
-            // so the shown prompt and its key never come apart.
-            Some(current) if current.profile_id == profile_id && current.key == prompt.key => {
-                current.password = prompt.password;
-            }
-            Some(_) => {
-                // One prompt at a time: this one waits its turn instead of
-                // being dropped, and keeps its own password for the retry.
-                prompts
-                    .queued
-                    .retain(|queued| queued.profile_id != profile_id);
-                prompts.queued.push_back(prompt);
-            }
-            None => self.show_host_key_prompt(prompt, cx),
-        }
-        true
-    }
-
-    fn show_host_key_prompt(&mut self, prompt: crate::HostKeyPrompt, cx: &mut Context<Self>) {
-        cx.emit(SidebarEvent::RequestHostKeyTrust {
-            profile_id: prompt.profile_id,
-            key: prompt.key.clone(),
-        });
-        self.host_key_prompts.current = Some(prompt);
-    }
-
-    /// The host answered the shown prompt: `trusted` after its key was
-    /// pinned. A trusted profile connects again with the password of its
-    /// refused attempt. Queued refusals for the same host and key follow
-    /// that answer; the next other one is shown.
-    pub fn resolve_host_key_prompt(&mut self, trusted: bool, cx: &mut Context<Self>) {
-        let Some(answered) = self.host_key_prompts.current.take() else {
-            return;
-        };
-        let mut retries = Vec::new();
-        if trusted {
-            retries.push((answered.profile_id, answered.password));
-        }
-        while let Some(next) = self.host_key_prompts.queued.pop_front() {
-            if !self.waits_for_host_key(next.profile_id, cx) {
-                continue;
-            }
-            if next.key == answered.key {
-                // Declined: the profile keeps its recorded connect failure.
-                if trusted {
-                    retries.push((next.profile_id, next.password));
-                }
-                continue;
-            }
-            if !next.key.is_pending() {
-                // Settled elsewhere (trusted from the connection manager, or
-                // dismissed): connecting again either connects or asks anew.
-                retries.push((next.profile_id, next.password));
-                continue;
-            }
-            self.show_host_key_prompt(next, cx);
-            break;
-        }
-        let mut retried = std::collections::HashSet::new();
-        for (profile_id, password) in retries {
-            if retried.insert(profile_id) {
-                self.connect_to_profile_inner(profile_id, None, false, password, cx);
-            }
-        }
-    }
-
-    /// A queued refusal is moot once its profile was deleted or is connected
-    /// or connecting again.
-    fn waits_for_host_key(&self, profile_id: Uuid, cx: &Context<Self>) -> bool {
-        let state = self.app_state.read(cx);
-        state
-            .profiles()
-            .iter()
-            .any(|profile| profile.id == profile_id)
-            && !state.connections().contains_key(&profile_id)
-            && !state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id))
     }
 
     /// Shows a startup notice without replacing one that has not been shown
@@ -479,7 +383,7 @@ impl Sidebar {
         };
 
         if uses_pipeline {
-            self.connect_via_pipeline(profile_id, password, from_startup, cx);
+            self.connect_via_pipeline(profile_id, password, cx);
             return;
         }
 
@@ -572,6 +476,10 @@ impl Sidebar {
         self.disconnect_profile(profile_id, cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn disconnect_profile(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
         let Some(profile) = self
             .app_state
@@ -699,6 +607,12 @@ impl Sidebar {
                 event.connection_id = Some(profile_id.to_string());
                 event.driver_id = disconnect_driver_id.clone();
                 event.summary = format!("Disconnected from '{}'", profile_name);
+                let event = event.with_environment(
+                    app_state
+                        .read(cx)
+                        .environment_audit(profile_id, None)
+                        .as_ref(),
+                );
                 if let Err(e) = audit_service.record(event) {
                     log::warn!("Failed to record disconnect audit event: {}", e);
                 }
@@ -891,6 +805,11 @@ impl Sidebar {
     }
 
     pub(crate) fn edit_profile(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
+        // A machine's profile is edited on the machine.
+        if self.app_state.read(cx).is_remote_profile(profile_id) {
+            return;
+        }
+
         let profile_exists = self
             .app_state
             .read(cx)

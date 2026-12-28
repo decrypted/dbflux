@@ -37,6 +37,10 @@ fn allow_engine(tool: &str, class: ExecutionClassification) -> PolicyEngine {
 
 fn fresh_audit_service(file_name: &str) -> AuditService {
     let path = dbflux_audit::temp_sqlite_path(file_name);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
     #[expect(
         clippy::expect_used,
@@ -94,6 +98,8 @@ fn authorization_denies_untrusted_and_audits_reason() {
             classification: ExecutionClassification::Read,
             mcp_enabled_for_connection: true,
             read_only_connection: false,
+            environment_decision: dbflux_core::EnvironmentDecision::Allow,
+            environment: None,
             correlation_id: None,
         },
         10,

@@ -1,6 +1,6 @@
 use super::edit_guard::OnStop;
 use super::expression_gate::HeldSave;
-use super::utils::{document_row_filter, value_to_json};
+use super::utils::{document_row_filter, inserted_value_json, value_to_json};
 use super::*;
 use super::{
     DataGridEvent, DataGridPanel, DataSource, PendingBatchRemaining, PendingDeleteConfirm,
@@ -239,6 +239,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_document_tree_inline_edit(
         &mut self,
         node_id: &NodeId,
@@ -301,6 +305,18 @@ impl DataGridPanel {
         let update = DocumentUpdate::new(collection.name.clone(), filter, update_doc)
             .with_database(collection.database.clone());
 
+        if !self.environment_allows_grid_write(
+            *profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "update_document",
+            &collection.name,
+            &update,
+            cx,
+        ) {
+            self.abandon_close_apply_independent(cx);
+            return;
+        }
+
         let (task_id, _cancel_token) = self.runner.start_mutation(
             TaskKind::Query,
             crate::labels::mutation_update_document_field_task_label(),
@@ -349,7 +365,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.runner.complete_mutation(task_id, cx);
                             panel.apply_inline_value_to_result(&node_id, &inline_value);
@@ -630,6 +646,20 @@ impl DataGridPanel {
         cx: &mut Context<Self>,
     ) {
         let RowSave { patch, sent } = save;
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "update_row",
+            &patch.table,
+            &patch,
+            cx,
+        ) {
+            if batch_owned {
+                self.abandon_close_apply(cx);
+            }
+            return;
+        }
+
         let Some(table_state) = self.grid_table.table_state.clone() else {
             return;
         };
@@ -701,6 +731,10 @@ impl DataGridPanel {
         .detach();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn save_document(
         &mut self,
         profile_id: Uuid,
@@ -756,6 +790,20 @@ impl DataGridPanel {
 
         let update = DocumentUpdate::new(collection.name.clone(), filter, update_doc)
             .with_database(collection.database.clone());
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "update_document",
+            &collection.name,
+            &update,
+            cx,
+        ) {
+            if batch_owned {
+                self.abandon_close_apply(cx);
+            }
+            return;
+        }
 
         let table_state_for_update = table_state.clone();
         table_state_for_update.update(cx, |state, cx| {
@@ -864,7 +912,7 @@ impl DataGridPanel {
             Ok(mut crud_result) => {
                 crate::result_warnings::handoff_crud_returning_result(
                     &mut crud_result,
-                    |warning| report_error(warning, cx),
+                    |warning| warning.report(cx),
                 );
 
                 let grid_columns: Vec<String> = self
@@ -1004,6 +1052,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn commit_insert_collection(
         &mut self,
         profile_id: Uuid,
@@ -1018,28 +1070,48 @@ impl DataGridPanel {
 
         let insert_data = {
             let state = table_state.read(cx);
-            state
-                .edit_buffer()
+            let buffer = state.edit_buffer();
+            let anchor_row = buffer
+                .pending_inserts()
+                .get(insert_idx)
+                .and_then(|insert| insert.insert_after());
+            buffer
                 .get_pending_insert_by_idx(insert_idx)
-                .map(|cells| cells.to_vec())
+                .map(|cells| (cells.to_vec(), anchor_row))
         };
 
-        let Some(cells) = insert_data else {
+        let Some((cells, anchor_row)) = insert_data else {
             return;
         };
+        let anchor_values = anchor_row.and_then(|row| self.result.rows.get(row));
 
         let mut doc = serde_json::Map::new();
         for (col_idx, cell) in cells.iter().enumerate() {
             if let Some(col) = self.result.columns.get(col_idx) {
                 let value = cell.to_value();
                 if !matches!(value, Value::Null) {
-                    doc.insert(col.name.clone(), value_to_json(&value));
+                    let anchor = anchor_values.and_then(|values| values.get(col_idx));
+                    doc.insert(col.name.clone(), inserted_value_json(&value, col, anchor));
                 }
             }
         }
 
         let insert = dbflux_core::DocumentInsert::one(collection.name.clone(), doc.into())
             .with_database(collection.database.clone());
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "insert_document",
+            &collection.name,
+            &insert,
+            cx,
+        ) {
+            if batch_owned {
+                self.abandon_close_apply(cx);
+            }
+            return;
+        }
 
         let (task_id, _cancel_token) = self.runner.start_mutation(
             TaskKind::Query,
@@ -1091,7 +1163,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.runner.complete_mutation(task_id, cx);
 
@@ -1134,6 +1206,10 @@ impl DataGridPanel {
         .detach();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn commit_insert_table(
         &mut self,
         profile_id: Uuid,
@@ -1164,6 +1240,20 @@ impl DataGridPanel {
                 ),
                 cx,
             );
+            return;
+        }
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "insert_row",
+            &table_ref.name,
+            &insert,
+            cx,
+        ) {
+            if batch_owned {
+                self.abandon_close_apply(cx);
+            }
             return;
         }
 
@@ -1221,7 +1311,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.runner.complete_mutation(task_id, cx);
 
@@ -1360,6 +1450,10 @@ impl DataGridPanel {
         self.pending_delete_confirm.is_some()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn commit_delete_collection(
         &mut self,
         profile_id: Uuid,
@@ -1397,6 +1491,18 @@ impl DataGridPanel {
 
         let delete = dbflux_core::DocumentDelete::new(collection.name.clone(), filter)
             .with_database(collection.database.clone());
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Destructive,
+            "delete_document",
+            &collection.name,
+            &delete,
+            cx,
+        ) {
+            self.abandon_close_apply_independent(cx);
+            return;
+        }
 
         let (task_id, _cancel_token) = self.runner.start_mutation(
             TaskKind::Query,
@@ -1446,7 +1552,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.runner.complete_mutation(task_id, cx);
 
@@ -1865,6 +1971,18 @@ impl DataGridPanel {
             return;
         };
 
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Destructive,
+            "delete_rows",
+            &table_ref.name,
+            &identities,
+            cx,
+        ) {
+            self.abandon_close_apply(cx);
+            return;
+        }
+
         let (task_id, _cancel_token) = self.runner.start_mutation(
             TaskKind::Query,
             crate::labels::mutation_delete_task_label(
@@ -1940,7 +2058,7 @@ impl DataGridPanel {
                 entity.update(cx, |panel, cx| {
                     crate::result_warnings::handoff_bulk_crud_returning_results(
                         &mut successful_results,
-                        |warning| report_error(warning, cx),
+                        |warning| warning.report(cx),
                     );
 
                     let outcome = BulkDeleteOutcome {
@@ -1959,6 +2077,10 @@ impl DataGridPanel {
     }
 
     /// Execute multiple document deletes for a collection in a single async block.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn commit_bulk_deletes_collection(
         &mut self,
         profile_id: Uuid,
@@ -2010,6 +2132,18 @@ impl DataGridPanel {
                 ),
                 cx,
             );
+            return;
+        }
+
+        if !self.environment_allows_grid_write(
+            profile_id,
+            dbflux_core::ExecutionClassification::Destructive,
+            "delete_documents",
+            &collection.name,
+            &filters,
+            cx,
+        ) {
+            self.abandon_close_apply(cx);
             return;
         }
 
@@ -2084,7 +2218,7 @@ impl DataGridPanel {
                 entity.update(cx, |panel, cx| {
                     crate::result_warnings::handoff_bulk_crud_returning_results(
                         &mut successful_results,
-                        |warning| report_error(warning, cx),
+                        |warning| warning.report(cx),
                     );
 
                     let outcome = BulkDeleteOutcome {

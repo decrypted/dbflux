@@ -13,7 +13,7 @@ pub struct ConnectionProfileDriverParamsRepository {
 }
 
 impl ConnectionProfileDriverParamsRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 
@@ -98,6 +98,10 @@ mod tests {
             "dbflux_driver_params_round_trip_{}.sqlite",
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test's own temporary files"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -135,8 +139,20 @@ mod tests {
                 .is_empty()
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test's own temporary files"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test's own temporary files"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test's own temporary files"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

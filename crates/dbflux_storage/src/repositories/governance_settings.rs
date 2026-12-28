@@ -17,8 +17,20 @@ pub struct GovernanceSettingsRepository {
 
 impl GovernanceSettingsRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
+    }
+
+    /// Opens a repository over its own connection to the database at `path`,
+    /// for a caller that has no [`crate::StorageRuntime`] on its thread.
+    pub fn open_at(path: &std::path::Path) -> Result<Self, StorageError> {
+        let connection = crate::sqlite::open_database(path)?;
+
+        // The connection never leaves the thread that opened it.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let connection = std::sync::Arc::new(connection);
+
+        Ok(Self::new(connection))
     }
 
     /// Borrows the underlying connection.
@@ -685,7 +697,7 @@ fn write_policy_classes(
 }
 
 /// DTO for cfg_governance_settings table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceSettingsDto {
     pub id: i64,
     pub mcp_enabled_by_default: i32,
@@ -693,7 +705,7 @@ pub struct GovernanceSettingsDto {
 }
 
 /// DTO for cfg_trusted_clients table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedClientDto {
     pub id: String,
     pub governance_id: i64,
@@ -704,7 +716,7 @@ pub struct TrustedClientDto {
 }
 
 /// DTO for cfg_policy_roles table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyRoleDto {
     pub id: String,
     pub governance_id: i64,
@@ -718,7 +730,7 @@ pub struct PolicyRoleDto {
 /// not as JSON columns on this struct. Migration 034 adds approval_classes in
 /// cfg_tool_policy_approval_classes: a class in `allowed_classes` is Allow, a
 /// class in `approval_classes` is Ask, and a class in neither is Deny.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicyDto {
     pub id: String,
     pub governance_id: i64,
@@ -741,8 +753,20 @@ mod tests {
             name,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
         path
     }
@@ -784,6 +808,10 @@ mod tests {
         assert_eq!(fetched_clients.len(), 1);
         assert_eq!(fetched_clients[0].client_id, "client-1");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -844,6 +872,10 @@ mod tests {
             vec!["admin"]
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -928,6 +960,10 @@ mod tests {
         );
         assert_eq!(fetched[0].allowed_tools, vec!["drop_table"]);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 }

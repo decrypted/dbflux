@@ -111,7 +111,7 @@ pub struct SavedChartsRepository {
 
 impl SavedChartsRepository {
     /// Creates a new repository wrapping the given shared connection.
-    pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
+    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self { conn }
     }
 
@@ -308,6 +308,10 @@ impl SavedChartsRepository {
     /// The parent row and every child table that cascades from it are written in one
     /// transaction. On any failure the entire operation is rolled back and the
     /// previous state is preserved.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn upsert(&self, chart: &SavedChartDto) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(lock_err)?;
         let now_ms = now_millis();
@@ -564,6 +568,10 @@ impl SavedChartsRepository {
     }
 
     // Attaches series and binding_y rows to a list of charts using two bulk SELECTs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn attach_children(
         &self,
         mut charts: Vec<SavedChartDto>,
@@ -1100,6 +1108,10 @@ mod tests {
             suffix,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
         path
     }
@@ -1548,7 +1560,7 @@ mod tests {
         }
 
         let path = temp_db("three_selects");
-        let conn = open_database(&path).expect("open");
+        let mut conn = open_database(&path).expect("open");
         MigrationRegistry::new().run_all(&conn).expect("migrate");
 
         let profile_id = Uuid::new_v4();
@@ -1595,7 +1607,8 @@ mod tests {
         }
 
         // Attach trace hook AFTER setup so we only count queries from list_full_for_dashboard.
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_hook));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_hook))
+            .expect("install trace hook");
         VIZ_SELECT_COUNT.with(|c| c.set(0));
 
         let conn = Arc::new(Mutex::new(conn));
@@ -1742,5 +1755,46 @@ mod tests {
             "re-upsert must replace old dimensions"
         );
         assert_eq!(loaded.metric_dimensions[0].dim_key, "Z-key");
+    }
+
+    #[test]
+    fn test_chart_reupsert_keeps_dashboard_panels_that_reference_it() {
+        let (conn, repo, profile_id) = setup("reupsert_keeps_panels");
+        let id = Uuid::new_v4();
+        repo.upsert(&make_chart(id, profile_id, "query"))
+            .expect("first upsert");
+
+        let dashboard_id = Uuid::new_v4();
+        {
+            let conn = conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO viz_dashboards
+                 (id, name, profile_id, shared_refresh_policy_kind, grid_columns, created_at, updated_at)
+                 VALUES (?1, 'Dash', ?2, 'off', 12, 0, 0)",
+                rusqlite::params![dashboard_id.to_string(), profile_id.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO viz_dashboard_panels
+                 (dashboard_id, panel_index, panel_kind, saved_chart_id,
+                  grid_row, grid_column, grid_width, grid_height)
+                 VALUES (?1, 0, 'chart', ?2, 0, 0, 12, 2)",
+                rusqlite::params![dashboard_id.to_string(), id.to_string()],
+            )
+            .unwrap();
+        }
+
+        let mut renamed = make_chart(id, profile_id, "query");
+        renamed.name = "Renamed".to_string();
+        repo.upsert(&renamed).expect("second upsert");
+
+        let panels: i64 = conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM viz_dashboard_panels", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(panels, 1, "a chart upsert must not touch the panels");
     }
 }

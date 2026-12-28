@@ -932,6 +932,10 @@ fn planner_alter_response(
 /// ALTER_COLUMN may return multiple statements (TYPE, NOT NULL, SET/DROP DEFAULT).
 /// All other operations return a single-element Vec.
 /// Returns `Err(String)` for unsupported actions or missing required fields.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn build_alter_op_sql(
     op: &AlterOperation,
     table_quoted: &str,
@@ -1485,6 +1489,10 @@ impl DbFluxServer {
     ///
     /// Returns the JSON response and the flat list of SQL statements executed,
     /// which the caller joins for the audit trail.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn run_alter_transactional(
         connection: std::sync::Arc<dyn dbflux_core::Connection>,
         ops: &[AlterOperation],
@@ -2637,7 +2645,7 @@ mod alter_table_integration_tests {
 
         let mut runtime = McpRuntime::new(
             audit_service,
-            Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+            Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
         );
 
         for role in builtin_roles() {
@@ -2704,8 +2712,11 @@ mod alter_table_integration_tests {
             )),
             detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
             ssh_tunnels: Default::default(),
+            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             secret_manager: Arc::new(SecretManager::new(Box::new(NoopSecretStore))),
             mcp_enabled_by_default: true,
+            hooks_enabled: true,
+            egress: dbflux_core::EgressMode::Local,
             profile_store_path: None,
             scripts_root: None,
         }
@@ -2972,6 +2983,10 @@ mod alter_table_integration_tests {
     // non-atomic helper's stop-on-first-failure semantics without a MySQL container.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     async fn alter_table_marks_non_atomic_flag() {
         use dbflux_core::{
             AddColumnRequest, CodeGenCapabilities, CodeGenerator, Connection, DatabaseCategory,
@@ -3118,7 +3133,7 @@ mod alter_table_integration_tests {
         #[cfg(feature = "telemetry")]
         {
             use crate::{
-                governance::tests::{create_test_state, with_usage_owner},
+                governance::tests::{create_test_state, mcp_tool_credits, with_usage_owner},
                 telemetry_usage::scope_call,
             };
             let state = create_test_state();
@@ -3172,7 +3187,7 @@ mod alter_table_integration_tests {
             );
             assert_eq!(values[2]["altered"], true);
             assert_eq!(finishes, [false, false, true]);
-            assert_eq!(counts, [0, 0, 0, 0, 1, 0]);
+            assert_eq!(counts, mcp_tool_credits(1));
             assert_eq!(leases, 0);
         }
     }

@@ -20,14 +20,22 @@ dbflux_i18n.workspace = true
 dbflux_app.workspace = true
 dbflux_storage.workspace = true
 dbflux_ssh.workspace = true
+dbflux_machine_link = { path = "../dbflux_machine_link" }
+dbflux_ipc.workspace = true
+dbflux_driver_remote.workspace = true
 uuid.workspace = true
 log.workspace = true
 rfd.workspace = true
 dirs.workspace = true
 
 [dev-dependencies]
+dbflux_machine_link = { path = "../dbflux_machine_link", features = ["test-support"] }
+async-trait.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tempfile = "3"
 secrecy.workspace = true
-rusqlite.workspace = true
+dbflux_storage = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 dbflux_components = { workspace = true, features = ["test-support"] }
 dbflux_ui_base = { workspace = true, features = ["test-support"] }
@@ -39,6 +47,7 @@ default = []
 # so the feature set stays unified regardless of build entry point and dbflux_app
 # is never compiled twice with mismatched features.
 # Note: dbflux_ui_windows features are forwarded by dbflux_ui directly.
+telemetry = ["dbflux_app/telemetry"]
 mcp = ["dbflux_app/mcp", "dbflux_ui_base/mcp"]
 lua = ["dbflux_app/lua", "dbflux_ui_base/lua"]
 aws = ["dbflux_app/aws", "dbflux_ui_base/aws"]

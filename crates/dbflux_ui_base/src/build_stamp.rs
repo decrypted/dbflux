@@ -123,6 +123,7 @@ mod tests {
 
     #[test]
     fn test_main_window_title_appends_the_stamp() {
+        let nightly_name = dbflux_core::ReleaseChannel::Nightly.display_name();
         let stamp = BuildStamp::from_build_env(BUILT_AT, "8744286a").unwrap();
 
         assert_eq!(
@@ -130,8 +131,8 @@ mod tests {
             format!("DBFlux · {}", stamp.label())
         );
         assert_eq!(
-            main_window_title("DBFlux Nightly", "0.10.0-nightly+8744286a", Some(&stamp)),
-            format!("DBFlux Nightly · {}", stamp.label())
+            main_window_title(nightly_name, "0.10.0-nightly+8744286a", Some(&stamp)),
+            format!("{nightly_name} · {}", stamp.label())
         );
         assert_eq!(
             main_window_title("DBFlux", "0.10.0-rc.1", Some(&stamp)),

@@ -20,7 +20,8 @@
 ```mermaid
 flowchart TB
     subgraph Shell["바이너리 셸"]
-        bin["dbflux<br/>(main, CLI, 단일 인스턴스 IPC,<br/>mcp 서브커맨드)"]
+        bin["dbflux<br/>(main, GUI 부트스트랩)"]
+        cli["dbflux_cli<br/>(clap 파서, mcp 서브커맨드,<br/>단일 인스턴스 IPC 클라이언트)"]
     end
 
     subgraph UI["프레젠테이션 — 6개 UI 크레이트"]
@@ -53,6 +54,7 @@ flowchart TB
         policy["ExecutionClassification,<br/>스키마 변경 분류"]
     end
 
+    bin --> cli --> app
     bin --> uithin --> app --> core
     drv --> core
     sup --> core
@@ -113,7 +115,7 @@ flowchart TB
 
 - 언어: Rust 2024 에디션 (crates/dbflux/Cargo.toml).
 - UI: `gpui`, `gpui-component` (Cargo.toml).
-- 데이터베이스: `tokio-postgres` (PostgreSQL), `rusqlite` (SQLite), `mysql` (MySQL/MariaDB), `mongodb` (MongoDB), `redis` (Redis), `aws-sdk-dynamodb` (DynamoDB), 그리고 `reqwest`를 통한 HTTP (ClickHouse) (Cargo.toml).
+- 데이터베이스: `tokio-postgres` (PostgreSQL), `rusqlite` (SQLite), `mysql` (MySQL/MariaDB), `mongodb` (MongoDB), `redis` (Redis), `aws-sdk-dynamodb` (DynamoDB), 그리고 공유 `dbflux_egress_http` 클라이언트를 통한 HTTP (ClickHouse, Trino, Presto, InfluxDB) (Cargo.toml).
 - AWS 인증/통합: `aws-config`, `aws-sdk-sso`, `aws-sdk-ssooidc`, `aws-sdk-sts`, `aws-sdk-secretsmanager`, `aws-sdk-ssm` (`dbflux_aws`).
 - IPC/RPC: `interprocess` 로컬 소켓 + `postcard` 메시지 프레이밍 (`dbflux_ipc`, `dbflux_driver_ipc`, `dbflux_driver_host`).
 - SSH: `dbflux_ssh`를 통한 `ssh2` (crates/dbflux_ssh/src/lib.rs).
@@ -128,7 +130,14 @@ crates/
   dbflux/                   # 바이너리 셸: 메인 진입점, CLI, 단일 인스턴스 IPC
     src/
       main.rs               # 애플리케이션 진입점, 로깅, 창 부트스트랩, IPC 소켓
-      cli.rs                # CLI 인수 파싱, 단일 인스턴스 IPC 클라이언트
+  dbflux_cli/               # CLI (clap): 인수 파싱, 창 없는 명령, 단일 인스턴스 IPC 클라이언트
+    src/lib.rs              # `Cli` 파서 및 GUI 또는 명령으로의 디스패치
+    src/commands/           # 하위 명령 (`mcp`, `mcp approvals`), `mcp` 기능으로 게이트됨
+    src/launcher/           # 실행 중인 인스턴스에 포커스하거나 스크립트를 열고, GUI를 실행
+  dbflux_server/            # GPUI가 없는 `dbflux-server` 바이너리: UI 크레이트 없이 실행하는 창 없는 명령
+  dbflux_agent/             # `dbflux-agent`: 에이전트의 SSH 키가 실행하는 강제 명령으로, 토키오만으로 stdio를 데몬의 에이전트 소켓으로 전달
+  dbflux_driver_remote/     # 운영자 프로토콜로 연결된 머신에서 실행되는 Connection: 지연 스키마, 페이지 단위 결과, 입력 확인 (전송은 trait이며 `dbflux_app::machine_links`가 구현)
+  dbflux_machine_link/      # 연결된 머신의 데스크톱 쪽, GPUI 없음: 머신 레코드, 강화된 `ssh` 브리지, 키링 사본을 가진 핀 저장소, 지문 등록, 감독되는 단일 운영자 연결
   dbflux_components/        # 도메인 독립 리프: 테마, 토큰, 아이콘, 프리미티브, 컴포지트,
     src/                    # 컨트롤, 타이포그래피, data_table, document_tree, tree_nav,
       theme.rs              # 테마 정의
@@ -363,8 +372,8 @@ crates/
       proxy.rs               # CreateTunnelFn을 위한 create_proxy_tunnel 콜백
       config_loader.rs       # SQLite 기반 구성 영속성
       rpc_services/          # 런타임 부트스트랩을 위한 RPC 서비스 탐색/어댑테이션 경계 (external_audit, ...)
-      history_manager_sqlite.rs # SQLite 기반 쿼리 기록
-      mcp_command.rs         # MCP 하위 명령 통합 및 인수 파싱
+      history_manager_sqlite/   # SQLite 기반 쿼리 기록
+      mcp_command.rs         # MCP 서버와 `mcp approvals` 실행 (인수 파싱은 dbflux_cli)
       keymap/                # 키보드 시스템 (순수 도메인 타입)
         mod.rs               # dbflux_core::keymap_types에서 Command/ContextId 재노출
         focus.rs             # FocusTarget 열거형 (순수 도메인)
@@ -472,6 +481,16 @@ crates/
     src/connection.rs       # 쿼리 실행 및 시스템 카탈로그 탐색
     src/types.rs            # ClickHouse 타입 파싱 및 값 디코딩
     src/dialect.rs          # SQL 생성 방언
+  dbflux_driver_trino/      # REST 클라이언트 프로토콜 기반 Trino 코디네이터 드라이버
+    src/driver.rs           # 메타데이터, 연결 폼, URL 및 비밀번호 검증, 연결
+    src/connection.rs       # 쿼리 실행, 읽기 전용 게이트, 취소, 결과 매핑
+    src/introspection.rs    # information_schema 기반 카탈로그, 스키마, 테이블, 열 탐색
+    src/protocol/           # 문 POST, nextUri 폴링, 재시도, 세션 헤더, 취소
+    src/types.rs            # Trino 타입 파싱 및 값 디코딩
+    src/dialect.rs          # SQL 생성 방언
+  dbflux_driver_presto/     # Trino 드라이버의 클라이언트 위에 만든 Presto 코디네이터 드라이버
+    src/driver/mod.rs        # 메타데이터, 연결 폼, Presto 제품 정의
+    src/error_formatter.rs  # Presto 오류 메시지
   dbflux_driver_turso/      # Hrana HTTP 기반 TursoDB / libSQL 원격 드라이버
     src/driver.rs           # 메타데이터, 연결 폼, URL 검증, 연결
     src/connection.rs       # Tokio 브리지, 일괄 처리 실행, 스키마 탐색, CRUD, 오류 매핑
@@ -499,6 +518,9 @@ crates/
     src/lib.rs              # Tunnel, TunnelConnector, ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT 프록시 터널
     src/lib.rs              # ProxyTunnelConfig, SOCKS5/HTTP 핸드셰이크, 터널 루프
+  dbflux_egress_http/       # 제공된 스트림 위의 검증된 TLS hyper 커넥터와 HTTP 드라이버가 공유하는 블로킹 HTTP 클라이언트 (GPUI 없음)
+    src/connector.rs        # ProvidedStreamConnector: StreamDialer로 연결, 실제 호스트를 SNI로 하는 rustls
+    src/tls.rs              # TlsSettings (웹 PKI 루트 + 선택적 인증 기관), install_process_authorities
   dbflux_ssh/               # SSH 터널 지원
   dbflux_export/            # 내보내기 (CSV, JSON, Text, Binary)
     src/lib.rs              # 형태 기반 내보내기 API 및 형식 디스패치
@@ -559,6 +581,7 @@ crates/
     src/layout.rs           # 테이블 크기 계산 + LeftRight, Snowflake, Compact, 배치는 dbflux_diagram이 수행
     src/dbml.rs             # DBML 내보내기 (3가지 범위: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL 내보내기: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (같은 3가지 범위)
+  dbflux_sync_protocol/      # 실험적 동기화 기능의 와이어 계약(메시지, 정규 인코딩, 테스트 벡터). 애플리케이션은 아직 사용하지 않음
   dbflux_test_support/       # 통합 테스트용 Docker 컨테이너 및 픽스처
     src/containers.rs       # Docker 컨테이너 수명 주기 (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # 테스트 픽스처 헬퍼
@@ -571,7 +594,7 @@ crates/
 
 - 앱 진입점: `crates/dbflux/src/main.rs`는 로깅, 테마, 메인 GPUI 창을 초기화합니다.
 - 전역 앱 상태: `crates/dbflux_app/src/app_state.rs`(일반 struct, GPUI 종속성 없음)는 드라이버, 프로필, 활성 연결, 기록, 작업 관리자, 시크릿 저장소 접근을 보유합니다.
-- CLI와 단일 인스턴스: `crates/dbflux/src/cli.rs`가 인수를 파싱하고, `crates/dbflux_ui/src/ipc_server.rs`가 `Focus` 및 `OpenScript` 명령을 위한 앱 제어 IPC 서버를 실행합니다.
+- CLI와 단일 인스턴스: `crates/dbflux_cli/`가 인수를 파싱하고, `crates/dbflux_ui/src/ipc_server.rs`가 `Focus` 및 `OpenScript` 명령을 위한 앱 제어 IPC 서버를 실행합니다.
 - 에셋: `crates/dbflux_ui/src/assets.rs`는 GPUI의 `AssetSource`를 구현하여 내장된 SVG 아이콘을 제공합니다.
 - 워크스페이스 UI 셸: `crates/dbflux_ui/src/ui/views/workspace/`는 창(사이드바/독, 문서 영역, 하단 독), 명령 팔레트, 포커스 라우팅을 연결합니다. `mod.rs`, `actions.rs`, `dispatch.rs`, `render.rs`로 분할되어 있습니다. 이 모듈은 `dbflux_ui`에 남아 있습니다.
 
@@ -694,7 +717,7 @@ DBFlux는 차트 구성을 **저장된 차트(Saved Charts)**로 영속화하고
 - 사이드바: `crates/dbflux_ui_sidebar/src/`는 두 개의 탭을 표시합니다. 연결(폴더 구성, 드래그 앤 드롭, 다중 선택이 있는 스키마 트리)과 스크립트(저장된 쿼리 파일, 스크립트 훅, 기타 사용자 파일을 위한 파일/폴더 관리)입니다. `q` 또는 `e` 키로 탭을 전환합니다. 데이터베이스 카테고리별로 테이블/컬렉션, 열, 인덱스를 지연 로딩으로 표시합니다. `crates/dbflux_ui/src/ui/views/sidebar/mod.rs`의 셰임(shim)을 통해 재노출됩니다.
 - 컬렉션/컨테이너 아래의 드라이버 소유 하위 리소스는 일반 `CollectionChildInfo` 메타데이터를 통해 게시됩니다. 사이드바는 이름, 필드 타입, 드라이버 ID로부터 드라이버별 하위 항목을 추론해서는 안 됩니다.
 - 루틴(함수, 프로시저, 집계, 창 함수)은 드라이버가 `ROUTINES` 기능을 설정하고 `schema_routines` 접점을 채울 때 스키마별 "Routines" 폴더로 나타납니다. UI는 이 폴더를 일반적으로 렌더링하며 어떤 드라이버도 특별 취급하지 않습니다.
-- 사이드바 독: `crates/dbflux_ui/src/ui/dock/sidebar_dock.rs`는 ToggleSidebar 명령(Ctrl+B)이 있는 접을 수 있고 크기 조절 가능한 사이드바를 제공합니다.
+- 사이드바 독: `crates/dbflux_ui/src/ui/dock/sidebar_dock/mod.rs`는 ToggleSidebar 명령(Ctrl+B)이 있는 접을 수 있고 크기 조절 가능한 사이드바를 제공합니다.
 - 연결 트리는 하나의 투영만 순회합니다. `SchemaSnapshot::database_layout`(`crates/dbflux_core/src/schema/listing.rs`)은 각 데이터베이스가 테이블과 뷰를 스키마 아래에 묶는지, 객체를 하나의 `ObjectFolder`(컬렉션 또는 측정값)에 나열하는지, 키스페이스인지를 알려 줍니다. 사이드바(`tree_builder/object_folder.rs`)는 이 설명으로 각 데이터베이스의 내용을 만들고, 컨텍스트 메뉴는 객체의 패싯과 같은 레이아웃을 읽습니다. S3 버킷처럼 드라이버가 연결 루트에 보여 주는 객체 종류는 스냅샷에 없으며, 드라이버의 루트 섹션에서 옵니다(드라이버 시스템 참조).
 - 연결 트리: `crates/dbflux_core/src/connection/tree.rs`는 폴더와 연결을 트리 구조로 모델링하고, `tree_manager.rs`가 인메모리 관리를 담당합니다.
 
@@ -743,6 +766,7 @@ DBFlux는 차트 구성을 **저장된 차트(Saved Charts)**로 영속화하고
 - `adaptive_sleep()`: 유휴 시 50ms, 연결이 있을 때 1ms, 데이터가 전송된 경우 건너뜁니다.
 - `crates/dbflux_proxy/`: `TunnelConnector` 구현을 통한 SOCKS5 및 HTTP CONNECT 프록시 터널입니다.
 - `crates/dbflux_ssh/`: `TunnelConnector` 구현을 통한 SSH 터널입니다. libssh2 안전성을 위해 모든 SSH 작업은 단일 스레드로 직렬화됩니다.
+- `crates/dbflux_egress_http/`: 데몬의 HTTP 송신 경로입니다. `ProvidedStreamConnector`는 `StreamDialer`(프록시 또는 SSH 홉이며 로컬 리스너는 아님)에 실제 `host:port`로의 스트림을 요청하고, 그 호스트를 서버 이름으로 하여 그 위에서 rustls를 실행하는 hyper `Service<Uri>`입니다. 번들된 웹 PKI 루트와 데몬의 `egress_ca_file`에 대해 검증하며 검증을 생략할 방법은 없습니다. `dbflux_aws::egress`가 이를 바탕으로 AWS SDK의 HTTP 클라이언트(`AwsEgress`)를 만들고, DynamoDB, CloudWatch Logs, S3, AWS Secrets 드라이버가 데몬 모드에서 사용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요. `client`는 Trino, Presto, InfluxDB, ClickHouse가 모든 경로에서 사용하는 작은 블로킹 HTTP 클라이언트입니다(이 커넥터 위의 hyper-util 레거시 클라이언트: 쿼리 쌍, 헤더, basic·bearer 인증, 바이트·JSON 본문, 타임아웃, gzip, keep-alive, 스트리밍 응답 본문, 리다이렉트 없음). 데몬에서는 엄격하게(`https://`만, 프로필의 홉을 통해, 환경 프록시 없음) 동작하고, 데스크톱에서는 `http://`를 허용하며 프록시 환경 변수와, macOS와 Windows에서는 시스템 프록시 설정을 따릅니다(HTTP, SOCKS5, `https://` 프록시. 마지막 것은 `dbflux_proxy`의 HTTPS CONNECT 다이얼을 통하며 Unix에서만 가능합니다). `docs/HEADLESS_SERVER.md`의 § HTTP drivers를 참고하세요.
 - 연결당 프록시와 SSH는 상호 배타적입니다(`ConnectProfileParams::execute()`에서 강제됩니다).
 - `dbflux_core`의 `CreateTunnelFn` 콜백은 순환 종속성을 피합니다: 실제 프록시 구현은 앱 크레이트가 제공합니다.
 
@@ -800,7 +824,7 @@ stateDiagram-v2
 ### IPC/RPC 통합
 
 - `crates/dbflux_ipc/`는 버전 관리되는 앱 제어 및 드라이버 RPC 계약, 전송 프레이밍, 크로스 플랫폼 소켓 명명, IPC 인증 토큰(`auth.rs`)을 정의합니다.
-- `crates/dbflux_ui/src/ipc_server.rs`(`dbflux_ui`에 유지됨)는 단일 인스턴스 동작(`Focus`, `OpenScript`)을 위한 앱 제어 IPC 서버를 실행합니다. 두 번째 인스턴스가 실행되면 `crates/dbflux/src/cli.rs`가 IPC 클라이언트로 동작합니다.
+- `crates/dbflux_ui/src/ipc_server.rs`(`dbflux_ui`에 유지됨)는 단일 인스턴스 동작(`Focus`, `OpenScript`)을 위한 앱 제어 IPC 서버를 실행합니다. 두 번째 인스턴스가 실행되면 `crates/dbflux_cli/`가 IPC 클라이언트로 동작합니다.
 - `crates/dbflux_core/src/config/app.rs`는 레거시 config.json 가져오기만 처리합니다(지원 중단됨).
 - `crates/dbflux_app/src/app_state.rs`는 시작 시 구성된 각 RPC 서비스를 프로브(`Hello`)하고 이를 인메모리 드라이버 키 `rpc:<socket_id>`로 등록합니다.
 - `crates/dbflux_driver_ipc/src/driver.rs`는 `DbDriver`를 RPC 프록시로 구현하며, DBFlux가 직접 생성한 관리형 호스트만 종료합니다.
@@ -840,6 +864,7 @@ stateDiagram-v2
 - `migrations/`: 트레이트 기반 마이그레이션 시스템(`name()`과 `run(&Transaction)`을 가진 `Migration` 트레이트). `MigrationRegistry`는 모든 마이그레이션을 보유하고 순서대로 실행하며, 완료 여부를 `sys_migrations`에 기록합니다. 멱등적입니다 — 실행 전에 `sys_migrations`를 확인합니다.
 - `repositories/`: 모든 도메인 리포지토리는 `Repository` 트레이트(`all()`, `find_by_id()`, `upsert()`, `delete()`)를 구현합니다. `AuditRepository`는 `AuditEventDto`로 감사 이벤트를 처리합니다.
 - `legacy.rs`: 첫 시작 시 레거시 JSON 파일을 SQLite로 가져옵니다(멱등적이며 `sys_legacy_imports`에 기록됨)
+- 경계: 내부 `dbflux.db`에는 `dbflux_storage`만 접근하며 연결 타입을 노출하지 않습니다. 다른 크레이트는 `StorageRuntime` 접근자와 리포지토리를 사용합니다(테스트는 `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary`가 이를 검사하며, 사용자 자신의 SQLite 파일을 읽는 코드는 `scripts/storage_boundary_allowlist.txt`에 나열합니다.
 
 **레거시 JSON 가져오기 순서**: 인증/프록시/SSH를 먼저 가져오고, 그다음 연결 프로필을 가져옵니다(FK 종속성 순서). 가져오기 원본:
 - `profiles.json` → `cfg_connection_profiles` + 하위 테이블
@@ -900,8 +925,16 @@ stateDiagram-v2
   - 임의의 스키마를 위해 ClickHouse의 HTTP(S) 인터페이스와 동적 JSON 결과 디코딩을 사용합니다
   - 데이터베이스를 스키마로 표현하지 않고 데이터베이스, 테이블, 뷰, 열, 엔진 메타데이터를 탐색합니다
   - 읽기 중심 SQL과 시각적 SELECT 생성을 지원하며, 구조화된 변경, DDL, 트랜잭션, SSH 터널링, 일반 쿼리 매개변수는 노출되지 않습니다
+- **Trino**: `crates/dbflux_driver_trino/` — Trino 코디네이터를 위한 `DatabaseCategory::Relational`, `QueryLanguage::Sql` 드라이버입니다:
+  - 공유 HTTP 클라이언트(`dbflux_egress_http::client`)로 REST 클라이언트 프로토콜을 사용합니다: 문을 전송하고, 결과가 완료될 때까지 `nextUri`를 따라가며, 429/502/503/504를 제한된 횟수만큼 재시도하고, 마지막 `nextUri`에 `DELETE`를 보내 취소합니다
+  - 카탈로그는 데이터베이스이고 스키마는 `SchemaLoadingStrategy::LazyPerDatabase` 아래에서 테이블과 뷰를 묶으며, 각 카탈로그의 `information_schema`에서 탐색합니다; `USE`와 `SET SESSION`은 이후 요청의 세션을 바꿉니다
+  - 쓰기는 각 카탈로그의 커넥터에 따라 달라지므로 변경, DDL, 트랜잭션 계약을 선언하지 않으며, 읽기 전용 실행을 요구하는 요청은 읽기로 분류된 문만 전송합니다
+- **Presto**: `crates/dbflux_driver_presto/` — `dbflux_driver_trino`의 프로토콜 클라이언트, 연결, 인트로스펙션, 타입 매핑, 방언을 `Product` 디스크립터로 재사용하는 Presto 코디네이터용 `DatabaseCategory::Relational`, `QueryLanguage::Sql` 드라이버입니다:
+  - 같은 REST 클라이언트 프로토콜을 `X-Presto-` 헤더로 사용하고, client-capabilities 헤더는 보내지 않으며, Presto 0.300이 `OFFSET` 절을 그대로는 거부하므로 이를 쓰는 문에 한해 `offset_clause_enabled` 세션 속성으로 활성화합니다
+  - Presto가 구문 오류로 보고하는 없는 카탈로그, 스키마, 테이블, 열을 존재하지 않는 객체로 처리하며, array, map, row 값은 JSON 텍스트로 도착해 JSON으로 표시됩니다
+  - Trino와 같은 읽기 중심 계약을 선언합니다: 변경, DDL, 트랜잭션 계약이 없으며, 읽기 전용 실행을 요구하는 요청은 거부됩니다
 - **TursoDB**: `crates/dbflux_driver_turso/` — Turso Cloud와 자체 호스팅 `sqld`를 위한 `DatabaseCategory::Relational`, `QueryLanguage::Sql` 드라이버입니다:
-  - 비동기 `turso_serverless` SDK를 프로필당 하나의 Tokio 런타임과 함께 동기 `Connection` 계약 뒤로 감쌉니다; 호출자가 이미 Tokio 컨텍스트 안에 있을 때는 스코프드 스레드에서 퓨처가 구동됩니다
+  - 공유 `dbflux_egress_http` 클라이언트 위에 만든 자체 블로킹 클라이언트(`src/hrana/`)로 HTTP 위의 Hrana(`/v3/pipeline`)를 사용하므로, 데스크톱과 헤드리스 데몬이 같은 검증된 TLS 경로를 씁니다
   - 루트 연결에 `ExecutionSessionFactory`를 구현합니다: 격리된 세션마다 새로운 Hrana 스트림이므로, 편집기 트랜잭션, 그리드 CRUD, MCP 작업이 서버 측 트랜잭션 상태를 공유하지 않습니다
   - SQLite 방언, PRAGMA 기반 탐색, 공유 SQL 빌더를 재사용합니다; 쿼리 취소, SSH 터널링, 복제본은 없습니다
 - **CloudWatch Logs**: `crates/dbflux_driver_cloudwatch/` — AWS CloudWatch Logs를 위한 `DatabaseCategory::LogStream` 드라이버입니다:
@@ -1007,7 +1040,7 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 ## 키보드 및 포커스 아키텍처
 
 - 키맵 엔진: `crates/dbflux_ui_base/src/keymap/`은 기본 레이어(`defaults.rs`, `ContextId`마다 하나)를 담고, 유효 키맵(기본값과 `dbflux_app::keymap`의 사용자 오버라이드)을 네이티브 GPUI 키 바인딩으로 바꿉니다. 각 바인딩은 키 시퀀스와 GPUI 언어로 된 컨텍스트 조건식(`Editor && vim_mode == normal`)을 가지므로, 우선순위와 시퀀스, 그 대기 시간은 GPUI가 처리합니다. 도메인 명령 타입(`Command`, `ContextId`)은 `dbflux_core::keymap_types`에 정의되어 `crates/dbflux_app/src/keymap/`을 통해 다시 내보내지며(re-export), 이 모듈에는 오버라이드 모델과 저장소, 설정 편집기의 녹화기도 있습니다.
-- 키 컨텍스트: 각 창의 루트(워크스페이스, 설정 창, 연결 관리자)는 포커스 모델로 계산한, 키보드를 가진 컨텍스트의 식별자를 설정하고, 그 컨텍스트가 전역 바인딩을 상속하면 `Global`과 활성 문서의 항목(`vim_mode`, `language`)도 추가합니다. 이 컨텍스트들의 바인딩은 루트가 처리하는 `RunCommand`를 디스패치합니다. 요소는 자신의 컨텍스트(`DataTable`, `Input`, `Modal`, `DocumentTree`, 모달 편집기, `KeyValueView`)를 설정하며, 그 바인딩은 요소의 액션을 디스패치하고 더 깊이 있으므로 우선합니다. 컨테이너는 사용자 조건식 전용의 설명적 식별자(`SidebarPanel`, `CodeEditor`, `ResultPanel`, …)를 추가합니다. 벤더링된 GPUI에는 엔진에 필요한 디스패치 변경이 들어 있습니다(`vendor/gpui-pre/VENDOR.md`, keyboard dispatch).
+- 키 컨텍스트: 각 창의 루트(워크스페이스, 설정 창, 연결 관리자)는 포커스 모델로 계산한, 키보드를 가진 컨텍스트의 식별자를 설정하고, 그 컨텍스트가 전역 바인딩을 상속하면 `Global`과 활성 문서의 항목(`vim_mode`, `language`)도 추가합니다. 이 컨텍스트들의 바인딩은 루트가 처리하는 `RunCommand`를 디스패치합니다. 요소는 자신의 컨텍스트(`DataTable`, `Input`, `Modal`, `DocumentTree`, 모달 편집기, `KeyValueView`)를 설정하며, 그 바인딩은 요소의 액션을 디스패치하고 더 깊이 있으므로 우선합니다. 컨테이너는 사용자 조건식 전용의 설명적 식별자(`SidebarPanel`, `CodeEditor`, `ResultPanel`, …)를 추가합니다. 벤더링된 GPUI에는 엔진에 필요한 디스패치 변경이 들어 있습니다(`vendor/gpui/VENDOR.md`, keyboard dispatch).
 - 명령 디스패치: `Workspace`는 `CommandDispatcher` 트레이트를 구현하며, `views/workspace/dispatch.rs`의 `dispatch()`는 `focus_target`(Document, Sidebar, BackgroundTasks)에 따라 명령을 라우팅합니다. 일부 명령을 소유한 문서는 자신의 루트에서 `RunCommand`를 먼저 처리하고 나머지는 통과시킵니다.
 - 문서 중심 설계: FocusTarget은 Editor/Results/Sidebar/BackgroundTasks에서 Document/Sidebar/BackgroundTasks로 단순화되어, 문서가 자체 내부 포커스 상태를 관리하도록 했습니다.
 - 포커스 레이어: 각 컨텍스트는 vim 스타일 바인딩(j/k/h/l 탐색)이 있는 자체 키맵 레이어를 갖습니다. 전역 바인딩을 상속하는 컨텍스트는 `!Modal`을 요구하므로, 열린 대화상자가 키보드를 가져갑니다.
@@ -1016,15 +1049,17 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 
 ## 외부 통합
 
-- PostgreSQL: `tokio-postgres` 클라이언트로, 선택적 TLS, 취소 지원, 지연 스키마 로딩, URI 연결 모드를 제공합니다 (crates/dbflux_driver_postgres/src/driver.rs).
-- MySQL/MariaDB: `mysql` 크레이트로, 이중 연결 아키텍처(스키마는 동기, 쿼리는 비동기), 지연 스키마 로딩, URI 연결 모드를 제공합니다 (crates/dbflux_driver_mysql/src/driver.rs).
-- SQLite: `rusqlite` 파일 기반 연결로, 지연 스키마 로딩을 제공합니다 (crates/dbflux_driver_sqlite/src/driver.rs).
-- Microsoft SQL Server: `tiberius` TDS 클라이언트로, TLS 모드(`off`/`on`/`required`), SSH 터널링, SQL Browser 명명된 인스턴스 조회, 한정된 `sys.*` 카탈로그 쿼리를 통한 다중 데이터베이스/다중 스키마 인트로스펙션, `OUTPUT INSERTED.*` / `OUTPUT DELETED.*`를 사용하는 CRUD, 자동 세션 복원이 있는 사이드 채널 `KILL <spid>`를 통한 협력적 취소를 제공합니다 (crates/dbflux_driver_mssql/src/driver.rs).
+- PostgreSQL: `tokio-postgres` 클라이언트로, 선택적 TLS, 취소 지원, 지연 스키마 로딩, URI 연결 모드를 제공합니다 (crates/dbflux_driver_postgres/src/driver/mod.rs).
+- MySQL/MariaDB: `mysql` 크레이트로, 이중 연결 아키텍처(스키마는 동기, 쿼리는 비동기), 지연 스키마 로딩, URI 연결 모드를 제공합니다 (crates/dbflux_driver_mysql/src/driver/mod.rs).
+- SQLite: `rusqlite` 파일 기반 연결로, 지연 스키마 로딩을 제공합니다 (crates/dbflux_driver_sqlite/src/driver/mod.rs).
+- Microsoft SQL Server: `tiberius` TDS 클라이언트로, TLS 모드(`off`/`on`/`required`), SSH 터널링, SQL Browser 명명된 인스턴스 조회, 한정된 `sys.*` 카탈로그 쿼리를 통한 다중 데이터베이스/다중 스키마 인트로스펙션, `OUTPUT INSERTED.*` / `OUTPUT DELETED.*`를 사용하는 CRUD, 자동 세션 복원이 있는 사이드 채널 `KILL <spid>`를 통한 협력적 취소를 제공합니다 (crates/dbflux_driver_mssql/src/driver/mod.rs).
 - MongoDB: `mongodb` 비동기 드라이버로, BSON 처리, `db.collection.method()` 구문용 쿼리 파서, 컬렉션/인덱스 탐색, 문서 CRUD, 셸 쿼리 생성, MCP/UI 메타데이터 워크플로를 위한 컬렉션 설명 지원을 제공합니다 (crates/dbflux_driver_mongodb/src/driver.rs).
-- Redis: `redis` 드라이버로, 모든 Redis 타입에 대한 키-값 API, 가변 인자 명령, 키스페이스 지원, 키 스캔, 명령 생성을 제공합니다 (crates/dbflux_driver_redis/src/driver.rs).
+- Redis: `redis` 드라이버로, 모든 Redis 타입에 대한 키-값 API, 가변 인자 명령, 키스페이스 지원, 키 스캔, 명령 생성을 제공합니다 (crates/dbflux_driver_redis/src/driver/mod.rs).
 - DynamoDB: `aws-sdk-dynamodb` 드라이버로, 원격 DynamoDB를 위한 AWS 프로필/리전 지원과 로컬 에뮬레이터 및 테스트를 위한 선택적 엔드포인트 재정의를 제공합니다 (crates/dbflux_driver_dynamodb/src/driver.rs).
-- ClickHouse: `reqwest`를 사용하는 HTTP(S) 드라이버로, 동적 JSON 디코딩, 데이터베이스/테이블 탐색, 셀프호스티드 ClickHouse와 ClickHouse Cloud를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_clickhouse/src/driver.rs).
-- TursoDB: Hrana HTTP 위의 `turso_serverless` 드라이버로, 프로필별 Tokio 브리징, PRAGMA 기반 스키마 탐색, 타입이 지정된 CRUD, 대화형 트랜잭션을 위한 스트림별 실행 세션을 제공합니다 (crates/dbflux_driver_turso/src/connection.rs).
+- ClickHouse: 공유 HTTP 클라이언트(`dbflux_egress_http::client`)를 사용하는 HTTP(S) 드라이버로, 동적 JSON 디코딩, 데이터베이스/테이블 탐색, 셀프호스티드 ClickHouse와 ClickHouse Cloud를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_clickhouse/src/driver.rs).
+- Trino: 공유 HTTP 클라이언트(`dbflux_egress_http::client`)를 사용하는 REST 클라이언트 프로토콜 드라이버로, `nextUri` 폴링, 취소, `information_schema` 기반 카탈로그/스키마 탐색, Trino 코디네이터를 위한 읽기 중심 SQL 지원을 제공합니다 (crates/dbflux_driver_trino/src/driver.rs).
+- Presto: Trino 드라이버의 클라이언트를 Presto의 헤더, `OFFSET` 처리, 오류 분류와 함께 재사용하는 REST 클라이언트 프로토콜 드라이버로, Presto 코디네이터를 지원합니다 (crates/dbflux_driver_presto/src/driver/mod.rs).
+- TursoDB: 공유 egress HTTP 클라이언트 위의 자체 블로킹 Hrana-over-HTTP 클라이언트, PRAGMA 기반 스키마 탐색, 타입이 지정된 CRUD, 대화형 트랜잭션을 위한 스트림별 실행 세션을 제공합니다 (crates/dbflux_driver_turso/src/connection.rs).
 - Amazon S3: `aws-sdk-s3` 드라이버로, AWS 프로필/SSO 또는 정적 자격 증명, S3 호환 엔드포인트(Cloudflare R2, MinIO)를 위한 엔드포인트 재정의와 경로 스타일 주소 지정, 버킷/개체 CRUD, presigned URL, 복사/버전 지원을 제공합니다 (crates/dbflux_driver_s3/src/driver.rs).
 - AWS Secrets: `aws-sdk-secretsmanager`와 `aws-sdk-ssm` 드라이버로, AWS 프로필/SSO 또는 정적 자격 증명과 엔드포인트 재정의, 페이지 나누기 시크릿 및 파라미터 목록, 세부 정보, 명시적 값 조회를 제공합니다 (crates/dbflux_driver_aws_secrets/src/driver/mod.rs).
 - AWS 인증 스택: `dbflux_aws`는 AWS SSO/공유/정적 인증 제공자, SSO 로그인 오케스트레이션, 계정/역할 탐색, 새로 저장된 인증 프로필을 위한 `~/.aws/config` 프로필 쓰기 되돌리기를 제공합니다.
@@ -1037,7 +1072,7 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 ## 구성
 
 - 워크스페이스 설정: `Cargo.toml`은 워크스페이스 멤버와 공유 종속성을 정의합니다.
-- 앱 기능: `crates/dbflux/Cargo.toml`은 `sqlite`, `postgres`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `s3`, `aws_secrets`, `lua`, `aws`, `mcp` 기능 플래그를 게이트합니다 (이 브랜치에서 기본 활성화).
+- 앱 기능: `crates/dbflux/Cargo.toml`은 `sqlite`, `postgres`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `trino`, `presto`, `s3`, `aws_secrets`, `lua`, `aws`, `mcp` 기능 플래그를 게이트합니다 (이 브랜치에서 기본 활성화).
 - 런타임 데이터: 모든 런타임 구성은 `~/.local/share/dbflux/dbflux.db`(단일 SQLite 파일)에 저장됩니다.
   - `cfg_connection_profiles` + 하위 테이블 (인증, 프록시, SSH 바인딩)
   - `cfg_auth_profiles` (제공자에 구애받지 않는 인증 프로필 저장소)

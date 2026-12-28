@@ -126,6 +126,18 @@ Claude: I can see the following MCP tools available: connect, list_connections, 
 | `describe_object` | Get table/collection schema | Metadata |
 | `explain_query` | Get query execution plan | Metadata |
 
+### Root Sections
+
+The object kinds a driver declares at the root of a connection (object-storage buckets today), through the same `RootSectionSource` seam the sidebar renders.
+
+| Tool | Description | Classification |
+|------|-------------|----------------|
+| `list_root_sections` | List the sections the connection declares, with each section's item actions and their classifications | Metadata |
+| `list_root_section_items` | One page of a section's items. `page_token` continues from the previous `next_page_token` | Metadata |
+| `run_root_section_action` | Run one declared item action, for example deleting a bucket. The classification the driver declared for that action is the one the policy engine evaluates | Declared by the action |
+
+A section id, action id or item id the connection does not declare is refused as an invalid parameter before any item action runs. Proving it needs the connection's own declaration, so the refusal reads that declaration first and names no declared id: `list_root_sections` reports them, once policy allows it. An item is proved against the section's listing before the policy decision only when the policy already lets that client list the section's items; otherwise the same proof runs inside the authorized call, so a denial cannot tell a missing item from a listed one. The walk reads at most 100 pages: an item it finds is verified whatever the listing's length, and only an item it has not found with another page still unread is refused, with an error saying the item could not be verified and no action ran. Such an item is never reported as missing. An action above `read` on a read-only profile is denied with `connection_read_only`.
+
 ### Data Queries
 
 | Tool | Description | Classification |
@@ -204,7 +216,7 @@ See [DDL Safety Guide](./docs/DDL_SAFETY.md) for detailed classification rules.
 | `delete_script` | Delete script file | Destructive |
 | `execute_script` | Execute script against connection | Read / Write / Destructive |
 
-`execute_script` classifies the script body. A script classified as `Read` or `Metadata` runs where the database rejects data modification for the session: a read-only transaction on PostgreSQL, Redshift and MySQL/MariaDB, `PRAGMA query_only` on SQLite, and `readonly = 2` on ClickHouse. Where the driver cannot provide that, or the connection is already inside a transaction, the script is governed as a `Write`, so the policy approves or denies it like any other write. This does not stop functions with external effects, such as PostgreSQL `dblink_exec`, `COPY ... TO PROGRAM`, `lo_export`, `pg_terminate_backend` and advisory locks, or MySQL `GET_LOCK` and user-defined functions. Least-privilege database credentials remain the real boundary.
+`execute_script` classifies the script body. It reads the body in the query language of the connection that runs it, whatever the file extension is; if the connection cannot be opened, the call returns that error and runs nothing. A script classified as `Read` or `Metadata` runs where the database rejects data modification for the session: a read-only transaction on PostgreSQL, Redshift and MySQL/MariaDB, `PRAGMA query_only` on SQLite, and `readonly = 2` on ClickHouse. Where the driver cannot provide that, or the connection is already inside a transaction, the script is governed as a `Write`, so the policy approves or denies it like any other write. This does not stop functions with external effects, such as PostgreSQL `dblink_exec`, `COPY ... TO PROGRAM`, `lo_export`, `pg_terminate_backend` and advisory locks, or MySQL `GET_LOCK` and user-defined functions. Least-privilege database credentials remain the real boundary.
 
 An approval of `execute_script` covers the exact script content: the call is matched on the SHA-256 of the content that runs, so rewriting the file after an approval queues a new pending execution instead of running. The server reads the script once and runs the bytes it hashed. A client that is not trusted, or a connection without MCP enabled, is refused and audited before any connection is opened, so no PreConnect hook runs and no secret is read. Results are capped at 10000 rows, the same cap `select_data` and `aggregate_data` use.
 
@@ -698,7 +710,7 @@ Rules:
 
 #### Column check in `select_data`
 
-On engines that read an unknown quoted identifier as a string, `select_data` checks the columns it names in `columns`, `where` and `order_by` before the query runs, on a relational table and on every call with `joins`. A column the table's metadata does not list is refused, and the query is not run. SQLite and Turso are such engines: SQLite reads an unknown double-quoted identifier as a string, so a misspelled column in `where` returns no rows instead of an error. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse and Redshift fail on an unknown column, so their calls run unchecked and a failure gets the not-found hint above.
+On engines that read an unknown quoted identifier as a string, `select_data` checks the columns it names in `columns`, `where` and `order_by` before the query runs, on a relational table and on every call with `joins`. A column the table's metadata does not list is refused, and the query is not run. SQLite and Turso are such engines: SQLite reads an unknown double-quoted identifier as a string, so a misspelled column in `where` returns no rows instead of an error. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Presto and Redshift fail on an unknown column, so their calls run unchecked and a failure gets the not-found hint above.
 
 ```text
 Column 'emial' is not listed among the columns of table 'users'.

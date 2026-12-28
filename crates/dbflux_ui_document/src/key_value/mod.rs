@@ -20,6 +20,8 @@ pub(super) mod view;
 
 #[cfg(test)]
 mod keyboard_tests;
+#[cfg(test)]
+mod tests;
 
 // Re-export sibling `document/` modules so submodules can use `super::*_modal`.
 use super::add_member_modal;
@@ -243,6 +245,10 @@ impl EventEmitter<DocumentEvent> for KeyValueDocument {}
 // ---------------------------------------------------------------------------
 
 impl KeyValueDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         profile_id: Uuid,
         database: String,

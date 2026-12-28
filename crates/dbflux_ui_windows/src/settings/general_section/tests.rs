@@ -29,11 +29,12 @@ fn open_section_window(
         })
     });
     let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
+        .foreground_executor()
+        .block_test(cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.new(|cx| GeneralSection::new(app_state, page, window, cx))
             })
-        })
+        }))
         .expect("general settings window opens");
 
     (window, toast_host)
@@ -154,14 +155,16 @@ fn zoom_with_settings_open(
             .expect("test app state")
         })
     });
+    let app_state_for_window = app_state.clone();
     let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
+        .foreground_executor()
+        .block_test(cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.new(|cx| {
-                    GeneralSection::new(app_state.clone(), GeneralPage::Appearance, window, cx)
+                    GeneralSection::new(app_state_for_window, GeneralPage::Appearance, window, cx)
                 })
             })
-        })
+        }))
         .expect("general settings window opens");
 
     window
@@ -1053,7 +1056,7 @@ fn an_invalid_size_shows_its_error_under_the_field(cx: &mut TestAppContext) {
     );
 }
 
-const APPEARANCE_ROWS: [GeneralFormRow; 12] = [
+const APPEARANCE_ROWS: [GeneralFormRow; 13] = [
     GeneralFormRow::Theme,
     GeneralFormRow::AccentDark,
     GeneralFormRow::AccentLight,
@@ -1066,6 +1069,7 @@ const APPEARANCE_ROWS: [GeneralFormRow; 12] = [
     GeneralFormRow::GridFontFamily,
     GeneralFormRow::GridFontSize,
     GeneralFormRow::Scrollbars,
+    GeneralFormRow::ReduceMotion,
 ];
 
 #[test]
@@ -1162,6 +1166,67 @@ fn saving_the_appearance_page_keeps_the_general_settings_untouched() {
         assert_eq!(saved.vim_mode, before.vim_mode);
         assert_eq!(saved.max_history_entries, before.max_history_entries);
         assert_eq!(saved.scrollbar_visibility, before.scrollbar_visibility);
+    });
+}
+
+#[test]
+fn reduce_motion_row_marks_the_appearance_page_dirty_and_saving_applies_it() {
+    with_appearance_section_phases(vec![
+        Box::new(|section, window, cx| {
+            assert!(!cx.reduce_motion());
+            assert_eq!(section.general_change_count(cx), 0);
+
+            section.gen_form_cursor = section
+                .gen_form_rows()
+                .iter()
+                .position(|row| *row == GeneralFormRow::ReduceMotion)
+                .expect("the Appearance page lists the Reduce motion row");
+            section.gen_activate_current_field(window, cx);
+
+            assert!(section.gen_settings.reduce_motion);
+            assert_eq!(section.general_change_count(cx), 1);
+            assert!(!cx.reduce_motion(), "nothing applies before the save");
+
+            section.save_general_settings(window, cx);
+
+            assert!(cx.reduce_motion());
+            assert!(section.app_state.read(cx).general_settings().reduce_motion);
+        }),
+        Box::new(|section, _window, cx| {
+            let stored = section
+                .app_state
+                .read(cx)
+                .storage_runtime()
+                .general_settings()
+                .get()
+                .expect("stored general settings readable")
+                .expect("settings were stored");
+
+            assert_eq!(stored.reduce_motion, 1);
+            assert!(!section.has_unsaved_general_changes(cx));
+        }),
+        Box::new(|section, window, cx| {
+            section.gen_settings.reduce_motion = false;
+            assert_eq!(section.general_change_count(cx), 1);
+
+            section.save_general_settings(window, cx);
+
+            assert!(!cx.reduce_motion());
+        }),
+    ]);
+}
+
+#[test]
+fn reduce_motion_row_is_not_a_general_page_row_or_change() {
+    with_general_section(|section, _, _, cx| {
+        assert!(
+            !section
+                .gen_form_rows()
+                .contains(&GeneralFormRow::ReduceMotion)
+        );
+
+        section.gen_settings.reduce_motion = true;
+        assert_eq!(section.general_change_count(cx), 0);
     });
 }
 
@@ -1480,6 +1545,8 @@ fn appearance_copy_resolves_in_every_locale_and_general_no_longer_says_appearanc
         "settings.general.appearance.accent.reset",
         "settings.general.appearance.accent.error",
         "settings.general.appearance.accent.help",
+        "settings.general.reduce_motion.label",
+        "settings.general.reduce_motion.hint",
     ] {
         let english = dbflux_i18n::t!(key, locale = "en");
         assert!(!english.is_empty(), "{key} resolved empty for en");
@@ -1734,13 +1801,15 @@ fn render_general_checkboxes(cx: &mut TestAppContext) -> HashMap<String, Option<
     });
 
     let capture = Arc::new(FrameCapture::default());
+    let capture_for_window = capture.clone();
     let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                window.observe_frames(&capture);
+        .foreground_executor()
+        .block_test(cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), move |window, cx| {
+                window.observe_frames(&capture_for_window);
                 cx.new(|cx| GeneralSection::new(app_state, GeneralPage::General, window, cx))
             })
-        })
+        }))
         .expect("general settings window opens");
     cx.run_until_parked();
 
@@ -1829,10 +1898,6 @@ fn general_checkboxes_are_named_after_their_visible_labels() {
         (
             "requires-preview",
             "settings.general.requires_preview.label",
-        ),
-        (
-            "ssh-accept-new-host-keys",
-            "settings.general.ssh_accept_new_host_keys.label",
         ),
     ];
 
@@ -2102,7 +2167,7 @@ fn a_rejected_save_scrolls_the_invalid_field_below_the_page_head(cx: &mut TestAp
         |section| section.input_key_value_size_limit.clone(),
         "10",
     );
-    window.simulate_event(gpui::ScrollWheelEvent {
+    window.simulate_event(gpui::ScrollEvent {
         position: gpui::point(gpui::px(600.0), gpui::px(300.0)),
         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-5000.0))),
         ..Default::default()

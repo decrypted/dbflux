@@ -124,6 +124,10 @@ pub(crate) struct HintPermissions {
 
     /// Database names, as `list_databases` returns them.
     pub databases: bool,
+
+    /// Item ids of the connection's root sections, as `list_root_section_items`
+    /// returns them.
+    pub section_items: bool,
 }
 
 /// Asks the policy engine whether the current client could run the metadata
@@ -163,7 +167,52 @@ pub(crate) async fn hint_permissions(state: &ServerState, connection_id: &str) -
         table_names: allowed("list_tables"),
         column_names: allowed("describe_object"),
         databases: allowed("list_databases"),
+        section_items: allowed("list_root_section_items"),
     }
+}
+
+/// Whether the current client may see the item ids a connection's root sections
+/// list, right now, including the gates that run before any policy decision.
+///
+/// [`hint_permissions`] may assume the trusted-client and MCP-enabled gates
+/// passed, because the not-found hints run inside an authorized call. A tool
+/// that validates before authorization cannot, so this repeats them: a caller
+/// these gates would reject learns nothing from the refusal.
+pub(crate) async fn may_list_root_section_items(state: &ServerState, connection_id: &str) -> bool {
+    if !state.is_mcp_enabled_for_connection(connection_id).await {
+        return false;
+    }
+
+    let trusted = {
+        let runtime = state.runtime.read().await;
+
+        let Ok(clients) = runtime.list_trusted_clients() else {
+            return false;
+        };
+
+        let clients: Vec<dbflux_policy::TrustedClient> = clients
+            .into_iter()
+            .map(|dto| dbflux_policy::TrustedClient {
+                id: dto.id,
+                name: dto.name,
+                issuer: dto.issuer,
+                active: dto.active,
+            })
+            .collect();
+
+        let registry = dbflux_policy::TrustedClientRegistry::new(clients);
+        let identity = dbflux_policy::ClientIdentity {
+            client_id: state.client_id.clone(),
+            issuer: None,
+        };
+
+        matches!(
+            registry.evaluate(&identity),
+            dbflux_policy::TrustedClientMatch::Trusted { .. }
+        )
+    };
+
+    trusted && hint_permissions(state, connection_id).await.section_items
 }
 
 /// Governance middleware that wraps tool execution with authorization and auditing.
@@ -179,10 +228,12 @@ pub struct GovernanceMiddleware {
 impl GovernanceMiddleware {
     pub fn new(state: ServerState) -> Self {
         Self {
-            state,
             #[cfg(feature = "telemetry")]
-            usage_client: std::sync::Arc::new(crate::telemetry_usage::McpToolUsageClient::new()),
-            execution_reporter: std::sync::Arc::new(McpExecutionReporter::for_build()),
+            usage_client: std::sync::Arc::new(crate::telemetry_usage::McpToolUsageClient::new(
+                &state,
+            )),
+            execution_reporter: std::sync::Arc::new(McpExecutionReporter::for_build(&state)),
+            state,
         }
     }
 
@@ -268,6 +319,17 @@ impl GovernanceMiddleware {
             None => false,
         };
 
+        let (environment_decision, environment) = match connection_id {
+            Some(conn_id) => {
+                let evaluation = self
+                    .state
+                    .environment_evaluation(conn_id, classification)
+                    .await;
+                (evaluation.decision, evaluation.audit)
+            }
+            None => (dbflux_core::EnvironmentDecision::Allow, None),
+        };
+
         let mut runtime = self.state.runtime.write().await;
 
         let trusted_clients = match trusted_client_registry(&runtime) {
@@ -292,6 +354,8 @@ impl GovernanceMiddleware {
             classification,
             mcp_enabled_for_connection,
             read_only_connection,
+            environment_decision,
+            environment,
             correlation_id: Some(correlation_id.clone()),
         };
 
@@ -385,6 +449,14 @@ impl GovernanceMiddleware {
             .is_mcp_enabled_for_connection(connection_id)
             .await;
 
+        // This denial is not about the environment rule, so the event names the
+        // environment only: a read never applies a rule.
+        let environment = self
+            .state
+            .environment_evaluation(connection_id, ExecutionClassification::Read)
+            .await
+            .audit;
+
         let runtime = self.state.runtime.read().await;
         let trusted_clients = trusted_client_registry(&runtime)?;
         let policy_engine = dbflux_policy::PolicyEngine::new(
@@ -440,6 +512,8 @@ impl GovernanceMiddleware {
                 classification: first,
                 mcp_enabled_for_connection,
                 read_only_connection: false,
+                environment_decision: dbflux_core::EnvironmentDecision::Allow,
+                environment,
                 correlation_id: None,
             },
             now_epoch_ms(),
@@ -505,6 +579,7 @@ impl GovernanceMiddleware {
             .audit_execution_with_details(
                 tool_id,
                 connection_id,
+                classification,
                 &result,
                 outcome,
                 &audit_details,
@@ -595,15 +670,27 @@ impl GovernanceMiddleware {
     /// with the same `correlation_id` as the authorization event.
     /// When `audit_details.query` is `Some`, the SQL is included in `details_json`
     /// so the audit sink can fingerprint or store it per the capture-query-text setting.
+    #[allow(clippy::too_many_arguments)]
     async fn audit_execution_with_details(
         &self,
         tool_id: &str,
         connection_id: Option<&str>,
+        classification: ExecutionClassification,
         result: &Result<CallToolResult, McpError>,
         outcome: &AuthorizationOutcome,
         audit_details: &AuditDetails,
         target: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), McpError> {
+        let environment = match connection_id {
+            Some(conn_id) => {
+                self.state
+                    .environment_evaluation(conn_id, classification)
+                    .await
+                    .audit
+            }
+            None => None,
+        };
+
         let runtime = self.state.runtime.read().await;
         let audit_service = runtime.audit_service();
 
@@ -642,9 +729,11 @@ impl GovernanceMiddleware {
                 }
                 event = event.with_details_json(serde_json::Value::Object(map).to_string());
 
-                audit_service.record(event).map_err(|e| {
-                    McpError::internal_error(format!("Execution audit error: {}", e), None)
-                })?;
+                audit_service
+                    .record(event.with_environment(environment.as_ref()))
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Execution audit error: {}", e), None)
+                    })?;
             }
             Ok(call_result) => {
                 // Handler returned an error-structured result (is_error == true)
@@ -665,9 +754,11 @@ impl GovernanceMiddleware {
 
                 event = with_target_details(event.with_error("handler_error", &error_msg), target);
 
-                audit_service.record(event).map_err(|e| {
-                    McpError::internal_error(format!("Execution audit error: {}", e), None)
-                })?;
+                audit_service
+                    .record(event.with_environment(environment.as_ref()))
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Execution audit error: {}", e), None)
+                    })?;
             }
             Err(mcp_error) => {
                 // Handler returned an error
@@ -690,15 +781,29 @@ impl GovernanceMiddleware {
                     target,
                 );
 
-                audit_service.record(event).map_err(|e| {
-                    McpError::internal_error(format!("Execution audit error: {}", e), None)
-                })?;
+                audit_service
+                    .record(event.with_environment(environment.as_ref()))
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Execution audit error: {}", e), None)
+                    })?;
             }
         }
 
         Ok(())
     }
 }
+
+/// Every classification, from the least to the most privileged: what a call
+/// may be when its tool cannot tell yet.
+pub(crate) const EVERY_CLASSIFICATION: [ExecutionClassification; 7] = [
+    ExecutionClassification::Metadata,
+    ExecutionClassification::Read,
+    ExecutionClassification::Write,
+    ExecutionClassification::Destructive,
+    ExecutionClassification::AdminSafe,
+    ExecutionClassification::Admin,
+    ExecutionClassification::AdminDestructive,
+];
 
 /// The trusted clients the runtime knows, as the registry the policy engine
 /// checks identities against.

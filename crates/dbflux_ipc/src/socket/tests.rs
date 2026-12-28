@@ -559,7 +559,7 @@ fn a_listener_of_another_uid_at_the_path_receives_nothing() {
 
     let client = std::thread::spawn({
         let socket = socket.clone();
-        move || match socket.connect_expecting_peer(own_uid().wrapping_add(1)) {
+        move || match socket.connect_owned_by(ServerOwner::uid(own_uid().wrapping_add(1))) {
             Ok(mut stream) => {
                 stream
                     .write_all(b"TOKEN-and-SECRET")

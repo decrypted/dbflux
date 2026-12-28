@@ -155,6 +155,10 @@ impl super::KeyValueDocument {
 
     /// Opens the confirmation for the current pattern and type filter and
     /// starts the full scan that counts the matches.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn open_bulk_delete(&mut self, cx: &mut Context<Self>) {
         self.bulk_actions_open = false;
 
@@ -383,6 +387,18 @@ impl super::KeyValueDocument {
     /// audit log and reloads the key list.
     pub(super) fn confirm_bulk_delete(&mut self, cx: &mut Context<Self>) {
         let typed = self.bulk_delete_typed_text(cx);
+
+        if !self
+            .bulk_delete
+            .as_ref()
+            .is_some_and(|state| state.can_delete(&typed))
+        {
+            return;
+        }
+
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
+            return;
+        }
 
         let Some(state) = self.bulk_delete.as_mut() else {
             return;

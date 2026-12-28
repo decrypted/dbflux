@@ -94,6 +94,13 @@ pub(super) fn statement_at_cursor(ranges: &[Range<usize>], cursor: usize) -> Opt
 /// of a script, such a statement leaves the work it brackets undone, or a
 /// transaction open that the next run silently joins.
 pub(super) fn is_transaction_boundary(statement: &str) -> bool {
+    // Some databases end a line comment at a carriage return; either reading counts.
+    reads_as_transaction_boundary(statement)
+        || (statement.contains('\r')
+            && reads_as_transaction_boundary(&statement.replace('\r', "\n")))
+}
+
+fn reads_as_transaction_boundary(statement: &str) -> bool {
     let statement = dbflux_core::strip_leading_comments(statement);
     // A trailing comment is not part of the statement: `ROLLBACK -- to start`
     // still ends the transaction.
@@ -308,6 +315,7 @@ impl CodeDocument {
     pub(super) fn refresh_statements(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.input_state.read(cx).value();
         let options = self.split_options(cx);
+        self.editor.statements_context = Some(self.statements_context(options));
         let ranges = self
             .effective_language()
             .statement_ranges_with(&text, options);
@@ -329,6 +337,25 @@ impl CodeDocument {
         self.editor.statement_ranges = ranges;
         self.editor.marker_offsets = marker_offsets;
         self.install_statement_gutter(cx);
+    }
+
+    /// Re-splits the buffer only when something other than its text that the
+    /// split depends on changed. Edits re-split through `refresh_statements`
+    /// themselves; this is for `AppStateChanged`, which reaches every open
+    /// code tab often and would otherwise copy and split each whole buffer.
+    pub(super) fn refresh_statements_if_context_changed(&mut self, cx: &mut Context<Self>) {
+        let context = self.statements_context(self.split_options(cx));
+        if self.editor.statements_context.as_ref() != Some(&context) {
+            self.refresh_statements(cx);
+        }
+    }
+
+    fn statements_context(&self, options: dbflux_core::SqlSplitOptions) -> StatementsContext {
+        StatementsContext {
+            language: self.effective_language().clone(),
+            options,
+            gutter_shown: self.shows_statement_gutter(),
+        }
     }
 
     /// Reinstalls the gutter when the theme changed since it was installed,
@@ -416,6 +443,12 @@ mod tests {
         result_statement_captions, run_summary_label, statement_at_cursor,
     };
     use dbflux_core::{QueryLanguage, SqlSplitOptions};
+
+    #[test]
+    fn a_carriage_return_ending_a_comment_keeps_the_boundary_confirmation() {
+        assert!(is_transaction_boundary("-- c\rCOMMIT"));
+        assert!(is_transaction_boundary("-- c\r; ROLLBACK"));
+    }
 
     #[test]
     fn a_script_is_counted_by_the_connection_dialect() {

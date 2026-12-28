@@ -17,8 +17,9 @@ MongoDB document driver for DBFlux.
 - Connection modes: manual (host/port/credentials/database) and URI mode. URI mode accepts `mongodb://` and `mongodb+srv://` connection strings (SRV records are parsed for replica-set discovery).
 - Multiple logical databases (`MULTIPLE_DATABASES`) with collection browsing and document counting.
 - Authentication (`AUTHENTICATION`) and TLS/SSL with three modes (`off`, `on`, `verify`), supporting a root certificate and optional client certificate. `on` encrypts without checking the certificate, `verify` checks the chain and the hostname, and new connections start with `on`. Through an SSH tunnel `verify` is refused unless the database host is `127.0.0.1`, because the driver checks the certificate against the tunnel's local address.
+- Direct MongoDB Atlas connections support `MONGODB-AWS` in URI mode with verified TLS and an AWS SSO or shared credentials profile, or the default AWS SDK credential chain.
 - SSH tunnel support for reaching MongoDB through a bastion host.
-- Shell-style query parsing for `db.collection.method(...)` and `db.method(...)` forms, with a JSON-document fallback for backward compatibility. Supported methods: `find`, `findOne`, `aggregate`, `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`. Parse errors carry byte-offset positions for editor diagnostics.
+- Shell-style query parsing for `db.collection.method(...)` and `db.method(...)` forms, with a JSON-document fallback for backward compatibility. Supported methods: `find`, `findOne`, `aggregate`, `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`. `updateOne` and `updateMany` accept either an update document or an aggregation pipeline of update stages (MongoDB 4.2+), in a single statement and in scripts, so a field can be updated from its own value (`[{ $set: { name: { $trim: { input: "$name" } } } }]`); an empty pipeline is rejected before it reaches the server. Wherever a filter or document reaches the driver as JSON (shell statements, scripts, the query slots, MCP document tools), a string of 24 hexadecimal digits is read as an `ObjectId` only as an `_id` value (including `author._id` paths and operators such as `$in` under them); anywhere else it stays a string. `{ "$oid": "…" }` writes an `ObjectId` explicitly everywhere, and `ObjectId("…")` does too in shell statements and scripts. Parse errors carry byte-offset positions for editor diagnostics.
 - Aggregation pipelines (`AGGREGATION`); query capabilities advertise order-by, group-by, having, limit, and offset.
 - WHERE operators: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `In`, `NotIn`, and the logical `And`/`Or`/`Not`.
 - Pagination via cursor and page-token styles (`PaginationStyle::Cursor`, `PaginationStyle::PageToken`).
@@ -61,6 +62,7 @@ Exposes tabular snapshots of running server state:
 
 ## Limitations
 
+- An imported connection whose URI (or host) asks for `MONGODB-AWS`, `MONGODB-OIDC` or `GSSAPI` sign-in keeps it only if you allow it in the import preview.
 - `execute()` enforces `QueryRequest::limit` (`REQUEST_ROW_LIMIT`) on Find, Aggregate and collection listings. Find and Aggregate stop reading the cursor one document past the budget; collection listings are cut after they are read, and script results after the script has run. A script shares one budget across its statements, and a query's own `.limit(n)` still applies. Writes, counts and commands ignore the limit. A statement timeout, and a row limit on instance metric or inspector queries, are still rejected before dispatch.
 - SQL is not supported; queries must use MongoDB shell-style syntax (or the JSON fallback).
 
@@ -69,6 +71,7 @@ Exposes tabular snapshots of running server state:
 - `$currentOp` requires the `inprog` privilege or `clusterMonitor` role on Atlas clusters. Without sufficient privileges, `fetch_inspector_snapshot("mongo.current_op")` returns an empty result set.
 - Query cancellation is not supported (`QUERY_CANCELLATION` is not set).
 - `RETURNING` is not supported; mutation capabilities also report no batch, no bulk update, and no bulk delete at the capability level (`supports_batch`, `supports_bulk_update`, `supports_bulk_delete` are all `false`), even though the generator can emit `updateMany`/`deleteMany` text.
+- A headless server in strict egress mode does not serve MongoDB. In [relaxed mode](../../docs/HEADLESS_SERVER.md#egress-mode) it does; a URI profile behind an SSH tunnel or proxy is still refused, and a host and port profile behind one uses a local port that any local user of the server can reach.
 - Parser coverage is intentionally scoped to the supported method set above, not the full interactive shell language; `distinct` is not surfaced as a query capability (`supports_distinct: false`).
 - No joins, subqueries, unions, CTEs, window functions, or `EXPLAIN` at the query-capability level.
 - Transactions are advertised at the capability level (`supports_transactions: true`) but without isolation levels, savepoints, nested transactions, or deferrable support.
@@ -86,6 +89,6 @@ Exposes tabular snapshots of running server state:
 - Integers written from the grid are stored as `Int32` when they fit and as `Int64` otherwise, whatever width the field had before.
 - The editor's shell parser does not read shell constructors such as `NumberDecimal(...)` or `ISODate(...)` inside JSON arguments; typed writes go through the grid's field edits.
 - The server-change check compares a fresh read of the document with the page's copy just before writing; a change that lands between that read and the write is not detected.
-- A text value of 24 hexadecimal digits in the query slots runs as an `ObjectId`, so such a string cannot be searched as text from the slots or the visual builder.
+- In the visual builder a text condition rejects a value of 24 hexadecimal digits; an ObjectId condition sends it as an `ObjectId`. Such a string cannot be searched as text from the builder. In the query slots it is an `ObjectId` only as an `_id` value; elsewhere write `{"$oid": "…"}`.
 - Decimal values in builder conditions compare as doubles, so they do not match `Decimal128` fields.
 - `{"$date": ...}` accepts only an RFC 3339 string; the numeric and `{"$numberLong": ...}` forms of extended JSON are not decoded.

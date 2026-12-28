@@ -249,6 +249,10 @@ fn full_parts() -> CellMenuParts {
 /// Every variant of the menu's actions. The match makes this fail to build
 /// when a variant is added, so a new action is listed here and checked for a
 /// place in the menus.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn every_action() -> Vec<ContextMenuAction> {
     use ContextMenuAction as A;
 

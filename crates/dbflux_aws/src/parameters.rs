@@ -53,6 +53,10 @@ impl dbflux_core::values::ParameterProvider for AwsSsmParameterProvider {
                     }
                 };
 
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = result_tx.send(result);
             });
 
@@ -78,6 +82,7 @@ impl dbflux_core::values::ParameterProvider for AwsSsmParameterProvider {
 /// Inner async implementation of parameter fetching, called from within a
 /// dedicated Tokio runtime. Separated so the outer `get_parameter` can safely
 /// dispatch this through `std::thread::spawn` from any async executor.
+#[allow(clippy::result_large_err)]
 async fn get_parameter_inner(
     sdk_config: &SdkConfig,
     name: &str,

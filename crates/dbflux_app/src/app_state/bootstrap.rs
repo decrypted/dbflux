@@ -65,6 +65,10 @@ use dbflux_driver_redshift::RedshiftDriver;
 use dbflux_driver_clickhouse::ClickHouseDriver;
 #[cfg(feature = "duckdb")]
 use dbflux_driver_duckdb::DuckDbDriver;
+#[cfg(feature = "presto")]
+use dbflux_driver_presto::PrestoDriver;
+#[cfg(feature = "trino")]
+use dbflux_driver_trino::TrinoDriver;
 #[cfg(feature = "turso")]
 use dbflux_driver_turso::TursoDriver;
 
@@ -163,6 +167,10 @@ impl AppState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn new_with_drivers_and_settings(
         mut drivers: HashMap<String, Arc<dyn DbDriver>>,
         mut external_driver_diagnostics: HashMap<String, ExternalDriverDiagnostic>,
@@ -234,7 +242,6 @@ impl AppState {
         let mut history_manager =
             crate::history_manager_sqlite::HistoryManager::new(&storage_runtime);
         history_manager.set_max_entries(general_settings.max_history_entries);
-        dbflux_ssh::set_accept_new_host_keys(general_settings.ssh_accept_new_host_keys);
 
         #[cfg(feature = "mcp")]
         let mcp_runtime = Self::init_mcp_runtime(&audit_service, &storage_runtime);
@@ -253,6 +260,7 @@ impl AppState {
         ) = Self::build_viz_repositories(&storage_runtime)?;
 
         let update_settings = crate::updates::load_update_settings(&storage_runtime);
+        let environment_catalog = crate::config_loader::load_environment_catalog(&storage_runtime)?;
 
         let work_gate = dbflux_core::WorkGate::new(super::work_limits(&general_settings));
 
@@ -261,6 +269,7 @@ impl AppState {
             external_driver_diagnostics,
             work_gate,
             general_settings,
+            environment_catalog,
             update_settings,
             update_check: crate::updates::UpdateCheckState::default(),
             #[cfg(feature = "telemetry")]
@@ -279,6 +288,7 @@ impl AppState {
             persistence_hold: Default::default(),
             scripts_directory,
             storage_runtime,
+            access_writes: Default::default(),
             audit_service,
             audit_degraded,
             session_passphrase_vault: Arc::new(RwLock::new(
@@ -287,8 +297,24 @@ impl AppState {
             remembered_connection_passwords: HashMap::new(),
             metric_catalog_cache: crate::metric_catalog_cache::MetricCatalogCache::new(),
             remote_dashboard_cache: crate::remote_dashboard_cache::RemoteDashboardCache::new(),
+            machines_host: std::sync::OnceLock::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            machine_link_overrides: HashMap::new(),
+            remote_profiles: crate::machine_links::RemoteProfiles::default(),
+            remote_confirmations: crate::machine_links::RemoteConfirmations::new(),
+            remote_audit_notices: crate::machine_links::AuditNotices::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
+            #[cfg(feature = "mcp")]
+            environment_queued_approvals: Vec::new(),
+            #[cfg(feature = "mcp")]
+            pending_approvals_snapshot: Ok(Vec::new()),
+            #[cfg(feature = "mcp")]
+            pending_decisions_in_flight: std::collections::HashSet::new(),
+            #[cfg(feature = "mcp")]
+            snapshot_tickets_issued: 0,
+            #[cfg(feature = "mcp")]
+            snapshot_ticket_stored: 0,
             saved_charts_repo,
             saved_chart_series_repo,
             saved_chart_binding_y_repo,
@@ -357,7 +383,7 @@ impl AppState {
             Err(e) => {
                 log::error!("Failed to initialize audit service at {:?}: {}", db_path, e);
                 let store = dbflux_audit::store::sqlite::SqliteAuditStore::new(":memory:")
-                    .expect("in-memory audit store must work: rusqlite :memory: unavailable");
+                    .expect("in-memory audit store must work: SQLite :memory: unavailable");
                 let svc = dbflux_audit::AuditService::new(store);
                 svc.set_enabled(false);
                 (svc, true)
@@ -453,15 +479,15 @@ impl AppState {
         audit_service: &dbflux_audit::AuditService,
         storage_runtime: &dbflux_storage::bootstrap::StorageRuntime,
     ) -> McpRuntime {
-        let approval_store: Box<dyn dbflux_approval::PendingExecutionStore> =
+        let approval_store: Arc<dyn dbflux_approval::PendingExecutionStore> =
             match storage_runtime.pending_executions() {
-                Ok(store) => Box::new(store),
+                Ok(store) => Arc::new(store),
                 Err(e) => {
                     log::error!(
                         "Failed to open pending executions store; \
                          approvals will not survive restart: {e}"
                     );
-                    Box::new(dbflux_approval::InMemoryPendingExecutionStore::default())
+                    Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default())
                 }
             };
         McpRuntime::new(audit_service.clone(), approval_store)
@@ -490,35 +516,22 @@ impl AppState {
         ),
         dbflux_storage::error::StorageError,
     > {
-        let viz_conn = storage_runtime.viz_connection()?;
-        let saved_charts_repo = Arc::new(SavedChartsRepository::new(Arc::clone(&viz_conn)));
-        let saved_chart_series_repo =
-            Arc::new(SavedChartSeriesRepository::new(Arc::clone(&viz_conn)));
-        let saved_chart_binding_y_repo =
-            Arc::new(SavedChartBindingYRepository::new(Arc::clone(&viz_conn)));
-        let dashboards_repo = Arc::new(DashboardsRepository::new(Arc::clone(&viz_conn)));
-        let dashboard_panels_repo = Arc::new(DashboardPanelsRepository::new(Arc::clone(&viz_conn)));
-        let saved_query_repo = Arc::new(SavedQueryRepo::new(Arc::clone(&viz_conn)));
-        let document_query_repo = Arc::new(DocumentQueryRepo::new(Arc::clone(&viz_conn)));
-        let snippet_repo = Arc::new(SnippetRepo::new(Arc::clone(&viz_conn)));
-        let schema_snapshot_repo = Arc::new(SchemaSnapshotRepo::new(Arc::clone(&viz_conn)));
-        // Its own connection, so the other repositories never wait on a
+        let repositories = storage_runtime.shared_repositories()?;
+        // Its own connection, so the shared repositories never wait on a
         // background palette index write.
-        let palette_object_index_repo = Arc::new(PaletteObjectIndexRepo::new(
-            storage_runtime.viz_connection()?,
-        ));
+        let palette_object_index = storage_runtime.palette_object_index()?;
 
         Ok((
-            saved_charts_repo,
-            saved_chart_series_repo,
-            saved_chart_binding_y_repo,
-            dashboards_repo,
-            dashboard_panels_repo,
-            saved_query_repo,
-            document_query_repo,
-            snippet_repo,
-            schema_snapshot_repo,
-            palette_object_index_repo,
+            Arc::new(repositories.saved_charts),
+            Arc::new(repositories.saved_chart_series),
+            Arc::new(repositories.saved_chart_binding_y),
+            Arc::new(repositories.dashboards),
+            Arc::new(repositories.dashboard_panels),
+            Arc::new(repositories.saved_queries),
+            Arc::new(repositories.document_queries),
+            Arc::new(repositories.snippets),
+            Arc::new(repositories.schema_snapshots),
+            Arc::new(palette_object_index),
         ))
     }
 
@@ -527,8 +540,12 @@ impl AppState {
     /// audit settings bootstrap, and auth secret hydration/migration.
     fn run_post_construction_bootstraps(state: &mut Self) {
         #[cfg(feature = "mcp")]
-        if let Err(e) = state.bootstrap_mcp_runtime_from_persistence() {
-            log::warn!("Failed to bootstrap MCP runtime from persistence: {}", e);
+        {
+            if let Err(e) = state.bootstrap_mcp_runtime_from_persistence() {
+                log::warn!("Failed to bootstrap MCP runtime from persistence: {}", e);
+            }
+
+            state.refresh_pending_approvals_snapshot();
         }
 
         #[cfg(feature = "aws")]
@@ -1360,6 +1377,16 @@ impl AppState {
         #[cfg(feature = "clickhouse")]
         {
             drivers.insert("clickhouse".to_string(), Arc::new(ClickHouseDriver::new()));
+        }
+
+        #[cfg(feature = "trino")]
+        {
+            drivers.insert("trino".to_string(), Arc::new(TrinoDriver::new()));
+        }
+
+        #[cfg(feature = "presto")]
+        {
+            drivers.insert("presto".to_string(), Arc::new(PrestoDriver::new()));
         }
 
         #[cfg(feature = "turso")]

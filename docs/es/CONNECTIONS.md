@@ -27,7 +27,7 @@ Abre el Connection Manager para crear o editar conexiones:
 El Connection Manager muestra un selector de drivers. Los drivers disponibles
 dependen de los features con los que se compiló el binario; el build estándar
 incluye SQLite, PostgreSQL, MySQL/MariaDB, Microsoft SQL Server, Amazon
-Redshift, ClickHouse, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch
+Redshift, ClickHouse, Trino, Presto, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch
 Logs, Amazon S3 y AWS Secrets. El selector agrupa los drivers por categoría:
 Relacional, Documentos, Clave-valor, Series temporales y logs, Almacenamiento de
 objetos, y Almacenes de secretos.
@@ -74,6 +74,13 @@ activado, ese ajuste decide por sí solo qué conexiones se abren al iniciar. El
 interruptor se muestra entonces atenuado en ambos lugares, con una nota que nombra
 ese ajuste, y no tiene efecto; conserva su valor, que vuelve a aplicarse cuando se
 desactiva el ajuste.
+
+La pestaña Main también tiene un selector **Entorno** (Desarrollo, Staging,
+Producción, **Ninguno** o un entorno personalizado) y una fila **Regla de
+seguridad** que por defecto muestra **Usar la regla del entorno**. La regla del
+entorno decide qué hace DBFlux antes de ejecutar una sentencia que cambia datos, y
+una regla de la conexión solo puede hacerla más estricta. Ver
+[Entornos y reglas de seguridad](ENVIRONMENTS.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/connections/driver-picker-dark.webp">
@@ -128,6 +135,8 @@ conexión conserva un ícono de error rojo. Pasa el puntero sobre el ícono para
 leer el error. Elige **Reintentar** en el menú contextual de la fila, o presiona `Enter`
 sobre la fila, para volver a conectar. La marca se borra cuando empieza un nuevo
 intento, cuando la conexión tiene éxito o cuando editas la conexión.
+
+Para saber qué paso falló y por qué, ejecuta **Diagnosticar** desde el menú contextual de la fila (**Diagnosticar…**) o desde el toast del error. Consulta [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md).
 
 ## Desconectar con una consulta en ejecución
 
@@ -210,55 +219,56 @@ motivo en lugar de conectar directamente al bastión.
 
 ### Claves de host
 
-Antes de iniciar sesión en un servidor SSH, directamente o a través de un
-`ProxyCommand`, DBFlux comprueba su clave de host en tus archivos known_hosts
-de OpenSSH (`~/.ssh/known_hosts`, `/etc/ssh/ssh_known_hosts`, o los que
-indiquen `UserKnownHostsFile` y `GlobalKnownHostsFile`; `HostKeyAlias`,
-`[host]:puerto`, entradas cifradas y `@revoked` funcionan como en OpenSSH) y
-en su propia lista en su directorio de datos: `ssh_known_hosts_v2` guarda las
-claves de confianza con su tipo, una por línea, y `ssh_known_hosts`, la lista de
-versiones anteriores de DBFlux, se lee pero ya no se escribe, así que una
-versión estable y una nightly que comparten el directorio siguen funcionando. En Linux y
-macOS se ignora un archivo de otro usuario (salvo root) o que cualquier
-usuario puede escribir, y también un archivo global con escritura para el
-grupo; en Windows no se comprueban los permisos y no se lee el archivo
-predeterminado `%ProgramData%\ssh\ssh_known_hosts`, solo un
-`GlobalKnownHostsFile` de tu configuración SSH.
+DBFlux nunca confía en la clave de host de un servidor SSH en el primer uso,
+tanto si conecta directamente como a través de un `ProxyCommand`. Las claves se
+comprueban contra el almacén propio de DBFlux en su directorio de datos, no
+contra tu `~/.ssh/known_hosts`, así que un host al que accedes desde una terminal
+desde hace años también te pide confirmar su clave la primera vez.
 
-Todas las fuentes deben coincidir. DBFlux conecta cuando al menos una
-registra la clave y ninguna registra otra clave del mismo tipo para el host.
-Si alguna registra otra clave del mismo tipo (aunque otra fuente coincida), o
-la clave está marcada `@revoked`, la conexión falla con un aviso que muestra
-la huella SHA256 nueva y cada entrada que no coincide, con cómo eliminarla:
-`ssh-keygen -f <archivo> -R <host>` (como root para un archivo del sistema)
-cuando es la única línea del host en ese archivo (si hay más, `-R` también
-borraría la clave actual, así que se indica la línea para borrarla a mano),
-editar a mano una línea con patrones o varios hosts, o la línea exacta de la
-lista de DBFlux. El aviso no permite aceptar la clave. Las claves de otros
-tipos nunca entran en conflicto; una clave de `ssh_known_hosts` guardada sin
-tipo solo cuenta como conflicto cuando nada más respalda la clave presentada.
+- **Host desconocido** — la conexión se rechaza antes de enviar ninguna
+  credencial. **Test SSH** y **Test connection** en el Connection Manager
+  muestran entonces **Clave de host desconocida** con la huella SHA256
+  presentada. Compárala por un canal en el que ya confíes, por ejemplo con
+  `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` en la consola del servidor,
+  y elige **Confiar en este host**. Registra exactamente esa huella; una clave
+  que cambie antes de que hagas clic se rechaza.
+- **Clave cambiada** — la conexión se rechaza y **La clave de host cambió**
+  muestra la huella registrada y la presentada. Ahí no hay ninguna acción para
+  confiar. Si reconstruiste el servidor, elimina su clave antigua en
+  [Claves de host registradas](#claves-de-host-registradas) y vuelve a probar el
+  túnel. Si no lo hiciste, trata la conexión como interceptada.
+- **Desde una conexión fallida** — **Revisar la clave de host** en la conexión
+  fallida de la barra lateral, también en su menú contextual, abre el Connection
+  Manager, donde puedes comparar la clave y confiar en ella.
+- **Las conexiones sin nadie delante**, como **Conectar al iniciar** y el
+  servidor MCP, también rechazan una clave desconocida o cambiada. Confía antes
+  en el host una vez desde la app.
 
-Una clave que nadie conoce abre **Clave de host SSH desconocida** con el
-servidor, el tipo y la huella: **Confiar y recordar** la guarda en la lista de
-DBFlux (nunca en `~/.ssh/known_hosts`) y vuelve a conectar. El diálogo abre con
-**Cancelar** enfocado, así que Enter cancela. **Confiar y recordar** queda
-desactivado hasta que el diálogo lleva un segundo visible en la ventana activa,
-y de nuevo un segundo cada vez que vuelves a la ventana; después llega a él con `Tab` y pulsa Enter
-o Espacio, o pulsa `Alt+T` (`Option+T` en macOS). `Escape` cancela en cualquier
-momento. Las conexiones de la barra lateral rechazadas con el diálogo abierto
-esperan y se preguntan una tras otra; un **Test SSH** o **Test connection**
-rechazado mientras su ventana ya muestra el diálogo deja el error en su aviso,
-así que vuelve a ejecutarlo después de responder. Las conexiones sin nadie
-delante, como Conectar al iniciar y el servidor MCP, rechazan la clave.
+### Claves de host registradas
 
-`StrictHostKeyChecking` de tu configuración SSH se respeta (`yes` rechaza,
-`accept-new` y `no` confían sin preguntar, `ask` pregunta; un valor que DBFlux
-no entiende cuenta como `yes`), y **Ajustes → General → Confiar en claves de
-host SSH nuevas sin preguntar** (desactivado, no recomendado) equivale a
-`accept-new` para los hosts sin `StrictHostKeyChecking` propio, que tiene
-prioridad (incluido `ask`). Ninguno de los dos confía sin preguntar cuando known_hosts
-o la lista de DBFlux ya tienen una clave de otro tipo para el host, y el servidor MCP lee el
-ajuste al arrancar. Detalles en la versión en inglés de esta página.
+Un túnel solo se conecta a un host cuya clave DBFlux haya fijado. **Settings →
+Túneles SSH → Claves de host registradas** lista todas las claves en las que
+este equipo confía, ordenadas por host y luego por puerto, con el total en la
+cabecera (`· 1.284`).
+
+- **Búsqueda** — el campo sobre la lista conserva las claves cuyo `host:puerto`
+  o huella SHA256 contiene lo que escribes, sin distinguir mayúsculas; escribir
+  `bastion.example.com:22` coincide con ese host y puerto tal cual. Mientras una
+  consulta filtra, la cabecera dice `· 3 de 1.284`. **Esc** o **Quitar filtro**
+  la vacía.
+- **Listas largas** — la lista tiene su propia área de desplazamiento que crece
+  con la ventana y dibuja solo las filas visibles, así que miles de claves van
+  tan rápido como unas pocas.
+- **Teclado** — **↑ ↓** mueven, **PgUp PgDn** saltan una página, **Enter**
+  elimina la clave bajo el cursor y **↓** en el campo de búsqueda entra en la
+  lista.
+- **Desde una advertencia de clave cambiada** — **Open Settings** en el aviso de
+  clave cambiada del Connection Manager abre esta lista ya filtrada por ese host
+  y puerto. Al eliminar su clave se quita el filtro, ves de nuevo la lista
+  completa y puedes probar el túnel para comparar la nueva huella.
+
+Eliminar una clave hace que la próxima conexión a ese host lo rechace hasta que
+vuelvas a confiar en él.
 
 ### Dónde viven los secretos SSH
 
@@ -282,6 +292,7 @@ pestaña te enlaza a Settings.
 | **Host** / **Port** | El endpoint del proxy.                                                                                                                                                                                             |
 | **Auth**            | `None`, o `Basic` con un usuario (la contraseña se guarda en el keyring).                                                                                                                                          |
 | **No Proxy**        | Hosts/patrones separados por comas para omitir el proxy. Soporta `*` (todos), hosts exactos y coincidencias de sufijo (con o sin punto inicial), sin distinguir mayúsculas/minúsculas. **No soporta rangos CIDR.** |
+| **Certificado de CA** | Solo `HTTPS`, opcional. La ruta de un archivo PEM (`.pem` o `.crt`, uno o varios certificados) para un proxy cuyo certificado emitió tu organización. Los certificados se suman a los del sistema para la conexión con ese proxy; la verificación nunca se desactiva. Un archivo que no se puede leer o que no contiene ningún certificado impide guardar, y hace fallar la conexión si se estropea después. Los paquetes exportados llevan la ruta, no el archivo. |
 | **Enabled**         | Cuando un perfil de proxy está deshabilitado, la conexión recurre a una conexión **directa** (con un aviso) en lugar de fallar.                                                                                    |
 
 > **Aviso:** un proxy deshabilitado, o un host remoto que coincide con **No
@@ -309,6 +320,28 @@ aquí; ver [RPC Services](RPC_SERVICES_CONFIG.md).
 > Los perfiles AWS que DBFlux refleja en vivo desde tu `~/.aws/config` aparecen
 > como **de solo lectura** — puedes seleccionarlos pero no editarlos aquí; edita
 > los archivos de AWS directamente.
+
+### PostgreSQL en Amazon RDS con IAM
+
+En una compilación con PostgreSQL y AWS, activa **AWS RDS IAM** en **Main → Authentication**. Introduce el endpoint real de RDS, el puerto, la base de datos y el usuario de PostgreSQL habilitado para IAM. Deja la contraseña vacía. En **Access**, selecciona el perfil de AWS SSO o de credenciales compartidas para firmar el token. En una conexión directa sin perfil, el SDK de AWS usa su cadena predeterminada de credenciales.
+
+Para un endpoint privado, selecciona **AWS SSM** en **Access** y usa el puerto de la base de datos como puerto remoto. El perfil de acceso SSM abre el túnel y firma el token, salvo que selecciones otro perfil para la base de datos o indiques `awsProfile` en la URI. DBFlux conecta al puerto local del túnel y usa el endpoint real para firmar el token y verificar el nombre de host TLS. IAM siempre verifica TLS. Selecciona **verify-full** para especificar el archivo de CA de RDS si lo necesitas. El SDK genera un token para cada conexión nueva. El túnel SSM sigue requiriendo la CLI de AWS y el complemento Session Manager.
+
+En modo URI puedes usar el siguiente ejemplo. Omite `awsProfile` si seleccionas un perfil de autenticación de DBFlux. El parámetro opcional `awsRegion` indica la región de la base de datos. Si se omite, DBFlux busca la región en el nombre de host estándar de RDS, después en el perfil de autenticación seleccionado y, por último, en la cadena de regiones del SDK de AWS.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
+### MongoDB Atlas con AWS IAM
+
+En una compilación compatible con MongoDB y AWS, selecciona **Connection URI** y acceso **Direct**. En **Access**, elige un perfil de AWS SSO o de credenciales compartidas, o deja el perfil vacío para usar la cadena de credenciales predeterminada del SDK de AWS. Deja vacíos el usuario y la contraseña. El controlador obtiene credenciales vigentes cada vez que se autentica.
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+Las conexiones SRV usan TLS verificado de forma predeterminada. Para una lista de servidores `mongodb://`, incluye `tls=true`. Mantén el modo URI para conservar el mecanismo de autenticación y la preferencia de lectura. MongoDB IAM no admite acceso mediante SSH, proxy ni SSM.
 
 ### Crear un perfil AWS SSO
 
@@ -358,10 +391,11 @@ DBFlux abre un modal de login:
 ### Seleccionar un Auth Profile por conexión
 
 - **Modos Direct, SSH Tunnel y Proxy** — el Auth Profile es *opcional* y
-  aparece debajo de los campos propios del método. Se usa solo para resolver
-  fuentes de valores Secret/Parameter/Auth (siguiente sección); se resuelven
-  antes de abrir el túnel o el proxy, así que un túnel SSH a un bastión puede
-  tomar la contraseña de la base de datos de Secret Manager.
+  aparece debajo de los campos propios del método. Se usa para autenticarse en
+  MongoDB Atlas, firmar tokens de RDS IAM o resolver fuentes de valores
+  Secret/Parameter/Auth (siguiente sección); las fuentes se resuelven antes de
+  abrir el túnel o el proxy, así que un túnel SSH a un bastión puede tomar la
+  contraseña de la base de datos de Secret Manager.
 - **Modo SSM** — el Auth Profile es **obligatorio**.
 - Cambiar el método de acceso conserva el Auth Profile seleccionado.
 - Si algún campo usa una fuente de valores Secret/Parameter cuyo provider es un
@@ -580,15 +614,50 @@ lista antes de guardar nada:
   paquete siempre se importa **desactivado**, diga lo que diga el paquete. No se
   ejecuta nada hasta que lo leas y lo actives en la pestaña Hooks de la
   conexión.
-- Las **referencias de valores** se listan por conexión con el campo que
-  rellenan, su origen (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` o
-  `literal`) y lo que leen: la variable, la ruta del archivo, la clave de dotenv
-  o el proveedor y el localizador. Al conectar, cada una se lee en esta máquina,
-  y la referencia que rellena la contraseña se envía al host que usa la
-  conexión, que la vista previa muestra cuando el paquete lo fija.
+- Las **referencias de valores** que leen fuera del paquete (`env`, `file`,
+  `dotenv`, `secret`, `parameter` y `auth`) se listan por conexión con el campo
+  que rellenan y lo que leen: la variable, la ruta del archivo, la clave de
+  dotenv o el proveedor y el localizador. Una conexión permitida lee cada una en
+  esta máquina al conectar, y la referencia que rellena la contraseña se envía
+  al host que usa la conexión, que la vista previa muestra cuando el paquete lo
+  fija.
+- Los **campos que se ejecutan al conectar**, como Init SQL y el catálogo
+  DuckLake de DuckDB, se listan con su texto, recortado si es largo. El
+  controlador declara cuáles son.
+- Los **valores que llegan a esta máquina o a sus credenciales** se listan con
+  la forma en que lo hacen. Los declara cada controlador: una ruta de base de
+  datos de DuckDB que no sea un archivo local común (`ducklake:`, `md:`,
+  `https://`, `s3://`, un recurso compartido de red), una ruta de SQLite en un
+  recurso compartido de red, RDS IAM de PostgreSQL (la casilla, o
+  `dbfluxAuth=rds-iam` en una URI), el inicio de sesión `MONGODB-AWS`,
+  `MONGODB-OIDC` y `GSSAPI` de MongoDB, y un endpoint personalizado de los
+  controladores de DynamoDB, CloudWatch Logs, S3 y AWS Secrets Manager. Las
+  rutas de certificados, claves y archivos de base de datos locales no se
+  listan.
+- Los **[parámetros del controlador](#parámetros-del-controlador)** también
+  requieren tu permiso cuando no se sabe que sean inofensivos, como
+  `enable_cleartext_plugin` o las `options` de PostgreSQL.
+- Se listan los **perfiles de autenticación** que el paquete vincula por sí
+  mismo: uno local nombrado en un campo de la conexión, en los ajustes de acceso
+  o como referencia, y uno que trae el propio paquete, mostrado con su proveedor
+  y sus ajustes, porque puede nombrar credenciales que ya están en esta máquina.
+  El perfil del paquete se importa en ambos casos y no hace nada hasta que algo
+  lo usa. Un perfil que eliges tú en el diálogo de importación no necesita otro
+  permiso.
 
-Importa solo paquetes de personas de confianza y lee la vista previa antes de
-continuar.
+Debajo de cada lista, una casilla permite que esa conexión los use. Está
+desmarcada por defecto. Una conexión que no permitas se importa igualmente, sin
+ninguno de ellos, y el resultado lista lo que cambió: los campos que quedaron
+vacíos, los campos que tomaron el valor predeterminado del controlador (como un
+puerto) y las referencias que DBFlux no pudo leer. Completa lo que necesites en
+el Connection Manager antes de conectar. Los valores literales de otros campos
+no se ven afectados, salvo que el controlador los rechace sin los que se
+dejaron fuera: entonces también quedan vacíos y se listan.
+
+Una conexión cuyo controlador no está instalado no se importa.
+
+Permite esto solo en paquetes de personas de confianza y lee la vista previa
+antes de continuar.
 
 ---
 
@@ -606,11 +675,13 @@ interruptor **Use URI** en la pestaña Main alterna entre ambos.
   campos.
 - Una contraseña embebida en una URI se extrae y se guarda por separado (en el
   keyring al guardarla), no se conserva en el texto de la URI.
-- Al conectar a través de un túnel SSH/proxy/SSM, DBFlux siempre usa la
-  configuración basada en campos (reescrita a `127.0.0.1:<local port>`), incluso
-  si escribiste una URI. Las opciones de consulta de la URI no se usan entonces;
-  defínelas como parámetros del controlador (ver Parámetros del controlador), que
-  se aplican en todos los modos.
+- Al conectar a través de un túnel SSH, proxy o SSM, DBFlux usa la configuración
+  basada en campos con el destino local del túnel (`127.0.0.1:<local port>`),
+  incluso si escribiste una URI. Con RDS IAM por SSM conserva el endpoint
+  original de la URI o los campos para firmar el token y verificar TLS, y usa el
+  puerto local solo para abrir el socket. Las opciones de consulta de la URI no
+  se usan a través de un túnel; defínelas como parámetros del controlador (ver
+  Parámetros del controlador), que se aplican en todos los modos.
 
 ---
 
@@ -703,6 +774,8 @@ Elige **Off** para mantener sin comprimir una conexión por túnel.
 
 - [Primeros pasos](GETTING_STARTED.md) — el flujo básico de conectar/consultar/resultados.
 - [Settings & Hooks](SETTINGS.md) — gestión de perfiles SSH/proxy/auth y hooks.
+- [Entornos y reglas de seguridad](ENVIRONMENTS.md) — entornos, etiquetas y las reglas que controlan los cambios.
 - [Datos y privacidad](PRIVACY.md#tus-datos-en-este-equipo) — dónde se almacenan las
   credenciales y los datos.
+- [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md) — un informe paso a paso de por qué falla una conexión.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — drivers externos y auth providers.

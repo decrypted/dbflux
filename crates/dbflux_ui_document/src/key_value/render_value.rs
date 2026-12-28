@@ -9,7 +9,6 @@ use super::collection_panes::{
 use super::context_menu::KvMenuTarget;
 use super::decode::{Compression, SpanKind, ViewAs, may_edit_value, parses_as_json_document};
 use super::expiry::{EXPIRY_PRESETS, ExpiryMode};
-use super::key_tree::group_thousands;
 use super::metadata::format_size;
 use super::render::{type_badge_element, update_document};
 use super::{KeyValueDocument, KeyValueFocusMode, KvValueViewMode, TtlState};
@@ -26,6 +25,7 @@ use dbflux_components::tokens::{
 };
 use dbflux_components::typography::AppFonts;
 use dbflux_core::{KeyLoadState, KeyType, KeyValueFeatures, RangeOrder, ValueRepr};
+use dbflux_i18n::group_thousands;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -164,6 +164,10 @@ impl KeyValueDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_value_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let strong = ChromeColors::strong(theme);
@@ -319,6 +323,10 @@ impl KeyValueDocument {
             )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_meta_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let strong = ChromeColors::strong(theme);
@@ -739,6 +747,10 @@ impl KeyValueDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_member_row(
         &mut self,
         member_index: usize,
@@ -908,6 +920,10 @@ impl KeyValueDocument {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_string_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let entity = cx.entity().downgrade();
@@ -1142,6 +1158,10 @@ impl KeyValueDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_zset_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let entity = cx.entity().downgrade();
@@ -1395,6 +1415,10 @@ impl KeyValueDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_stream_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let entity = cx.entity().downgrade();
@@ -1704,6 +1728,10 @@ impl KeyValueDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_consumer_groups(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let strong = ChromeColors::strong(&theme);
@@ -1983,6 +2011,10 @@ impl KeyValueDocument {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_expiry_popover(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let strong = ChromeColors::strong(&theme);

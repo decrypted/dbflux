@@ -11,7 +11,7 @@ use crate::icons::AppIcon;
 
 // The generic banner moved to `bolt`; re-exported at this path so call sites
 // keep compiling.
-pub use bolt::primitives::BannerVariant;
+pub use bolt::primitives::{BannerVariant, BodySegment};
 
 /// Icon shown when the caller does not supply one.
 fn default_icon(variant: BannerVariant) -> AppIcon {
@@ -32,6 +32,19 @@ impl BannerBlock {
         Self(bolt::primitives::BannerBlock::new(variant, title).default_icon(default_icon(variant)))
     }
 
+    /// Sets the element id (and debug selector), so tests and automation find
+    /// the banner by name.
+    pub fn id(mut self, id: impl Into<gpui::ElementId>) -> Self {
+        self.0 = self.0.id(id);
+        self
+    }
+
+    /// Replace the default glyph, keeping the variant's own icon colour.
+    pub fn default_icon(mut self, icon: AppIcon) -> Self {
+        self.0 = self.0.default_icon(icon);
+        self
+    }
+
     /// Replace the default leading icon.
     pub fn with_icon(mut self, icon: impl IntoElement) -> Self {
         self.0 = self.0.with_icon(icon);
@@ -41,6 +54,13 @@ impl BannerBlock {
     /// Add a secondary descriptive line below the title.
     pub fn with_body(mut self, text: impl Into<SharedString>) -> Self {
         self.0 = self.0.with_body(text);
+        self
+    }
+
+    /// Add a body made of plain and code segments; code spans use the mono
+    /// font (see `BodySegment::split_code`).
+    pub fn with_body_segments(mut self, segments: impl IntoIterator<Item = BodySegment>) -> Self {
+        self.0 = self.0.with_body_segments(segments);
         self
     }
 

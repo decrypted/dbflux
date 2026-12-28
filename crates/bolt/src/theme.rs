@@ -17,7 +17,7 @@ use std::{rc::Rc, sync::Arc};
 
 use gpui::{App, Hsla, Window, WindowAppearance, hsla, px};
 use gpui_component::{
-    highlighter::{HighlightTheme, ThemeStyle},
+    highlighter::ThemeStyle,
     theme::{Theme, ThemeConfig, ThemeMode, ThemeTokens},
 };
 
@@ -274,11 +274,7 @@ fn apply_editor_chrome(
     highlight_theme.style.editor_active_line = Some(active_line);
     highlight_theme.style.editor_line_number = Some(line_number);
     highlight_theme.style.editor_active_line_number = Some(active_line_number);
-    theme.highlight_theme = Arc::new(HighlightTheme {
-        name: highlight_theme.name.clone(),
-        appearance: highlight_theme.appearance,
-        style: highlight_theme.style,
-    });
+    theme.highlight_theme = Arc::new(highlight_theme);
 }
 
 /// Recolor the code editor's tree-sitter captures with the palette's syntax
@@ -547,6 +543,10 @@ fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn apply_palette(palette: &Palette, density: Density, cx: &mut App) {
     let fonts = crate::fonts::current(cx);
     let theme = Theme::global_mut(cx);

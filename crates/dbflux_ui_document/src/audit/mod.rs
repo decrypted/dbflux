@@ -16,6 +16,7 @@ pub(crate) use view::LogStreamView;
 use std::collections::{HashMap, HashSet};
 
 use dbflux_app::keymap::{Command, ContextId};
+use dbflux_components::common::date::{from_naive_date, to_naive_date};
 use dbflux_components::common::time_range::view::{TimeRangeChanged, TimeRangePanel};
 use dbflux_components::components::filter_bar::{FilterBarItem, FilterBarMode, FilterBarState};
 use dbflux_components::components::multi_select::{MultiSelect, MultiSelectChanged};
@@ -257,6 +258,10 @@ impl AuditDocument {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn new_with_source(
         app_state: Entity<AppStateEntity>,
         source: AuditDocumentSource,
@@ -1062,6 +1067,10 @@ impl AuditDocument {
         self.pagination.offset() + (self.events.len() as u64) < self.total_events
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn load_events(&mut self, cx: &mut Context<Self>) {
         self.load_request_id += 1;
         let request_id = self.load_request_id;
@@ -1224,7 +1233,9 @@ impl AuditDocument {
         dbflux_core::chrono::NaiveDate,
     )> {
         match self.custom_date_range_picker.read(cx).date() {
-            Date::Range(Some(start), Some(end)) => Some((start, end)),
+            Date::Range(Some(start), Some(end)) => {
+                Some((to_naive_date(start)?, to_naive_date(end)?))
+            }
             _ => None,
         }
     }
@@ -1346,7 +1357,11 @@ impl AuditDocument {
             )
         });
         self.custom_date_range_picker.update(cx, |picker, cx| {
-            picker.set_date(Date::Range(Some(start_date), Some(end_date)), window, cx);
+            picker.set_date(
+                Date::Range(from_naive_date(start_date), from_naive_date(end_date)),
+                window,
+                cx,
+            );
         });
         for (dropdown, value) in [
             (&self.custom_start_hour_dropdown, start_hour),
@@ -2092,7 +2107,7 @@ mod tests {
     fn audit_export_does_not_hardcode_home_downloads_path() {
         let sources = [
             ("mod.rs", include_str!("mod.rs")),
-            ("render.rs", include_str!("render.rs")),
+            ("render.rs", include_str!("render/mod.rs")),
             ("commands.rs", include_str!("commands.rs")),
             ("source_adapter.rs", include_str!("source_adapter.rs")),
         ];
@@ -2152,6 +2167,10 @@ mod tests {
             .expect("metadata")
             .permissions()
             .mode();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(

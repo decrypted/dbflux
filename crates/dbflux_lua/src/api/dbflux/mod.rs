@@ -37,11 +37,13 @@ pub(crate) fn register_logging_api(lua: &Lua, state: LuaRuntimeState) -> LuaResu
 
 /// IPC auth-token env-var names that must never be returned to Lua scripts, even
 /// when env_read is enabled. These map to dbflux_ipc::{DRIVER_RPC_AUTH_TOKEN_ENV,
-/// APP_CONTROL_AUTH_TOKEN_ENV, AUTH_PROVIDER_RPC_AUTH_TOKEN_ENV}.
+/// APP_CONTROL_AUTH_TOKEN_ENV, AUTH_PROVIDER_RPC_AUTH_TOKEN_ENV,
+/// SECRET_PROVIDER_RPC_AUTH_TOKEN_ENV}.
 const BLOCKED_ENV_VARS: &[&str] = &[
     "DBFLUX_DRIVER_IPC_TOKEN",
     "DBFLUX_IPC_TOKEN",
     "DBFLUX_AUTH_PROVIDER_IPC_TOKEN",
+    "DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN",
 ];
 
 pub(crate) fn register_env_api(lua: &Lua) -> LuaResult<()> {
@@ -225,6 +227,10 @@ fn run_process(lua: &Lua, state: &LuaRuntimeState, options: Table) -> LuaResult<
 
 // Takes the parent environment as an argument so tests can plant variables without
 // mutating the process-global environment other test threads read.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn run_process_with_parent_env(
     lua: &Lua,
     state: &LuaRuntimeState,
@@ -590,6 +596,10 @@ fn append_log(state: &LuaRuntimeState, stream: OutputStreamKind, message: String
         .push(message.clone());
 
     if let Some(output) = &state.output {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = output.send(OutputEvent::new(stream, format!("{message}\n")));
     }
 }

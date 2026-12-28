@@ -132,6 +132,16 @@ impl Sidebar {
                 |_, cx| cx.emit(SidebarEvent::RequestOpenConnectionManager),
                 cx,
             ),
+            self.add_menu_row(
+                "add-machine-option",
+                AppIcon::Server,
+                dbflux_i18n::t!("machines.section.link"),
+                |this, cx| {
+                    this.machines
+                        .update(cx, |_, cx| cx.emit(MachinesPanelEvent::LinkRequested));
+                },
+                cx,
+            ),
         ]
     }
 
@@ -188,6 +198,7 @@ impl Sidebar {
                 message: dbflux_i18n::t!("sidebar.overlay.child_picker.unsupported"),
                 is_error: true,
             });
+            cx.notify();
             return;
         };
 
@@ -377,6 +388,10 @@ impl Sidebar {
         self.close_child_picker(cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn render_child_picker_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let app: &App = cx;
         let theme = app.theme();

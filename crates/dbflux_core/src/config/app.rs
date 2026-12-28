@@ -453,12 +453,6 @@ pub struct GeneralSettings {
     #[serde(default)]
     pub grid_copy_protect_formulas: bool,
 
-    /// SSH tunnels pin a host key seen for the first time without asking.
-    /// Off by default: an unknown key is shown for confirmation, and
-    /// connects that cannot ask (startup, MCP) refuse it.
-    #[serde(default)]
-    pub ssh_accept_new_host_keys: bool,
-
     /// Insert a pair of quotes, with the caret between them, after a
     /// comparison typed in the data grid's WHERE filter on a string or
     /// date/time column. Off by default.
@@ -480,6 +474,33 @@ pub struct GeneralSettings {
     /// per-driver override. On by default.
     #[serde(default = "default_true")]
     pub mcp_approval_notifications: bool,
+
+    /// Show interface changes instantly instead of animating them. Off by
+    /// default.
+    #[serde(default)]
+    pub reduce_motion: bool,
+
+    // -- Key hints --
+    /// Show the keys that can come next while a key sequence is pending.
+    /// On by default.
+    #[serde(default = "default_true")]
+    pub key_hints_enabled: bool,
+
+    /// The visual style of the key-hints popup.
+    #[serde(default)]
+    pub key_hints_style: KeyHintStyleSetting,
+
+    /// How long the hints wait after the first pending key, in milliseconds.
+    #[serde(default = "default_key_hints_delay_ms")]
+    pub key_hints_delay_ms: u32,
+
+    /// How the entries of the key-hints popup are ordered.
+    #[serde(default)]
+    pub key_hints_order: KeyHintOrderSetting,
+
+    /// When the key-hints popup shows.
+    #[serde(default)]
+    pub key_hints_scope: KeyHintScopeSetting,
 
     /// When scrollbars are shown in every window. While scrolling by default.
     #[serde(default)]
@@ -529,6 +550,16 @@ impl GeneralSettings {
     /// size.
     pub const INTERFACE_SIZE_STEP: f32 = 1.0;
     pub const DEFAULT_TOAST_AUTO_DISMISS_SECS: u32 = 8;
+    pub const DEFAULT_KEY_HINTS_DELAY_MS: u32 = 200;
+    pub const MIN_KEY_HINTS_DELAY_MS: u32 = 0;
+    pub const MAX_KEY_HINTS_DELAY_MS: u32 = 2000;
+
+    /// Clamps a key-hints delay to `[MIN_KEY_HINTS_DELAY_MS,
+    /// MAX_KEY_HINTS_DELAY_MS]`. A stored value outside the range (written
+    /// by hand or by another build) is brought back inside it on load.
+    pub fn clamp_key_hints_delay_ms(delay: u32) -> u32 {
+        delay.clamp(Self::MIN_KEY_HINTS_DELAY_MS, Self::MAX_KEY_HINTS_DELAY_MS)
+    }
 
     /// Clamps a font size to `[MIN_FONT_SIZE, MAX_FONT_SIZE]`. A non-finite
     /// size (NaN or infinite) is replaced by `default`, since it carries no
@@ -581,6 +612,10 @@ impl GeneralSettings {
 
 fn default_toast_auto_dismiss_secs() -> u32 {
     GeneralSettings::DEFAULT_TOAST_AUTO_DISMISS_SECS
+}
+
+fn default_key_hints_delay_ms() -> u32 {
+    GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS
 }
 
 fn default_ui_font_size() -> f32 {
@@ -656,11 +691,16 @@ impl Default for GeneralSettings {
             grid_copy_column_names: false,
             grid_header_click_sorts: false,
             grid_copy_protect_formulas: false,
-            ssh_accept_new_host_keys: false,
             grid_filter_autoquote: false,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: true,
+            reduce_motion: false,
+            key_hints_enabled: true,
+            key_hints_style: KeyHintStyleSetting::Island,
+            key_hints_delay_ms: Self::DEFAULT_KEY_HINTS_DELAY_MS,
+            key_hints_order: KeyHintOrderSetting::Keymap,
+            key_hints_scope: KeyHintScopeSetting::LeaderOnly,
             scrollbar_visibility: ScrollbarVisibility::WhileScrolling,
             ui_font_family: None,
             ui_font_size: Self::DEFAULT_UI_FONT_SIZE,
@@ -693,7 +733,6 @@ mod font_settings_tests {
         assert!(!legacy.grid_copy_column_names);
         assert!(!legacy.grid_header_click_sorts);
         assert!(!legacy.grid_copy_protect_formulas);
-        assert!(!legacy.ssh_accept_new_host_keys);
         assert!(!legacy.grid_filter_autoquote);
         assert_eq!(legacy.max_concurrent_queries, 8);
         assert_eq!(legacy.max_queued_queries, 50);
@@ -720,6 +759,43 @@ mod font_settings_tests {
             serde_json::from_str::<GeneralSettings>(&json).expect("round trips"),
             custom
         );
+    }
+
+    #[test]
+    fn key_hints_default_enabled_island_200ms_keymap_leader_only() {
+        let settings = GeneralSettings::default();
+
+        assert!(settings.key_hints_enabled);
+        assert_eq!(settings.key_hints_style, super::KeyHintStyleSetting::Island);
+        assert_eq!(settings.key_hints_delay_ms, 200);
+        assert_eq!(settings.key_hints_order, super::KeyHintOrderSetting::Keymap);
+        assert_eq!(
+            settings.key_hints_scope,
+            super::KeyHintScopeSetting::LeaderOnly
+        );
+    }
+
+    #[test]
+    fn key_hints_settings_deserialize_from_legacy_settings() {
+        let legacy: GeneralSettings = serde_json::from_str("{}").expect("legacy settings");
+
+        assert!(legacy.key_hints_enabled);
+        assert_eq!(legacy.key_hints_style, super::KeyHintStyleSetting::Island);
+        assert_eq!(legacy.key_hints_delay_ms, 200);
+        assert_eq!(legacy.key_hints_order, super::KeyHintOrderSetting::Keymap);
+        assert_eq!(
+            legacy.key_hints_scope,
+            super::KeyHintScopeSetting::LeaderOnly
+        );
+    }
+
+    #[test]
+    fn clamp_key_hints_delay_bounds_the_delay() {
+        assert_eq!(GeneralSettings::clamp_key_hints_delay_ms(200), 200);
+        assert_eq!(GeneralSettings::clamp_key_hints_delay_ms(0), 0);
+        assert_eq!(GeneralSettings::clamp_key_hints_delay_ms(2000), 2000);
+        assert_eq!(GeneralSettings::clamp_key_hints_delay_ms(2001), 2000);
+        assert_eq!(GeneralSettings::clamp_key_hints_delay_ms(u32::MAX), 2000);
     }
 
     #[test]
@@ -833,6 +909,47 @@ pub enum ScrollbarVisibility {
     Always,
 }
 
+/// The visual style of the key-hints popup that lists the keys that can come
+/// next while a key sequence is pending.
+///
+/// - `Island` — the centered island over the document area.
+/// - `Bar` — the full-width band above the status bar.
+/// - `Corner` — the single-column popup at the bottom-right of the document
+///   area.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyHintStyleSetting {
+    #[default]
+    Island,
+    Bar,
+    Corner,
+}
+
+/// How the entries of the key-hints popup are ordered.
+///
+/// - `Keymap` — the order of the keymap, the first binding of a key wins.
+/// - `Alphabetical` — by the display text of each key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyHintOrderSetting {
+    #[default]
+    Keymap,
+    Alphabetical,
+}
+
+/// When the key-hints popup shows.
+///
+/// - `LeaderOnly` — only while a leader sequence is pending.
+/// - `AnyPending` — while any key sequence is pending, the doubled keys of
+///   the results grid included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyHintScopeSetting {
+    #[default]
+    LeaderOnly,
+    AnyPending,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -910,6 +1027,50 @@ pub enum DangerousAction {
     Allow,
     Confirm(crate::DangerousQueryKind),
     Block(String),
+}
+
+impl DangerousAction {
+    /// Decides whether a dangerous query runs, asks first or is refused, from
+    /// the connection's effective settings. The code editor, the key-value
+    /// console and the headless runner all call this so they apply one rule.
+    ///
+    /// `redis_flush_disabled_message` is the text of the refusal returned when
+    /// the driver's `allow_flush` setting is off, so each caller can localize it.
+    pub fn evaluate(
+        kind: crate::DangerousQueryKind,
+        is_suppressed: bool,
+        effective: &EffectiveSettings,
+        allow_redis_flush: bool,
+        redis_flush_disabled_message: String,
+    ) -> Self {
+        use crate::DangerousQueryKind::*;
+
+        if !allow_redis_flush && matches!(kind, RedisFlushAll | RedisFlushDb) {
+            return Self::Block(redis_flush_disabled_message);
+        }
+
+        if matches!(kind, AdminScript) {
+            return Self::Confirm(kind);
+        }
+
+        if !effective.confirm_dangerous {
+            return Self::Allow;
+        }
+
+        if !effective.requires_where && matches!(kind, DeleteNoWhere | UpdateNoWhere) {
+            return Self::Allow;
+        }
+
+        if effective.requires_preview {
+            return Self::Confirm(kind);
+        }
+
+        if is_suppressed {
+            return Self::Allow;
+        }
+
+        Self::Confirm(kind)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

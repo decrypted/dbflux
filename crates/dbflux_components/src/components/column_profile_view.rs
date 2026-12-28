@@ -926,7 +926,7 @@ impl ColumnProfileView {
                         .whitespace_nowrap()
                         .text_size(FontSizes::XS)
                         .text_color(muted)
-                        .child(Spinner::new(1))
+                        .child(Spinner::live())
                         .child(progress),
                 )
             })
@@ -1385,7 +1385,7 @@ impl ColumnProfileView {
                 .gap(Spacing::SM)
                 .text_size(FontSizes::XS)
                 .text_color(cx.theme().muted_foreground)
-                .child(Spinner::new(0))
+                .child(Spinner::live())
                 .child(dbflux_i18n::t!("components.column_profile.loading"))
                 .into_any_element(),
             LoadingState::Failed { message } => div()
@@ -1908,7 +1908,7 @@ mod tests {
             table.right()
         );
 
-        window.simulate_event(gpui::ScrollWheelEvent {
+        window.simulate_event(gpui::ScrollEvent {
             position: table.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(-2000.0), gpui::px(0.0))),
             ..Default::default()
@@ -1966,7 +1966,7 @@ mod tests {
             .debug_bounds("column-profile-table")
             .expect("the table renders");
 
-        window.simulate_event(gpui::ScrollWheelEvent {
+        window.simulate_event(gpui::ScrollEvent {
             position: table.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(-5000.0), gpui::px(0.0))),
             ..Default::default()
@@ -2036,7 +2036,7 @@ mod tests {
             .debug_bounds("column-profile-name-0")
             .expect("the first row renders");
 
-        window.simulate_event(gpui::ScrollWheelEvent {
+        window.simulate_event(gpui::ScrollEvent {
             position: table.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-200.0))),
             ..Default::default()

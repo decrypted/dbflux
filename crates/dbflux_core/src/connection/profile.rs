@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::access::AccessKind;
 use crate::config::app::GlobalOverrides;
 use crate::connection::driver_params::DriverParam;
+use crate::connection::environment::{EnvironmentRef, EnvironmentRule};
 use crate::connection::hook::{ConnectionHookBindings, ConnectionHooks};
 use crate::driver::form::FormValues;
 use crate::values::ValueRef;
@@ -30,9 +31,33 @@ pub enum DbKind {
     Turso,
     DuckDB,
     AwsSecrets,
+    Trino,
+    Presto,
 }
 
 impl DbKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [DbKind; 18] = [
+        DbKind::Postgres,
+        DbKind::SQLite,
+        DbKind::MySQL,
+        DbKind::MariaDB,
+        DbKind::MongoDB,
+        DbKind::Redis,
+        DbKind::DynamoDB,
+        DbKind::CloudWatchLogs,
+        DbKind::InfluxDB,
+        DbKind::SqlServer,
+        DbKind::Redshift,
+        DbKind::S3,
+        DbKind::ClickHouse,
+        DbKind::Trino,
+        DbKind::Turso,
+        DbKind::DuckDB,
+        DbKind::AwsSecrets,
+        DbKind::Presto,
+    ];
+
     pub fn display_name(&self) -> &'static str {
         match self {
             DbKind::Postgres => "PostgreSQL",
@@ -51,6 +76,8 @@ impl DbKind {
             DbKind::Turso => "TursoDB",
             DbKind::DuckDB => "DuckDB",
             DbKind::AwsSecrets => "AWS Secrets",
+            DbKind::Trino => "Trino",
+            DbKind::Presto => "Presto",
         }
     }
 }
@@ -77,6 +104,13 @@ pub fn ssl_mode_id_requires_root_cert(id: &str) -> bool {
         id,
         "verify-ca" | "verify-full" | "VERIFY_CA" | "VERIFY_IDENTITY" | "verify" | "required"
     )
+}
+
+/// Returns `true` when the given SSL mode id checks the server's certificate
+/// chain and that it names the host: `verify-full` and `VERIFY_IDENTITY`. A
+/// daemon that serves a database only over verified TLS accepts nothing weaker.
+pub fn ssl_mode_id_verifies_server_identity(id: &str) -> bool {
+    matches!(id, "verify-full" | "VERIFY_IDENTITY")
 }
 
 /// Returns `true` when the given SSL mode id string indicates an active (non-disabled,
@@ -235,7 +269,7 @@ impl Default for SshAuthMethod {
 }
 
 /// SSH tunnel configuration for connecting through a bastion host.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnelConfig {
     /// SSH server hostname.
     pub host: String,
@@ -260,7 +294,7 @@ pub struct SshTunnelConfig {
 }
 
 /// Saved SSH tunnel profile for reuse across connections.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnelProfile {
     pub id: Uuid,
     pub name: String,
@@ -302,7 +336,7 @@ impl SshTunnelProfile {
 }
 
 /// Database-specific connection parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DbConfig {
     Postgres {
         #[serde(default)]
@@ -616,6 +650,19 @@ pub enum DbConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_timeout_seconds: Option<u64>,
     },
+    /// Trino coordinator reached over its REST client protocol.
+    Trino {
+        url: String,
+        user: String,
+        /// Initial catalog, sent as `X-Trino-Catalog`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
+        /// Initial schema, sent as `X-Trino-Schema`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_timeout_seconds: Option<u64>,
+    },
     /// Remote Turso endpoint; its auth token is only stored in the canonical keyring slot.
     Turso { url: String },
     /// Embedded DuckDB database, optionally with a DuckLake catalog attached.
@@ -663,6 +710,22 @@ pub enum DbConfig {
         #[serde(default)]
         values: FormValues,
     },
+    /// Presto coordinator reached over its REST client protocol.
+    ///
+    /// Appended after `External` so the serialized variant indices of every
+    /// earlier variant stay as they were.
+    Presto {
+        url: String,
+        user: String,
+        /// Initial catalog, sent as `X-Presto-Catalog`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
+        /// Initial schema, sent as `X-Presto-Schema`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_timeout_seconds: Option<u64>,
+    },
 }
 
 impl DbConfig {
@@ -684,10 +747,70 @@ impl DbConfig {
             DbConfig::Redshift { .. } => DbKind::Redshift,
             DbConfig::S3 { .. } => DbKind::S3,
             DbConfig::ClickHouse { .. } => DbKind::ClickHouse,
+            DbConfig::Trino { .. } => DbKind::Trino,
+            DbConfig::Presto { .. } => DbKind::Presto,
             DbConfig::Turso { .. } => DbKind::Turso,
             DbConfig::DuckDB { .. } => DbKind::DuckDB,
             DbConfig::AwsSecrets { .. } => DbKind::AwsSecrets,
             DbConfig::External { kind, .. } => *kind,
+        }
+    }
+
+    /// The one host this configuration dials, when the field alone decides it.
+    ///
+    /// `Some(host)` only when the driver connects to exactly the `host:port`
+    /// this configuration names: no URI that can carry its own host list, no
+    /// replica-set host list or SRV name, and no discovery, cluster or
+    /// sentinel topology that can reach addresses the profile never names.
+    /// `None` otherwise.
+    ///
+    /// Redis names its host in host mode with the standalone topology (absent,
+    /// empty or `standalone`) and no additional seed nodes. A Cluster or
+    /// Sentinel topology, extra nodes and a URI are `None`: they dial other
+    /// addresses. A host-mode profile with no topology still lets the driver
+    /// probe the server, and a server that answers as a cluster advertises
+    /// node addresses the profile never names; a caller that must not dial
+    /// them has to refuse that outcome itself, as the daemon's Redis driver
+    /// does under strict egress. The match is exhaustive with no wildcard arm, so a driver
+    /// added later must declare what it dials before a caller can trust it.
+    pub fn single_dial_host(&self) -> Option<&str> {
+        match self {
+            DbConfig::Postgres { use_uri, host, .. }
+            | DbConfig::MySQL { use_uri, host, .. }
+            | DbConfig::SqlServer { use_uri, host, .. }
+            | DbConfig::Redshift { use_uri, host, .. } => (!*use_uri).then_some(host.as_str()),
+            DbConfig::MongoDB { use_uri, host, .. } => {
+                let names_several_hosts = host.contains(',') || host.contains("://");
+                (!*use_uri && !names_several_hosts).then_some(host.as_str())
+            }
+            DbConfig::Redis {
+                use_uri,
+                host,
+                topology,
+                additional_nodes,
+                ..
+            } => {
+                let standalone = matches!(
+                    topology.as_deref().map(str::trim),
+                    None | Some("") | Some("standalone")
+                );
+                let no_extra_nodes = additional_nodes
+                    .as_deref()
+                    .is_none_or(|nodes| nodes.trim().is_empty());
+                (!*use_uri && standalone && no_extra_nodes).then_some(host.as_str())
+            }
+            DbConfig::SQLite { .. }
+            | DbConfig::DynamoDB { .. }
+            | DbConfig::CloudWatchLogs { .. }
+            | DbConfig::InfluxDB { .. }
+            | DbConfig::S3 { .. }
+            | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
+            | DbConfig::Turso { .. }
+            | DbConfig::DuckDB { .. }
+            | DbConfig::AwsSecrets { .. }
+            | DbConfig::External { .. } => None,
         }
     }
 
@@ -875,6 +998,52 @@ impl DbConfig {
         }
     }
 
+    pub fn default_presto() -> Self {
+        DbConfig::Presto {
+            url: "http://localhost:8080".to_string(),
+            user: "dbflux".to_string(),
+            catalog: None,
+            schema: None,
+            request_timeout_seconds: None,
+        }
+    }
+
+    pub fn default_trino() -> Self {
+        DbConfig::Trino {
+            url: "http://localhost:8080".to_string(),
+            user: "dbflux".to_string(),
+            catalog: None,
+            schema: None,
+            request_timeout_seconds: None,
+        }
+    }
+
+    /// The SSL mode id the config carries, in its driver's own vocabulary, or
+    /// `None` for a driver with no such setting or a profile that never set
+    /// one.
+    pub fn ssl_mode_id(&self) -> Option<&str> {
+        match self {
+            DbConfig::Postgres { ssl_mode, .. }
+            | DbConfig::MySQL { ssl_mode, .. }
+            | DbConfig::MongoDB { ssl_mode, .. }
+            | DbConfig::Redis { ssl_mode, .. }
+            | DbConfig::SqlServer { ssl_mode, .. }
+            | DbConfig::Redshift { ssl_mode, .. } => ssl_mode.as_deref(),
+            DbConfig::SQLite { .. }
+            | DbConfig::DynamoDB { .. }
+            | DbConfig::CloudWatchLogs { .. }
+            | DbConfig::InfluxDB { .. }
+            | DbConfig::S3 { .. }
+            | DbConfig::AwsSecrets { .. }
+            | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
+            | DbConfig::Turso { .. }
+            | DbConfig::DuckDB { .. }
+            | DbConfig::External { .. } => None,
+        }
+    }
+
     pub fn ssh_tunnel(&self) -> Option<&SshTunnelConfig> {
         match self {
             DbConfig::Postgres { ssh_tunnel, .. }
@@ -890,6 +1059,8 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -930,6 +1101,8 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -983,6 +1156,8 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {}
@@ -1029,6 +1204,8 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => false,
@@ -1051,6 +1228,8 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => None,
@@ -1107,6 +1286,8 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {}
@@ -1118,7 +1299,10 @@ impl DbConfig {
     /// Returns the extracted password when one was present and updates the
     /// stored URI in-place to a sanitized form without the password.
     pub fn strip_uri_password(&mut self) -> Option<String> {
-        if let DbConfig::ClickHouse { url, user, .. } = self {
+        if let DbConfig::ClickHouse { url, user, .. }
+        | DbConfig::Trino { url, user, .. }
+        | DbConfig::Presto { url, user, .. } = self
+        {
             let (sanitized_uri, extracted_password) = strip_password_from_uri(url);
             if extracted_password.is_some() {
                 if let Some(username) = uri_username(url) {
@@ -1143,6 +1327,8 @@ impl DbConfig {
             | DbConfig::S3 { .. }
             | DbConfig::AwsSecrets { .. }
             | DbConfig::ClickHouse { .. }
+            | DbConfig::Trino { .. }
+            | DbConfig::Presto { .. }
             | DbConfig::Turso { .. }
             | DbConfig::DuckDB { .. }
             | DbConfig::External { .. } => {
@@ -1180,6 +1366,7 @@ impl DbConfig {
             DbConfig::DynamoDB { .. } | DbConfig::CloudWatchLogs { .. } => None,
             DbConfig::InfluxDB { default_bucket, .. } => default_bucket.clone(),
             DbConfig::ClickHouse { database, .. } => Some(database.clone()),
+            DbConfig::Trino { catalog, .. } | DbConfig::Presto { catalog, .. } => catalog.clone(),
             DbConfig::S3 { .. } | DbConfig::Turso { .. } => None,
             DbConfig::External { .. } => None,
         }
@@ -1200,6 +1387,10 @@ impl DbConfig {
 
     /// Returns a new DbConfig with the database field updated.
     /// Returns `Err` if the database type doesn't support changing the database.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn with_database(self, database: &str) -> Result<Self, String> {
         match self {
             DbConfig::Postgres {
@@ -1390,6 +1581,34 @@ impl DbConfig {
                 database: database.to_string(),
                 request_timeout_seconds,
             }),
+            // A schema belongs to its catalog, so it is kept only when the
+            // catalog stays the same.
+            DbConfig::Trino {
+                url,
+                user,
+                catalog,
+                schema,
+                request_timeout_seconds,
+            } => Ok(DbConfig::Trino {
+                url,
+                user,
+                schema: schema.filter(|_| catalog.as_deref() == Some(database)),
+                catalog: Some(database.to_string()),
+                request_timeout_seconds,
+            }),
+            DbConfig::Presto {
+                url,
+                user,
+                catalog,
+                schema,
+                request_timeout_seconds,
+            } => Ok(DbConfig::Presto {
+                url,
+                user,
+                schema: schema.filter(|_| catalog.as_deref() == Some(database)),
+                catalog: Some(database.to_string()),
+                request_timeout_seconds,
+            }),
             _ => Err("Changing database is not supported for this database type".to_string()),
         }
     }
@@ -1543,8 +1762,10 @@ impl ConnectionEnvironment {
 ///
 /// Persisted to disk as JSON. Passwords are stored separately in the
 /// system keyring (if available) and referenced via `secret_ref()`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
+    #[serde(skip)]
+    pub runtime: super::ConnectionRuntime,
     /// Unique identifier for this profile.
     pub id: Uuid,
 
@@ -1632,6 +1853,17 @@ pub struct ConnectionProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<ConnectionEnvironment>,
 
+    /// Custom environment this connection belongs to. When set it takes
+    /// precedence over `environment`, which stays a built-in id so older
+    /// readers of this JSON keep parsing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_environment_id: Option<Uuid>,
+
+    /// Safety rule set on this profile. It can only tighten the rule of the
+    /// profile's environment, never loosen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_rule_override: Option<EnvironmentRule>,
+
     /// How the sidebar lays out this connection's objects.
     #[serde(default)]
     pub navigator_view: NavigatorView,
@@ -1679,7 +1911,10 @@ impl ConnectionProfile {
             mcp_governance: None,
             read_only_flag: false,
             environment: None,
+            custom_environment_id: None,
+            environment_rule_override: None,
             navigator_view: NavigatorView::Advanced,
+            runtime: Default::default(),
             show_all_databases: true,
             connect_on_startup: false,
             driver_params: Vec::new(),
@@ -1708,7 +1943,10 @@ impl ConnectionProfile {
             access_kind: None,
             read_only_flag: false,
             environment: None,
+            custom_environment_id: None,
+            environment_rule_override: None,
             navigator_view: NavigatorView::Advanced,
+            runtime: Default::default(),
             show_all_databases: true,
             connect_on_startup: false,
             driver_params: Vec::new(),
@@ -1741,7 +1979,10 @@ impl ConnectionProfile {
             mcp_governance: None,
             read_only_flag: false,
             environment: None,
+            custom_environment_id: None,
+            environment_rule_override: None,
             navigator_view: NavigatorView::Advanced,
+            runtime: Default::default(),
             show_all_databases: true,
             connect_on_startup: false,
             driver_params: Vec::new(),
@@ -1779,7 +2020,10 @@ impl ConnectionProfile {
             mcp_governance: None,
             read_only_flag: false,
             environment: None,
+            custom_environment_id: None,
+            environment_rule_override: None,
             navigator_view: NavigatorView::Advanced,
+            runtime: Default::default(),
             show_all_databases: true,
             connect_on_startup: false,
             driver_params: Vec::new(),
@@ -1825,6 +2069,23 @@ impl ConnectionProfile {
         self.environment
     }
 
+    /// Environment the safety rules are looked up for: the custom
+    /// environment when one is set, otherwise the built-in one.
+    pub fn environment_ref(&self) -> Option<EnvironmentRef> {
+        self.custom_environment_id
+            .map(EnvironmentRef::Custom)
+            .or(self.environment.map(EnvironmentRef::BuiltIn))
+    }
+
+    /// The built-in kind whose driver id is `driver_id`, for a driver this
+    /// build may not have registered: a linked machine reports the id and the
+    /// metadata of its profile's driver, and the profile still needs a kind.
+    pub fn builtin_kind_for_driver_id(driver_id: &str) -> Option<DbKind> {
+        DbKind::ALL
+            .into_iter()
+            .find(|kind| Self::builtin_driver_id_for_kind(*kind) == driver_id)
+    }
+
     pub fn builtin_driver_id_for_kind(kind: DbKind) -> &'static str {
         match kind {
             DbKind::Postgres => "postgres",
@@ -1840,6 +2101,8 @@ impl ConnectionProfile {
             DbKind::Redshift => "redshift",
             DbKind::S3 => "s3",
             DbKind::ClickHouse => "clickhouse",
+            DbKind::Trino => "trino",
+            DbKind::Presto => "presto",
             DbKind::Turso => "turso",
             DbKind::DuckDB => "duckdb",
             DbKind::AwsSecrets => "aws_secrets",
@@ -1860,6 +2123,20 @@ impl ConnectionProfile {
     /// session field, stored literal) supplies it.
     pub fn requires_password_prompt(&self, driver_requires_password: bool) -> bool {
         driver_requires_password && !self.save_password && !self.value_refs.contains_key("password")
+    }
+
+    /// Whether the profile names a proxy to reach its database through.
+    pub fn names_a_proxy(&self) -> bool {
+        self.proxy_profile_id.is_some()
+            || matches!(self.access_kind, Some(AccessKind::Proxy { .. }))
+    }
+
+    /// Whether the profile names an SSH tunnel to reach its database
+    /// through, inline or by reference.
+    pub fn names_an_ssh_tunnel(&self) -> bool {
+        self.config.ssh_tunnel().is_some()
+            || self.config.ssh_tunnel_profile_id().is_some()
+            || matches!(self.access_kind, Some(AccessKind::Ssh { .. }))
     }
 
     /// Returns true if this profile uses the new connect pipeline
@@ -2059,6 +2336,124 @@ mod tests {
     }
 
     #[test]
+    fn default_trino_uses_coordinator_defaults_without_ssh() {
+        let config = DbConfig::default_trino();
+
+        let DbConfig::Trino {
+            url,
+            user,
+            catalog,
+            schema,
+            request_timeout_seconds,
+        } = &config
+        else {
+            panic!("expected DbConfig::Trino");
+        };
+
+        assert_eq!(url, "http://localhost:8080");
+        assert_eq!(user, "dbflux");
+        assert_eq!(*catalog, None);
+        assert_eq!(*schema, None);
+        assert_eq!(*request_timeout_seconds, None);
+        assert_eq!(config.kind(), DbKind::Trino);
+        assert_eq!(DbKind::Trino.display_name(), "Trino");
+        assert!(!config.has_ssh_tunnel());
+        assert_eq!(config.host_port(), None);
+        assert_eq!(config.database(), None);
+        assert_eq!(
+            ConnectionProfile::builtin_driver_id_for_kind(DbKind::Trino),
+            "trino"
+        );
+    }
+
+    #[test]
+    fn default_presto_uses_coordinator_defaults_without_ssh() {
+        let config = DbConfig::default_presto();
+
+        let DbConfig::Presto {
+            url,
+            user,
+            catalog,
+            schema,
+            request_timeout_seconds,
+        } = &config
+        else {
+            panic!("expected DbConfig::Presto");
+        };
+
+        assert_eq!(url, "http://localhost:8080");
+        assert_eq!(user, "dbflux");
+        assert_eq!(*catalog, None);
+        assert_eq!(*schema, None);
+        assert_eq!(*request_timeout_seconds, None);
+        assert_eq!(config.kind(), DbKind::Presto);
+        assert_eq!(DbKind::Presto.display_name(), "Presto");
+        assert!(!config.has_ssh_tunnel());
+        assert_eq!(config.host_port(), None);
+        assert_eq!(config.database(), None);
+        assert_eq!(
+            ConnectionProfile::builtin_driver_id_for_kind(DbKind::Presto),
+            "presto"
+        );
+    }
+
+    #[test]
+    fn presto_with_database_sets_the_catalog() {
+        let config = DbConfig::default_presto()
+            .with_database("hive")
+            .expect("Presto supports switching catalog");
+
+        assert_eq!(config.database().as_deref(), Some("hive"));
+    }
+
+    #[test]
+    fn trino_with_database_sets_the_catalog() {
+        let config = DbConfig::default_trino()
+            .with_database("hive")
+            .expect("Trino supports switching catalog");
+
+        assert_eq!(config.database().as_deref(), Some("hive"));
+    }
+
+    #[test]
+    fn coordinator_with_database_keeps_the_schema_only_within_its_catalog() {
+        let configs = [
+            DbConfig::Trino {
+                url: "http://localhost:8080".to_string(),
+                user: "dbflux".to_string(),
+                catalog: Some("tpch".to_string()),
+                schema: Some("tiny".to_string()),
+                request_timeout_seconds: None,
+            },
+            DbConfig::Presto {
+                url: "http://localhost:8080".to_string(),
+                user: "dbflux".to_string(),
+                catalog: Some("tpch".to_string()),
+                schema: Some("tiny".to_string()),
+                request_timeout_seconds: None,
+            },
+        ];
+
+        for config in configs {
+            let same_catalog = config
+                .clone()
+                .with_database("tpch")
+                .expect("coordinators support switching catalog");
+            let other_catalog = config
+                .with_database("memory")
+                .expect("coordinators support switching catalog");
+
+            let schema_of = |config: &DbConfig| match config {
+                DbConfig::Trino { schema, .. } | DbConfig::Presto { schema, .. } => schema.clone(),
+                _ => panic!("expected a coordinator config"),
+            };
+            assert_eq!(schema_of(&same_catalog).as_deref(), Some("tiny"));
+            assert_eq!(schema_of(&other_catalog), None);
+            assert_eq!(other_catalog.database().as_deref(), Some("memory"));
+        }
+    }
+
+    #[test]
     fn ssh_tunnel_config_without_alias_field_deserializes_with_none() {
         // A tunnel config serialized before migration 044 carries no
         // `ssh_config_host` field; it must still deserialize.
@@ -2130,6 +2525,8 @@ mod tests {
             DbConfig::default_influxdb(),
             DbConfig::default_s3(),
             DbConfig::default_clickhouse(),
+            DbConfig::default_trino(),
+            DbConfig::default_presto(),
             DbConfig::default_turso(),
             DbConfig::External {
                 kind: DbKind::Postgres,
@@ -2278,6 +2675,40 @@ mod tests {
 
         assert!(profile.kind.is_none());
         assert_eq!(profile.kind(), DbKind::Postgres);
+    }
+
+    #[test]
+    fn every_kind_is_listed_and_found_by_its_builtin_driver_id() {
+        // The match has no wildcard: a kind added to the enum must be named
+        // here, which is what keeps `DbKind::ALL` complete.
+        for kind in DbKind::ALL {
+            match kind {
+                DbKind::Postgres
+                | DbKind::SQLite
+                | DbKind::MySQL
+                | DbKind::MariaDB
+                | DbKind::MongoDB
+                | DbKind::Redis
+                | DbKind::DynamoDB
+                | DbKind::CloudWatchLogs
+                | DbKind::InfluxDB
+                | DbKind::SqlServer
+                | DbKind::Redshift
+                | DbKind::S3
+                | DbKind::ClickHouse
+                | DbKind::Trino
+                | DbKind::Turso
+                | DbKind::DuckDB
+                | DbKind::AwsSecrets
+                | DbKind::Presto => {}
+            }
+            let id = ConnectionProfile::builtin_driver_id_for_kind(kind);
+            assert_eq!(
+                ConnectionProfile::builtin_kind_for_driver_id(id),
+                Some(kind)
+            );
+        }
+        assert_eq!(ConnectionProfile::builtin_kind_for_driver_id("rpc:x"), None);
     }
 
     #[test]
@@ -2620,6 +3051,46 @@ mod tests {
     }
 
     #[test]
+    fn strip_uri_password_moves_presto_credentials_out_of_url() {
+        let mut config = DbConfig::Presto {
+            url: "https://alice:p%40ss@presto.example.com:8443".to_string(),
+            user: "dbflux".to_string(),
+            catalog: None,
+            schema: None,
+            request_timeout_seconds: None,
+        };
+
+        let extracted = config.strip_uri_password();
+
+        assert_eq!(extracted.as_deref(), Some("p@ss"));
+        assert!(matches!(
+            config,
+            DbConfig::Presto { ref url, ref user, .. }
+                if url == "https://presto.example.com:8443" && user == "alice"
+        ));
+    }
+
+    #[test]
+    fn strip_uri_password_moves_trino_credentials_out_of_url() {
+        let mut config = DbConfig::Trino {
+            url: "https://alice:p%40ss@trino.example.com:8443".to_string(),
+            user: "dbflux".to_string(),
+            catalog: None,
+            schema: None,
+            request_timeout_seconds: None,
+        };
+
+        let extracted = config.strip_uri_password();
+
+        assert_eq!(extracted.as_deref(), Some("p@ss"));
+        assert!(matches!(
+            config,
+            DbConfig::Trino { ref url, ref user, .. }
+                if url == "https://trino.example.com:8443" && user == "alice"
+        ));
+    }
+
+    #[test]
     fn uses_pipeline_returns_true_with_auth_profile() {
         let mut profile = sqlite_profile();
         assert!(!profile.uses_pipeline());
@@ -2831,6 +3302,48 @@ mod tests {
     }
 
     #[test]
+    fn profile_without_custom_environment_or_override_omits_both() {
+        let profile = ConnectionProfile::new("local", DbConfig::default_postgres());
+        let json = serde_json::to_value(&profile).expect("serialize");
+
+        assert!(json.get("custom_environment_id").is_none());
+        assert!(json.get("environment_rule_override").is_none());
+        assert_eq!(profile.environment_ref(), None);
+    }
+
+    #[test]
+    fn custom_environment_takes_precedence_and_round_trips() {
+        let mut profile = ConnectionProfile::new("local", DbConfig::default_postgres());
+        let custom = Uuid::new_v4();
+        profile.environment = Some(super::ConnectionEnvironment::Staging);
+        profile.custom_environment_id = Some(custom);
+        profile.environment_rule_override = Some(EnvironmentRule::BlockDestructive);
+
+        let json = serde_json::to_value(&profile).expect("serialize");
+        assert_eq!(json["environment"], "staging");
+        assert_eq!(json["custom_environment_id"], custom.to_string());
+        assert_eq!(json["environment_rule_override"], "block_destructive");
+
+        let restored: ConnectionProfile = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(
+            restored.environment_ref(),
+            Some(EnvironmentRef::Custom(custom))
+        );
+        assert_eq!(
+            restored.environment_rule_override,
+            Some(EnvironmentRule::BlockDestructive)
+        );
+
+        profile.custom_environment_id = None;
+        assert_eq!(
+            profile.environment_ref(),
+            Some(EnvironmentRef::BuiltIn(
+                super::ConnectionEnvironment::Staging
+            ))
+        );
+    }
+
+    #[test]
     fn profile_environment_serializes_as_snake_case() {
         let mut profile =
             super::ConnectionProfile::new("prod", super::DbConfig::default_postgres());
@@ -2838,5 +3351,141 @@ mod tests {
 
         let json = serde_json::to_value(&profile).expect("serialize profile");
         assert_eq!(json["environment"], "production");
+    }
+
+    fn with_host(mut config: DbConfig, new_host: &str, new_use_uri: bool) -> DbConfig {
+        match &mut config {
+            DbConfig::Postgres { host, use_uri, .. }
+            | DbConfig::MySQL { host, use_uri, .. }
+            | DbConfig::MongoDB { host, use_uri, .. }
+            | DbConfig::Redis { host, use_uri, .. }
+            | DbConfig::SqlServer { host, use_uri, .. }
+            | DbConfig::Redshift { host, use_uri, .. } => {
+                *host = new_host.to_string();
+                *use_uri = new_use_uri;
+            }
+            _ => panic!("the config has no host"),
+        }
+        config
+    }
+
+    #[test]
+    fn single_dial_host_names_the_host_of_every_single_host_driver() {
+        for config in [
+            DbConfig::default_postgres(),
+            DbConfig::default_mysql(),
+            DbConfig::default_mongodb(),
+            DbConfig::default_sqlserver(),
+            DbConfig::default_redshift(),
+        ] {
+            let config = with_host(config, "db.internal", false);
+            assert_eq!(config.single_dial_host(), Some("db.internal"));
+        }
+    }
+
+    #[test]
+    fn single_dial_host_is_none_when_a_uri_supplies_the_hosts() {
+        for config in [
+            DbConfig::default_postgres(),
+            DbConfig::default_mysql(),
+            DbConfig::default_mongodb(),
+            DbConfig::default_sqlserver(),
+            DbConfig::default_redshift(),
+        ] {
+            let config = with_host(config, "127.0.0.1", true);
+            assert_eq!(config.single_dial_host(), None);
+        }
+    }
+
+    #[test]
+    fn single_dial_host_is_none_for_a_mongodb_host_list_or_srv_name() {
+        for host in [
+            "one.internal,two.internal",
+            "127.0.0.1:27017,127.0.0.2:27017",
+            "mongodb+srv://cluster.example.net",
+        ] {
+            let config = with_host(DbConfig::default_mongodb(), host, false);
+            assert_eq!(config.single_dial_host(), None, "{host}");
+        }
+    }
+
+    #[test]
+    fn single_dial_host_names_the_host_of_a_standalone_host_mode_redis() {
+        for topology in [None, Some(""), Some("standalone"), Some(" standalone ")] {
+            let mut config = with_host(DbConfig::default_redis(), "cache.internal", false);
+            if let DbConfig::Redis { topology: slot, .. } = &mut config {
+                *slot = topology.map(str::to_string);
+            }
+            assert_eq!(
+                config.single_dial_host(),
+                Some("cache.internal"),
+                "{topology:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_dial_host_is_none_for_redis_that_dials_other_nodes() {
+        for topology in ["cluster", "sentinel"] {
+            let mut config = with_host(DbConfig::default_redis(), "127.0.0.1", false);
+            if let DbConfig::Redis {
+                topology: slot,
+                additional_nodes,
+                ..
+            } = &mut config
+            {
+                *slot = Some(topology.to_string());
+                *additional_nodes = Some("10.0.0.2:6379".to_string());
+            }
+            assert_eq!(config.single_dial_host(), None, "{topology}");
+
+            if let DbConfig::Redis {
+                additional_nodes, ..
+            } = &mut config
+            {
+                *additional_nodes = None;
+            }
+            assert_eq!(
+                config.single_dial_host(),
+                None,
+                "{topology} without extra nodes"
+            );
+        }
+
+        let mut with_nodes = with_host(DbConfig::default_redis(), "127.0.0.1", false);
+        if let DbConfig::Redis {
+            additional_nodes, ..
+        } = &mut with_nodes
+        {
+            *additional_nodes = Some("10.0.0.2:6379".to_string());
+        }
+        assert_eq!(
+            with_nodes.single_dial_host(),
+            None,
+            "extra seed nodes are more than one host"
+        );
+    }
+
+    #[test]
+    fn single_dial_host_is_none_for_a_redis_uri() {
+        let config = with_host(DbConfig::default_redis(), "cache.internal", true);
+        assert_eq!(config.single_dial_host(), None);
+    }
+
+    #[test]
+    fn single_dial_host_is_none_for_drivers_without_a_host_field() {
+        for config in [
+            DbConfig::default_sqlite(),
+            DbConfig::default_clickhouse(),
+            DbConfig::External {
+                kind: DbKind::Postgres,
+                values: FormValues::default(),
+            },
+            DbConfig::Turso {
+                url: "libsql://127.0.0.1".to_string(),
+            },
+        ] {
+            assert_eq!(config.single_dial_host(), None);
+        }
     }
 }

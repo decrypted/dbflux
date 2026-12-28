@@ -16,6 +16,10 @@ impl ChartDocument {
     ///
     /// Reads the document ID synchronously from `cx` then seals all operations
     /// behind `Box<dyn Fn>` closures that capture `entity` by clone.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn into_pane(entity: Entity<Self>, cx: &App) -> PaneHandle {
         let id = entity.read(cx).id();
 

@@ -1,7 +1,11 @@
 //! A dashboard with a row a past bug stored twice: what it shows, and what an edit
 //! by position reaches.
 
-use super::*;
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use super::manager::{insert_profile, make_manager_with_rt};
+use crate::dashboard_manager::*;
+use dbflux_storage::bootstrap::StorageRuntime;
 
 /// A manager holding rows for `[A, A, B]`, as a past bug could leave them: the
 /// dashboard shows `[A, B]`, and the second A's row is hidden.

@@ -1255,7 +1255,7 @@ fn create_private_dir_all(dir: &Path) -> Result<(), io::Error> {
 
 /// Removes a file a failed write left behind. A failure is only logged: the
 /// write's own error is what the caller reports.
-fn remove_leftover(path: &Path, what: &str) {
+pub(crate) fn remove_leftover(path: &Path, what: &str) {
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -2492,7 +2492,11 @@ output=json
         .expect("update");
         // Force a detectable mtime change by setting it explicitly.
         let new_time = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-        filetime::set_file_mtime(&creds_path, filetime::FileTime::from_system_time(new_time))
+        std::fs::File::options()
+            .write(true)
+            .open(&creds_path)
+            .expect("open credentials file")
+            .set_modified(new_time)
             .expect("set mtime");
 
         let second = cache.credentials_names().to_vec();
@@ -3365,6 +3369,15 @@ output=json
         );
     }
 
+    fn set_modified_at(path: &Path, unix_seconds: u64) {
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_seconds);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(modified))
+            .expect("mtime");
+    }
+
     /// Backups left by earlier versions (second timestamps) count towards the
     /// cap, so the old pile shrinks on the next write.
     #[test]
@@ -3378,11 +3391,7 @@ output=json
                 .path()
                 .join(format!("config.dbflux-backup.{}", 1_700_000_000 + offset));
             std::fs::write(&legacy, "old").expect("legacy");
-            filetime::set_file_mtime(
-                &legacy,
-                filetime::FileTime::from_unix_time(1_700_000_000 + offset, 0),
-            )
-            .expect("mtime");
+            set_modified_at(&legacy, 1_700_000_000 + offset.unsigned_abs());
         }
 
         update_aws_config_atomic(&path, |existing| existing.replace("us-east-1", "us-west-2"))
@@ -3424,8 +3433,7 @@ output=json
         let legacy = |stamp: i64, content: &str| {
             let path = dir.path().join(format!("config.dbflux-backup.{stamp}"));
             std::fs::write(&path, content).expect("legacy");
-            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(stamp, 0))
-                .expect("mtime");
+            set_modified_at(&path, stamp.unsigned_abs());
             path
         };
         let old_keys: Vec<PathBuf> = (0..5)
@@ -3473,8 +3481,7 @@ output=json
         let legacy = |stamp: i64, content: &str| {
             let path = dir.path().join(format!("config.dbflux-backup.{stamp}"));
             std::fs::write(&path, content).expect("legacy");
-            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(stamp, 0))
-                .expect("mtime");
+            set_modified_at(&path, stamp.unsigned_abs());
             path
         };
         let old_keys: Vec<PathBuf> = (0..5)

@@ -149,6 +149,8 @@ DBFlux 会跨语言检测危险操作 — SQL 的 `DELETE`/`DROP`/`TRUNCATE` 以
 
 在 SQL Server 上，语句可以从任何单词开始，因此以 `SELECT` 或 `WITH` 开头却包含读取以外操作的批处理（例如 `SELECT 1 DELETE FROM t WHERE id = 1` 或 `SELECT 1 EXEC('...')`）也会先询问，并在消息中指出找到的单词。该消息上的 **不再询问** 只对这一类生效，直到重新启动。SQL Server 批处理中任何位置的 `DROP` 或 `TRUNCATE` 也会询问，无论批处理以什么开头（例如 `DELETE FROM t WHERE id = 1 DROP TABLE u`）。需要多个确认的批处理每次显示一个，只要其中任何一个未被静默就会询问，因此对其中一个选择 **不再询问** 不会隐藏其他确认。前面没有 `;` 的额外 `DELETE`、`UPDATE` 或 `INSERT` 本身不会询问（例如 `DELETE FROM t WHERE id = 1 DELETE FROM u`）。在 InfluxDB 上，无论在注释之后还是批处理的任何语句中，都能找到 `DROP`、`ALTER` 和不带 `WHERE` 的 `DELETE`。
 
+连接的环境可以在此基础上再添加自己的规则：拒绝所有更改、拒绝破坏性语句、要求你输入连接名称，或把语句排入审批队列。即使关闭了危险查询确认，这些规则也依然生效。参见[环境与安全规则](ENVIRONMENTS.md)。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/editor/dangerous-query-dark.webp">
   <img src="../images/editor/dangerous-query-light.webp" alt="针对不带 WHERE 子句的 DELETE 的危险查询确认对话框">

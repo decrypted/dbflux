@@ -16,10 +16,11 @@
 - 归类为 `DatabaseCategory::Document`、使用 `MongoQuery` 查询语言的文档型驱动程序；编辑器使用 MongoDB shell 语法，而非 SQL。
 - 连接模式：手动（主机/端口/凭据/数据库）与 URI 模式。URI 模式接受 `mongodb://` 与 `mongodb+srv://` 连接串（会解析 SRV 记录以发现副本集）。
 - 支持多个逻辑数据库（`MULTIPLE_DATABASES`），带集合浏览与文档计数。
+- 直连 MongoDB Atlas 时，URI 模式支持 `MONGODB-AWS` 和经过验证的 TLS。可以使用 AWS SSO、共享凭据配置文件或 AWS SDK 的默认凭据链。
 - 支持身份认证（`AUTHENTICATION`）与 TLS/SSL（三种模式：`off`、`on`、`verify`），支持根证书与可选的客户端证书。
 - `on` 会加密但不检查证书，`verify` 会校验证书链和主机名，新连接默认使用 `on`。通过 SSH 隧道时，除非数据库主机是 `127.0.0.1`，否则会拒绝 `verify`，因为驱动会以隧道的本地地址校验证书。
 - 支持 SSH 隧道，以便通过堡垒机访问 MongoDB。
-- 支持 `db.collection.method(...)` 与 `db.method(...)` 形式的 shell 风格查询解析，并保留 JSON 文档回退路径以向后兼容。支持的方法：`find`、`findOne`、`aggregate`、`count`/`countDocuments`、`insertOne`、`insertMany`、`updateOne`、`updateMany`、`deleteOne`、`deleteMany`。解析错误会携带字节偏移位置，供编辑器诊断使用。
+- 支持 `db.collection.method(...)` 与 `db.method(...)` 形式的 shell 风格查询解析，并保留 JSON 文档回退路径以向后兼容。支持的方法：`find`、`findOne`、`aggregate`、`count`/`countDocuments`、`insertOne`、`insertMany`、`updateOne`、`updateMany`、`deleteOne`、`deleteMany`。`updateOne` 与 `updateMany` 在单条语句和脚本中都接受更新文档或由更新阶段组成的聚合管道（MongoDB 4.2+），因此可以基于字段自身的值更新该字段（`[{ $set: { name: { $trim: { input: "$name" } } } }]`）；空管道会在到达服务器之前被拒绝。凡是过滤条件或文档以 JSON 形式到达驱动的地方（shell 语句、脚本、查询栏位、MCP 文档工具），由 24 位十六进制数字组成的字符串只有作为 `_id` 的值（包括 `author._id` 这类路径及其下的 `$in` 等运算符）时才会读作 `ObjectId`；在其他位置它仍是字符串。`{ "$oid": "…" }` 在任何位置都能显式写出 `ObjectId`，shell 语句与脚本中也可以用 `ObjectId("…")`。解析错误会携带字节偏移位置，供编辑器诊断使用。
 - 聚合管道（`AGGREGATION`）；查询能力声明了 order-by、group-by、having、limit 与 offset。
 - WHERE 运算符：`Eq`、`Ne`、`Gt`、`Gte`、`Lt`、`Lte`、`In`、`NotIn`，以及逻辑 `And`/`Or`/`Not`。
 - 通过游标与分页令牌两种方式分页（`PaginationStyle::Cursor`、`PaginationStyle::PageToken`）。
@@ -61,6 +62,7 @@
 
 ## 限制
 
+- 导入连接时，URI（或主机）中要求 `MONGODB-AWS`、`MONGODB-OIDC` 或 `GSSAPI` 登录的设置，只有在导入预览中获得你的允许才会保留。
 - `execute()` 对 Find、Aggregate 和集合列表执行 `QueryRequest::limit`（`REQUEST_ROW_LIMIT`）。Find 和 Aggregate 在超出预算一个文档后停止读取游标；集合列表在读取完毕后截断，脚本结果在脚本运行后截断。脚本中的所有语句共享同一个预算，查询自身的 `.limit(n)` 仍然生效。写入、计数和命令会忽略该上限。语句超时以及实例指标或检查器查询上的行数上限仍会在分派前被拒绝。
 
 - 不支持 SQL；查询必须使用 MongoDB shell 风格语法（或 JSON 回退方式）。
@@ -70,6 +72,7 @@
 - `$currentOp` 需要 `inprog` 权限，在 Atlas 集群上则需要 `clusterMonitor` 角色。权限不足时，`fetch_inspector_snapshot("mongo.current_op")` 会返回空结果集。
 - 不支持查询取消（未设置 `QUERY_CANCELLATION`）。
 - 不支持 `RETURNING`；变更能力在能力层面也报告不支持批量插入、批量更新与批量删除（`supports_batch`、`supports_bulk_update`、`supports_bulk_delete` 均为 `false`），即便生成器能生成 `updateMany`/`deleteMany` 文本。
+- 处于严格出口模式的无头服务器不提供 MongoDB 服务。[宽松模式](../../HEADLESS_SERVER.md#egress-mode)下则提供；位于 SSH 隧道或代理之后的 URI 配置仍会被拒绝，位于其后的主机加端口配置使用一个本地端口，服务器上的任何本地用户都能访问它。
 - 解析器的覆盖范围有意限定在上面列出的受支持方法集，而非完整的交互式 shell 语言；`distinct` 未作为查询能力呈现（`supports_distinct: false`）。
 - 在查询能力层面不支持 join、子查询、union、CTE、窗口函数与 `EXPLAIN`。
 - 事务在能力层面被声明为支持（`supports_transactions: true`），但不支持隔离级别、保存点、嵌套事务与可延迟（deferrable）事务。
@@ -82,6 +85,6 @@
 - 从网格写入的整数在能容纳时存为 `Int32`，否则存为 `Int64`，与字段原先的宽度无关。
 - 编辑器的 Shell 解析器不识别 JSON 参数中的 `NumberDecimal(...)`、`ISODate(...)` 等构造函数；带类型的写入请通过网格的字段编辑完成。
 - 服务器更改检查在写入前重新读取文档并与页面中的副本比较；在这次读取与写入之间发生的更改无法被检测到。
-- 查询栏位中由 24 位十六进制数字组成的文本值会作为 `ObjectId` 运行，因此无法通过栏位或可视化构建器将此类字符串作为文本搜索。
+- 在可视化构建器中，文本条件会拒绝由 24 位十六进制数字组成的值，ObjectId 条件则把它作为 `ObjectId` 发送。无法在构建器中将此类字符串作为文本搜索。在查询栏位中，它只有作为 `_id` 的值时才是 `ObjectId`；在其他位置请写成 `{"$oid": "…"}`。
 - 构建器条件中的小数值按 double 比较，因此不会匹配 `Decimal128` 字段。
 - `{"$date": ...}` 只接受 RFC 3339 字符串；扩展 JSON 的数值形式和 `{"$numberLong": ...}` 形式不会被解码。

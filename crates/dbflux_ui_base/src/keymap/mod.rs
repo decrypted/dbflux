@@ -32,11 +32,13 @@ use dbflux_components::components::{data_table, document_tree};
 use dbflux_components::controls::{InputMoveDown, InputMoveUp, TriggerCompletion};
 use dbflux_components::key_contexts;
 use gpui::{
-    Action, App, DummyKeyboardMapper, Global, KeyBinding, KeyBindingContextPredicate,
-    KeyBindingMetaIndex, KeyContext, Keystroke, SharedString,
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, KeyContext,
+    Keystroke, SharedString,
 };
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 
 pub use dbflux_components::actions::RunCommand;
@@ -107,6 +109,21 @@ pub fn shortcut_label(context: ContextId, command: Command) -> Option<SharedStri
         .map(key_sequence_label)
 }
 
+/// Translates a command's display name for the Settings → Keybindings
+/// section and the key hints, keyed by [`Command::id`]. The nine
+/// switch-to-tab commands carry their tab number so their rows differ.
+///
+/// Lives here, not in `dbflux_ui_windows`, so the key-hint label seam and
+/// the settings rows share one format; `dbflux_ui_windows::labels`
+/// re-exports it.
+pub fn keybinding_command_name(cmd: &Command) -> String {
+    if let Command::SwitchToTab(index) = cmd {
+        return dbflux_i18n::t!("settings.keybindings.switch_to_tab_indexed", index = index);
+    }
+
+    dbflux_i18n::t!(&format!("settings.keybindings.command.{}", cmd.id()))
+}
+
 /// The display labels of each chord of `keys`, one group per chord.
 pub fn key_sequence_display_parts(keys: &KeySequence) -> Vec<Vec<SharedString>> {
     keys.chords().iter().map(chord_display_parts).collect()
@@ -160,7 +177,7 @@ fn display_key(key: &str) -> String {
 }
 
 /// Formats a chord in GPUI keystroke syntax, for example `ctrl-shift-p`.
-fn gpui_keystroke(chord: &KeyChord) -> String {
+pub(crate) fn gpui_keystroke(chord: &KeyChord) -> String {
     let modifiers = &chord.modifiers;
     let mut parts: Vec<&str> = Vec::new();
 
@@ -229,6 +246,15 @@ static EFFECTIVE_KEYMAP: LazyLock<RwLock<EffectiveKeymap>> = LazyLock::new(|| {
     })
 });
 
+static KEYMAP_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// A number that changes every time the effective keymap does. A surface that
+/// caches something it read from the keymap compares it to know the cache is
+/// stale, instead of resolving again on every frame.
+pub fn keymap_revision() -> u64 {
+    KEYMAP_REVISION.load(Ordering::Acquire)
+}
+
 /// The keymap in force: the defaults with the user's overrides applied and
 /// the leader placeholder resolved to the configured leader key.
 ///
@@ -284,6 +310,7 @@ fn install_keymap_overrides(overrides: KeymapOverrides) {
             .with_leader(&effective.leader),
     );
     effective.overrides = overrides;
+    KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Makes `leader` the key Vim leader bindings start with, and regenerates the
@@ -308,6 +335,7 @@ pub fn set_vim_leader(leader: KeyChord, cx: &mut App) {
                 .with_leader(&leader),
         );
         effective.leader = leader;
+        KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
     }
 
     refresh_derived_keybindings(cx);
@@ -359,6 +387,7 @@ impl Drop for KeymapStateTestGuard {
         effective.keymap = Arc::new(default_keymap().with_leader(&leader));
         effective.overrides = KeymapOverrides::new();
         effective.leader = leader;
+        KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -372,7 +401,7 @@ impl Drop for KeymapStateTestGuard {
 const DERIVED_BINDING_META: KeyBindingMetaIndex = KeyBindingMetaIndex(0xDBF1);
 
 #[derive(Default)]
-struct DerivedKeybindingSources(Vec<fn() -> Vec<KeyBinding>>);
+struct DerivedKeybindingSources(Vec<fn(&App) -> Vec<KeyBinding>>);
 
 impl Global for DerivedKeybindingSources {}
 
@@ -415,6 +444,8 @@ pub fn init_keymap(cx: &mut App) {
     )));
 
     dbflux_components::actions::record_last_keystroke(cx);
+
+    bolt::key_hints::install_labels(key_hint_action_label, cx);
 }
 
 /// Keys that open the code editor's replace panel on Linux and Windows,
@@ -444,7 +475,7 @@ fn is_us_keyboard_layout(layout_id: &str) -> bool {
 /// Registers `source` as a producer of native GPUI bindings generated from
 /// the effective keymap, and binds what it produces now. Every registered
 /// producer runs again whenever the overrides change.
-pub fn register_derived_keybindings(source: fn() -> Vec<KeyBinding>, cx: &mut App) {
+pub fn register_derived_keybindings(source: fn(&App) -> Vec<KeyBinding>, cx: &mut App) {
     cx.default_global::<DerivedKeybindingSources>()
         .0
         .push(source);
@@ -459,7 +490,7 @@ fn refresh_derived_keybindings(cx: &mut App) {
 
     let derived: Vec<KeyBinding> = sources
         .iter()
-        .flat_map(|source| source())
+        .flat_map(|source| source(cx))
         .map(|binding| binding.with_meta(DERIVED_BINDING_META))
         .collect();
 
@@ -504,7 +535,7 @@ pub fn run_command_for(context: ContextId, command: Command) -> Option<RunComman
 /// A binding whose stored predicate does not parse is skipped with an
 /// error in the log: predicates are validated before they are saved, so this
 /// only happens to rows edited outside the app.
-pub fn keymap_keybindings() -> Vec<KeyBinding> {
+pub fn keymap_keybindings(cx: &App) -> Vec<KeyBinding> {
     let leader = vim_leader();
     let bindings: Vec<EffectiveBinding> = keymap_overrides()
         .effective_bindings(default_keymap())
@@ -515,7 +546,7 @@ pub fn keymap_keybindings() -> Vec<KeyBinding> {
         })
         .collect();
 
-    native_bindings(&bindings, US_KEYBOARD_LAYOUT.load(Ordering::Relaxed))
+    native_bindings(&bindings, US_KEYBOARD_LAYOUT.load(Ordering::Relaxed), cx)
 }
 
 /// `bindings` as native GPUI bindings, preceded by the copies of the global
@@ -523,7 +554,7 @@ pub fn keymap_keybindings() -> Vec<KeyBinding> {
 /// copies come first so that a root context's own binding on the same keys
 /// wins over them. With `is_us_layout`, each binding is also preceded by its
 /// Shift+digit symbol copy (see [`shifted_symbol_binding`]).
-fn native_bindings(bindings: &[EffectiveBinding], is_us_layout: bool) -> Vec<KeyBinding> {
+fn native_bindings(bindings: &[EffectiveBinding], is_us_layout: bool, cx: &App) -> Vec<KeyBinding> {
     let chords: Vec<EffectiveBinding> = bindings.iter().filter_map(global_chord_binding).collect();
 
     chords
@@ -536,7 +567,7 @@ fn native_bindings(bindings: &[EffectiveBinding], is_us_layout: bool) -> Vec<Key
                 .into_iter()
                 .chain([binding.clone()])
         })
-        .filter_map(|binding| native_binding(&binding))
+        .filter_map(|binding| native_binding(&binding, cx))
         .collect()
 }
 
@@ -616,7 +647,7 @@ fn global_chord_binding(binding: &EffectiveBinding) -> Option<EffectiveBinding> 
     })
 }
 
-fn native_binding(binding: &EffectiveBinding) -> Option<KeyBinding> {
+fn native_binding(binding: &EffectiveBinding, cx: &App) -> Option<KeyBinding> {
     let predicate = match KeyBindingContextPredicate::parse(&binding.predicate) {
         Ok(predicate) => Rc::new(predicate),
         Err(error) => {
@@ -632,14 +663,7 @@ fn native_binding(binding: &EffectiveBinding) -> Option<KeyBinding> {
     let keystrokes = gpui_keystrokes(&binding.keys);
     let action = binding_action(&binding.slot, binding.is_user);
 
-    match KeyBinding::load(
-        &keystrokes,
-        action,
-        Some(predicate),
-        false,
-        None,
-        &DummyKeyboardMapper,
-    ) {
+    match KeyBinding::load(&keystrokes, action, Some(predicate), false, None, cx) {
         Ok(binding) => Some(binding),
         Err(error) => {
             log::error!(
@@ -755,6 +779,67 @@ fn data_table_action(command: Command) -> Option<Box<dyn Action>> {
     };
 
     Some(action)
+}
+
+/// The command whose element action has the given type name, by the
+/// action's [`Action::name`], built from the same code that creates the
+/// element actions ([`document_tree_action`], [`data_table_action`]). The
+/// key-hint label seam resolves an element-context action through this
+/// table, so a hint entry shows the command's settings label like any
+/// other binding.
+static ELEMENT_ACTION_COMMANDS: LazyLock<HashMap<&'static str, Command>> = LazyLock::new(|| {
+    let mut commands: HashMap<&'static str, Command> = HashMap::new();
+
+    for command in Command::all_variants() {
+        let actions = [document_tree_action(command), data_table_action(command)];
+
+        for action in actions.into_iter().flatten() {
+            match commands.entry(action.name()) {
+                Entry::Occupied(entry) if *entry.get() != command => {
+                    log::warn!(
+                        "element action `{}` maps to two commands: {:?} and {:?}; \
+                         the key hint uses the first",
+                        entry.key(),
+                        entry.get(),
+                        command
+                    );
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(entry) => {
+                    entry.insert(command);
+                }
+            }
+        }
+    }
+
+    commands
+});
+
+/// The key-hint label of an action: the display name of the keymap command
+/// the action runs. A window-root binding dispatches [`RunCommand`] and the
+/// Vim leader bindings dispatch the leader action, both carrying the
+/// command id; an element context dispatches a typed action resolved back
+/// through [`ELEMENT_ACTION_COMMANDS`]. An action that names no keymap
+/// command (the input component's own editing actions, the modal scroll
+/// actions) stays unlabeled, so its binding is left out of the hint.
+fn key_hint_action_label(action: &dyn Action, _cx: &App) -> Option<SharedString> {
+    let action_id = action
+        .as_any()
+        .downcast_ref::<RunCommand>()
+        .map(|run| run.command.as_ref())
+        .or_else(|| {
+            action
+                .as_any()
+                .downcast_ref::<dbflux_components::vim::LeaderCommand>()
+                .map(|leader| leader.command.as_ref())
+        });
+
+    let command = match action_id {
+        Some(action_id) => Command::from_action_id(action_id)?,
+        None => *ELEMENT_ACTION_COMMANDS.get(action.name())?,
+    };
+
+    Some(keybinding_command_name(&command).into())
 }
 
 /// Undo and redo stay the input component's own actions so a code editor

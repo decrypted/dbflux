@@ -13,6 +13,7 @@ license.workspace = true
 [dependencies]
 gpui.workspace = true
 gpui-component.workspace = true
+bolt.workspace = true
 dbflux_components.workspace = true
 dbflux_i18n.workspace = true
 dbflux_ui_base.workspace = true
@@ -22,9 +23,11 @@ dbflux_ui_sidebar.workspace = true
 dbflux_core.workspace = true
 dbflux_storage.workspace = true
 dbflux_app.workspace = true
+dbflux_driver_remote.workspace = true
 dbflux_ipc.workspace = true
 dbflux_ssh.workspace = true
 dbflux_mcp = { workspace = true, optional = true }
+futures = "0.3"
 uuid.workspace = true
 chrono.workspace = true
 log.workspace = true
@@ -38,7 +41,7 @@ open = "5"
 libc = "0.2"
 
 [features]
-telemetry = ["dbflux_ipc/telemetry", "dbflux_app/telemetry", "dbflux_ui_base/telemetry", "dbflux_ui_document/telemetry", "dbflux_ui_windows/telemetry"]
+telemetry = ["dbflux_ipc/telemetry", "dbflux_app/telemetry", "dbflux_ui_base/telemetry", "dbflux_ui_document/telemetry", "dbflux_ui_windows/telemetry", "dbflux_ui_sidebar/telemetry"]
 # dbflux_ui is driver-agnostic: it has no per-driver features and no driver
 # dependencies. The cross-cutting features only forward to the workspace/app and
 # the sibling UI crates so a single feature set is unified across the build.
@@ -54,6 +57,7 @@ no-update-check = ["dbflux_app/no-update-check", "dbflux_ui_base/no-update-check
 vendored-openssl = ["dbflux_ssh/vendored-openssl"]
 
 [dev-dependencies]
+dbflux_storage = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 dbflux_ui_base = { workspace = true, features = ["test-support"] }
 dbflux_ui_document = { workspace = true, features = ["test-support"] }

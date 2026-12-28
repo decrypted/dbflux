@@ -25,6 +25,10 @@ impl ObjectBrowserDocument {
         self.start_upload_flow(cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn start_upload_flow(&mut self, cx: &mut Context<Self>) {
         if !file_dialog::is_native_file_dialog_available() {
             report_error(
@@ -34,6 +38,10 @@ impl ObjectBrowserDocument {
                 ),
                 cx,
             );
+            return;
+        }
+
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
             return;
         }
 
@@ -76,6 +84,21 @@ impl ObjectBrowserDocument {
             let mut failed = 0usize;
 
             for handle in handles {
+                // The rule is read again for every file: the picker can stay
+                // open long enough for a rule to arrive between two uploads,
+                // and a rule that refuses stops the rest of the batch.
+                let allowed = cx.update(|cx| {
+                    entity.update(cx, |doc, cx| {
+                        doc.environment_allows_write(
+                            dbflux_core::ExecutionClassification::Write,
+                            cx,
+                        )
+                    })
+                });
+                if !allowed {
+                    break;
+                }
+
                 let path = handle.path().to_path_buf();
                 let file_name = path
                     .file_name()

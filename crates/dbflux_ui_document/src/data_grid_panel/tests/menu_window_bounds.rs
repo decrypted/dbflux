@@ -250,7 +250,7 @@ fn keys(window: &mut VisualTestContext, keystrokes: &str) {
 /// Presses `keystrokes` with no pause for a frame between them, as when they
 /// arrive faster than the window draws. The anchor needs the scroll a key asked
 /// for to have landed, and it has: the window draws before it dispatches a key.
-fn keys_in_one_batch(window: &mut VisualTestContext, keystrokes: &[&str]) {
+fn keys_in_one_batch(window: &mut VisualTestContext, keystrokes: &[&'static str]) {
     window.update(|window, cx| {
         for keystroke in keystrokes {
             let keystroke = gpui::Keystroke::parse(keystroke).expect("a valid keystroke");

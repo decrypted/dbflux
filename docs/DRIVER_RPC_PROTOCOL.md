@@ -107,6 +107,15 @@ A host removes its socket file when it shuts down cleanly. A socket file of the
 same user that a crashed host left behind is replaced on the next bind; a live
 socket or a file that is not a socket is never removed.
 
+### Who may own a service socket
+
+Socket names are predictable and, on Linux, have no file permissions, so another local user could bind one first. On Linux and macOS, before DBFlux writes anything (including the auth token), it asks the kernel which user owns the process listening on the socket. If that is not the user DBFlux runs as, or the question cannot be answered, DBFlux closes the connection with an error. This applies to driver, auth-provider, secret-provider and app-control connections.
+
+- Run an externally started service as the same user as DBFlux. A service running as `root` or as a service account is refused.
+- A socket activated by the system service manager is owned by `root` and is refused; use a user unit.
+- On Linux, a service whose process is not visible from DBFlux's PID namespace (for example DBFlux runs in a container and the service does not), or whose user is not mapped in its user namespace, cannot be identified and is refused.
+- Windows named pipes are not checked.
+
 ## Runtime configuration
 
 Primary storage: `~/.local/share/dbflux/dbflux.db` (`cfg_services`, `cfg_service_args`, `cfg_service_env`)
@@ -362,6 +371,8 @@ The connection form shown in DBFlux is built from `form_definition` returned in 
 - On connect/save, DBFlux sends collected values through `DbConfig::External.values` in `OpenSession` profile JSON.
 
 If `form_definition.tabs` is empty, the connection form will show no driver-specific inputs.
+
+A section whose `icon` is `Startup` declares that its fields run or load something when the connection opens. DBFlux drops them from an imported connection unless the user allows it, so put every such field there. A field of kind `AuthProfileRef` is treated the same way.
 
 ## Session lifecycle
 

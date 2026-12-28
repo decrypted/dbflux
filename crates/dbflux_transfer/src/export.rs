@@ -14,22 +14,22 @@
 //! responsible for wiring it to real task-progress reporting, and for
 //! dispatching this synchronous, blocking work onto a background thread.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use dbflux_core::local_files::{SafeFileName, UniqueFileNames};
+use unicode_normalization::UnicodeNormalization;
+
 use dbflux_core::{CancelToken, Connection, TransferColumn};
 use dbflux_export::FormatOptions;
 
 use crate::column_map::AutoColumnMap;
-use crate::file_sink::{FileFormat, FileSink, default_file_name};
+use crate::file_sink::{FileFormat, FileSink};
 use crate::manifest::{ManifestSource, ManifestTable, TransferManifest};
 use crate::pipeline::{
     TableMappingMode, TableTransferStatus, TransferError, TransferOutcome, run_transfer,
 };
 use crate::table_source::TableSource;
-
-const MANIFEST_FILE_NAME: &str = "manifest.json";
 
 /// One table selected for export, with its column shape already resolved by
 /// the caller (e.g. from `Connection::table_details`).
@@ -107,12 +107,61 @@ fn script_column_traits(
     })
 }
 
+/// One distinct file name per table, in table order. Names that need no change
+/// are claimed first, so a sanitised name never takes one of them.
+fn table_file_names(tables: &[ExportTable], format: FileFormat) -> Vec<String> {
+    let mut wanted: Vec<(usize, bool, String)> = tables
+        .iter()
+        .enumerate()
+        .map(|(index, table)| {
+            let sink = FileSink::new("", table.schema.clone(), table.name.clone(), format);
+            let name = sink.file_name();
+            (index, name != sink.unsanitized_file_name(), name)
+        })
+        .collect();
+    wanted.sort_by_key(|(_, changed, _)| *changed);
+
+    let mut taken = HashSet::from(["manifest.json".to_string()]);
+    let mut claimed: Vec<(usize, String)> = wanted
+        .into_iter()
+        .map(|(index, _, name)| (index, claim_file_name(name, format, &mut taken)))
+        .collect();
+    claimed.sort_by_key(|(index, _)| *index);
+
+    claimed.into_iter().map(|(_, name)| name).collect()
+}
+
+/// `name`, numbered `-2`, `-3`, ... while it is taken. Case is ignored, as the
+/// default macOS and Windows filesystems ignore it, and so is how an accented
+/// letter is composed, as macOS ignores that too.
+fn claim_file_name(name: String, format: FileFormat, taken: &mut HashSet<String>) -> String {
+    let extension = format.extension();
+    let stem = name
+        .strip_suffix(extension)
+        .and_then(|stem| stem.strip_suffix('.'))
+        .unwrap_or(&name)
+        .to_string();
+
+    let mut candidate = name;
+    let mut number = 1_usize;
+    while !taken.insert(candidate.to_lowercase().nfc().collect()) {
+        number += 1;
+        candidate = format!("{stem}-{number}.{extension}");
+    }
+
+    candidate
+}
+
 /// Exports every table in `tables` from `connection` into `output_dir`,
 /// writing one `schema.table.<ext>` file per table plus a `manifest.json`
 /// (unless cancelled or a table failed), and returns the outcome.
 ///
 /// `on_progress` is invoked with `(table_index, rows_done_in_table,
 /// estimated_total_in_table)` after each written chunk of any table.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 pub fn run_export(
     connection: &Arc<dyn Connection>,
     tables: &[ExportTable],
@@ -135,13 +184,10 @@ pub fn run_export(
         })
         .collect();
 
-    // Distinct server names can sanitize to one file name, and a table
-    // named `manifest` would write `manifest.json`.
-    let mut file_names = UniqueFileNames::new();
-    file_names.claim(SafeFileName::new(MANIFEST_FILE_NAME));
     let format_options = options.format.applicable_options(&options.format_options);
+    let file_names = table_file_names(tables, options.format);
 
-    for (index, table) in tables.iter().enumerate() {
+    for ((index, table), file_name) in tables.iter().enumerate().zip(&file_names) {
         if cancel.is_cancelled() {
             break;
         }
@@ -158,18 +204,13 @@ pub fn run_export(
         // Export never remaps columns — the file mirrors the source table
         // exactly — so source and target column lists are identical.
         let column_map = AutoColumnMap::new(&table.columns, &table.columns);
-        let file_name = file_names.claim(default_file_name(
-            table.schema.as_deref(),
-            &table.name,
-            options.format,
-        ));
         let mut sink = FileSink::new(
             output_dir,
             table.schema.clone(),
             table.name.clone(),
             options.format,
         )
-        .with_file_name(file_name)
+        .writing_as(file_name)
         .with_options(format_options.clone())
         .with_connection(Arc::clone(connection));
         if options.format == FileFormat::Sql {
@@ -239,7 +280,7 @@ pub fn run_export(
         manifest_tables.push(ManifestTable {
             schema: table.schema.clone(),
             name: table.name.clone(),
-            file: sink.file_name().as_str().to_string(),
+            file: file_name.clone(),
             format: options.format.extension().to_string(),
             columns: table.columns.clone(),
             row_count: report.rows_transferred,
@@ -274,10 +315,10 @@ pub fn run_export(
         let manifest_json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| TransferError::Sink(format!("failed to serialize manifest: {e}")))?;
 
-        std::fs::write(output_dir.join(MANIFEST_FILE_NAME), manifest_json).map_err(|e| {
+        std::fs::write(output_dir.join("manifest.json"), manifest_json).map_err(|e| {
             TransferError::Sink(format!(
                 "{}: {e}",
-                output_dir.join(MANIFEST_FILE_NAME).display()
+                output_dir.join("manifest.json").display()
             ))
         })?;
 
@@ -638,80 +679,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Schema and table names come from the server: a malicious one must
-    /// not write outside the chosen folder, two names that sanitize alike
-    /// must not overwrite each other, and the manifest records the names
-    /// actually written.
-    #[test]
-    fn malicious_server_names_write_only_inside_the_output_dir() {
-        let outside = temp_dir("malicious_outside");
-        let escape_table = format!("{}/settings", outside.display());
-        let mut pages = std::collections::HashMap::new();
-        pages.insert("settings".to_string(), vec![vec![vec![Value::Int(1)]]]);
-        pages.insert("passwd".to_string(), vec![vec![vec![Value::Int(2)]]]);
-        pages.insert("a_b".to_string(), vec![vec![vec![Value::Int(3)]]]);
-        pages.insert("manifest".to_string(), vec![vec![vec![Value::Int(4)]]]);
-
-        let connection: Arc<dyn Connection> = Arc::new(FakeConnection::new(pages));
-        let table = |schema: Option<&str>, name: &str| ExportTable {
-            schema: schema.map(str::to_string),
-            name: name.to_string(),
-            columns: vec![pk_column("id")],
-            estimated_total: None,
-        };
-        let tables = vec![
-            table(None, &escape_table),
-            table(Some("../../.."), "etc/passwd"),
-            table(Some("x"), "a/b"),
-            table(Some("x"), "a_b"),
-            table(None, "manifest"),
-        ];
-        let dir = temp_dir("malicious_names");
-        std::fs::remove_dir_all(&dir).ok();
-        let cancel = CancelToken::new();
-        let options = ExportOptions {
-            driver_id: "postgres",
-            database: "app",
-            format: FileFormat::Json,
-            segment_size: 10,
-            format_options: Default::default(),
-        };
-
-        let outcome =
-            run_export(&connection, &tables, &dir, &options, &cancel, |_, _, _| {}).unwrap();
-
-        assert!(
-            !outside.join("settings.json").exists(),
-            "an absolute table name escaped the output folder"
-        );
-        let manifest = outcome.manifest.expect("manifest must be written");
-        let files: Vec<&str> = manifest.tables.iter().map(|t| t.file.as_str()).collect();
-        assert_eq!(
-            files[1..],
-            [
-                "_._.etc_passwd.json",
-                "x.a_b.json",
-                "x.a_b-2.json",
-                "manifest-2.json"
-            ]
-        );
-        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        on_disk.sort();
-        let mut expected: Vec<String> = files.iter().map(|f| f.to_string()).collect();
-        expected.push("manifest.json".to_string());
-        expected.sort();
-        assert_eq!(on_disk, expected, "every file stays inside the folder");
-        for file in files {
-            assert!(!file.contains('/') && !file.contains(".."), "{file}");
-        }
-
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::remove_dir_all(&outside).ok();
-    }
-
     #[test]
     fn empty_table_list_still_creates_the_output_dir() {
         let connection: Arc<dyn Connection> =
@@ -1017,5 +984,141 @@ mod tests {
         );
 
         assert!(manifest.tables[0].options.is_default());
+    }
+
+    /// Exports one one-row table per `(schema, name)` as CSV into `output` and
+    /// returns the manifest's file names.
+    fn export_named(tables: &[(Option<&str>, &str)], output: &Path) -> Vec<String> {
+        let pages = tables
+            .iter()
+            .enumerate()
+            .map(|(index, (_, name))| {
+                let rows = vec![vec![
+                    Value::Int(index as i64),
+                    Value::Text(name.to_string()),
+                ]];
+                (name.to_string(), vec![rows])
+            })
+            .collect();
+        let connection: Arc<dyn Connection> = Arc::new(FakeConnection::new(pages));
+        let tables: Vec<ExportTable> = tables
+            .iter()
+            .map(|(schema, name)| ExportTable {
+                schema: schema.map(str::to_string),
+                name: name.to_string(),
+                columns: vec![pk_column("id"), typed_column("name", "text")],
+                estimated_total: None,
+            })
+            .collect();
+
+        let outcome = run_export(
+            &connection,
+            &tables,
+            output,
+            &ExportOptions {
+                format: FileFormat::Csv,
+                segment_size: 100,
+                driver_id: "fake",
+                database: "app",
+                format_options: FormatOptions::default(),
+            },
+            &CancelToken::new(),
+            |_, _, _| {},
+        )
+        .expect("export");
+
+        outcome
+            .manifest
+            .expect("manifest")
+            .tables
+            .into_iter()
+            .map(|table| table.file)
+            .collect()
+    }
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dbflux_transfer_export_names_{label}_{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn assert_each_file_holds_its_table(output: &Path, files: &[String], names: &[&str]) {
+        for (file, name) in files.iter().zip(names) {
+            let contents = std::fs::read_to_string(output.join(file)).expect(file);
+            assert!(contents.contains(name), "{file}: {contents}");
+        }
+    }
+
+    #[test]
+    fn hostile_schema_and_table_names_stay_inside_the_folder() {
+        let root = scratch("hostile");
+        let output = root.join("a").join("b");
+        let tables = [
+            (None, "../../x"),
+            (Some("/home/u"), "y"),
+            (Some(".."), "..\\z"),
+        ];
+
+        let files = export_named(&tables, &output);
+
+        assert_eq!(files, [".._.._x.csv", "_home_u.y.csv", "....._z.csv"]);
+        assert_each_file_holds_its_table(&output, &files, &["../../x", "y", "..\\z"]);
+        assert_eq!(std::fs::read_dir(&root).expect("read root").count(), 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tables_with_the_same_safe_name_do_not_overwrite_each_other() {
+        let output = scratch("collision");
+        let names = ["a/b", "a_b", "A_B", "a:b"];
+
+        let files = export_named(&names.map(|name| (None, name)), &output);
+
+        assert_eq!(files, ["a_b-3.csv", "a_b.csv", "A_B-2.csv", "a_b-4.csv"]);
+        assert_each_file_holds_its_table(&output, &files, &names);
+        std::fs::remove_dir_all(&output).ok();
+    }
+
+    #[test]
+    fn composed_and_decomposed_letters_do_not_share_a_file() {
+        let output = scratch("unicode");
+
+        let files = export_named(&[(None, "caf\u{e9}"), (None, "cafe\u{301}")], &output);
+
+        assert_eq!(files, ["caf\u{e9}.csv", "cafe\u{301}-2.csv"]);
+        std::fs::remove_dir_all(&output).ok();
+    }
+
+    #[test]
+    fn ordinary_names_are_written_unchanged() {
+        let output = scratch("ordinary");
+
+        let files = export_named(
+            &[(Some("public"), "users"), (None, "Order Items (2)")],
+            &output,
+        );
+
+        assert_eq!(files, ["public.users.csv", "Order Items (2).csv"]);
+        std::fs::remove_dir_all(&output).ok();
+    }
+
+    #[test]
+    fn a_table_file_never_takes_the_manifest_name() {
+        assert_eq!(
+            table_file_names(
+                &[ExportTable {
+                    schema: None,
+                    name: "Manifest".to_string(),
+                    columns: Vec::new(),
+                    estimated_total: None,
+                }],
+                FileFormat::Json,
+            ),
+            ["Manifest-2.json"]
+        );
     }
 }

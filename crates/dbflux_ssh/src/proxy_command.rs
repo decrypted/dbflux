@@ -290,9 +290,14 @@ impl AsRawFd for ProxyStream {
 
 impl Drop for ProxyStream {
     fn drop(&mut self) {
-        // The command may already have exited after its stdin closed.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // The command may already have exited after its stdin closed; `kill`
+        // reports success for that.
+        if let Err(error) = self.child.kill() {
+            log::warn!("Could not stop the ProxyCommand: {error}");
+        }
+        if let Err(error) = self.child.wait() {
+            log::warn!("Could not reap the ProxyCommand: {error}");
+        }
     }
 }
 

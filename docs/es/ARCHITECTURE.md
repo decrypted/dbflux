@@ -38,7 +38,8 @@ Driver/UI](#driver-system)).
 ```mermaid
 flowchart TB
     subgraph Shell["Shell del binario"]
-        bin["dbflux<br/>(main, CLI, IPC de instancia única,<br/>subcomando mcp)"]
+        bin["dbflux<br/>(main, arranque de la GUI)"]
+        cli["dbflux_cli<br/>(parser clap, subcomando mcp,<br/>cliente IPC de instancia única)"]
     end
 
     subgraph UI["Presentación — 6 crates de UI"]
@@ -71,6 +72,7 @@ flowchart TB
         policy["ExecutionClassification,<br/>clasificación de alteraciones de esquema"]
     end
 
+    bin --> cli --> app
     bin --> uithin --> app --> core
     drv --> core
     sup --> core
@@ -137,7 +139,7 @@ flowchart TB
 - UI: `gpui`, `gpui-component` (Cargo.toml).
 - Bases de datos: `tokio-postgres` (PostgreSQL), `rusqlite` (SQLite), `mysql`
   (MySQL/MariaDB), `mongodb` (MongoDB), `redis` (Redis), `aws-sdk-dynamodb`
-  (DynamoDB), y HTTP vía `reqwest` (ClickHouse) (Cargo.toml).
+  (DynamoDB), y HTTP vía el cliente compartido `dbflux_egress_http` (ClickHouse, Trino, Presto, InfluxDB) (Cargo.toml).
 - Auth/integración AWS: `aws-config`, `aws-sdk-sso`, `aws-sdk-ssooidc`,
   `aws-sdk-sts`, `aws-sdk-secretsmanager`, `aws-sdk-ssm` (`dbflux_aws`).
 - IPC/RPC: sockets locales `interprocess` + framing de mensajes `postcard`
@@ -155,7 +157,14 @@ crates/
   dbflux/                   # Binary shell: main entry point, CLI, single-instance IPC
     src/
       main.rs               # Application entry point, logging, window bootstrap, IPC socket
-      cli.rs                # CLI arg parsing, single-instance IPC client
+  dbflux_cli/               # CLI (clap): argument parsing, headless commands, single-instance IPC client
+    src/lib.rs              # `Cli` parser and dispatch to the GUI or a command
+    src/commands/           # Subcommands (`mcp`, `mcp approvals`), gated by the `mcp` feature
+    src/launcher/           # Focus or open scripts in the running instance, spawn the GUI
+  dbflux_server/            # Binario `dbflux-server` sin GPUI: los comandos sin ventana, sin las crates de UI
+  dbflux_agent/             # `dbflux-agent`: el comando forzado que ejecuta la clave SSH de un agente; reenvía stdio al socket de agentes del daemon solo con tokio
+  dbflux_driver_remote/     # Una Connection que se ejecuta en una máquina enlazada por el protocolo de operador: esquema perezoso, resultados paginados y confirmación escrita (el transporte es un trait que implementa `dbflux_app::machine_links`)
+  dbflux_machine_link/      # Lado escritorio de una máquina enlazada, sin GPUI: registros de máquinas, el puente `ssh` endurecido, el almacén de claves fijadas con su copia en el llavero, el alta por huella y una conexión de operador supervisada
   dbflux_components/        # Domain-free leaf: theme, tokens, icons, primitives, composites,
     src/                    # controls, typography, data_table, document_tree, tree_nav,
       theme.rs              # Theme definitions
@@ -391,8 +400,8 @@ crates/
       proxy.rs               # create_proxy_tunnel callback for CreateTunnelFn
       config_loader.rs       # SQLite-backed configuration persistence
       rpc_services/          # RPC service discovery/adaptation seam for runtime bootstrap (external_audit, ...)
-      history_manager_sqlite.rs # SQLite-backed query history
-      mcp_command.rs         # MCP subcommand integration and arg parsing
+      history_manager_sqlite/   # SQLite-backed query history
+      mcp_command.rs         # Runs the MCP server and `mcp approvals` (args parsed by dbflux_cli)
       keymap/                # Keyboard system (pure domain types)
         mod.rs               # Re-exports Command/ContextId from dbflux_core::keymap_types
         focus.rs             # FocusTarget enum (pure domain)
@@ -500,6 +509,16 @@ crates/
     src/connection.rs       # Query execution and system-catalog discovery
     src/types.rs            # ClickHouse type parsing and value decoding
     src/dialect.rs          # SQL generation dialect
+  dbflux_driver_trino/      # Trino coordinator driver over the REST client protocol
+    src/driver.rs           # Metadata, connection form, URL and password validation, connect
+    src/connection.rs       # Query execution, read-only gate, cancellation, result mapping
+    src/introspection.rs    # Catalog, schema, table, and column discovery from information_schema
+    src/protocol/           # Statement POST, nextUri polling, retries, session headers, cancel
+    src/types.rs            # Trino type parsing and value decoding
+    src/dialect.rs          # SQL generation dialect
+  dbflux_driver_presto/     # Presto coordinator driver, built on the Trino driver's client
+    src/driver/mod.rs        # Metadata, connection form, and the Presto product definition
+    src/error_formatter.rs  # Presto error messages
   dbflux_driver_turso/      # TursoDB / libSQL remote driver over Hrana HTTP
     src/driver.rs           # Metadata, connection form, URL validation, connect
     src/connection.rs       # Tokio bridge, batch execution, schema discovery, CRUD, error mapping
@@ -531,6 +550,9 @@ crates/
     src/lib.rs              # Tunnel, TunnelConnector, ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT proxy tunnel
     src/lib.rs              # ProxyTunnelConfig, SOCKS5/HTTP handshake, tunnel loop
+  dbflux_egress_http/       # Conector hyper con TLS verificado sobre streams provistos, más el cliente HTTP bloqueante que comparten los drivers HTTP (sin GPUI)
+    src/connector.rs        # ProvidedStreamConnector: marca a través de un StreamDialer, rustls con el host real como SNI
+    src/tls.rs              # TlsSettings (raíces web PKI + autoridades opcionales), install_process_authorities
   dbflux_ssh/               # SSH tunnel support
   dbflux_byte_source/       # Fuentes de bytes de acceso aleatorio para lectores de archivos (memoria, archivo local)
   dbflux_parquet/           # Lectura del footer y el índice de páginas de Parquet sobre un byte source (sin GPUI)
@@ -594,6 +616,7 @@ crates/
     src/layout.rs           # Table sizing + LeftRight, Snowflake, Compact, placed by dbflux_diagram
     src/dbml.rs             # DBML export (3 scopes: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL export: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (same 3 scopes)
+  dbflux_sync_protocol/      # Contrato de transporte de la función experimental de sincronización (mensajes, codificación canónica, vectores de prueba); la aplicación todavía no lo usa
   dbflux_test_support/       # Docker containers and fixtures for integration tests
     src/containers.rs       # Docker container lifecycle (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # Test fixture helpers
@@ -609,7 +632,7 @@ crates/
 - Estado global de la app: `crates/dbflux_app/src/app_state.rs` (struct plano,
   sin dependencia de GPUI) contiene drivers, profiles, conexiones activas,
   history, task manager y acceso al secret store.
-- CLI e instancia única: `crates/dbflux/src/cli.rs` parsea argumentos;
+- CLI e instancia única: `crates/dbflux_cli/` parsea argumentos;
   `crates/dbflux_ui/src/ipc_server.rs` ejecuta el servidor IPC de control de la
   app para los comandos `Focus` y `OpenScript`.
 - Assets: `crates/dbflux_ui/src/assets.rs` implementa `AssetSource` de GPUI para
@@ -1077,7 +1100,7 @@ metrics e inspectors) y `docs/CHARTS.md` para el chart engine.
   como una carpeta "Routines" por schema cuando el driver activa la capability
   `ROUTINES` y puebla el seam `schema_routines`. La UI renderiza la carpeta de
   forma genérica; no hace casos especiales para ningún driver.
-- Sidebar dock: `crates/dbflux_ui/src/ui/dock/sidebar_dock.rs` sigue siendo
+- Sidebar dock: `crates/dbflux_ui/src/ui/dock/sidebar_dock/mod.rs` sigue siendo
   contraíble y redimensionable mediante ToggleSidebar (Ctrl+B), y gestiona la
   vista temporal por separado de la elección explícita de contraer.
 - El árbol de conexiones recorre una sola proyección: `SchemaSnapshot::database_layout`
@@ -1301,6 +1324,7 @@ metrics e inspectors) y `docs/CHARTS.md` para el chart engine.
 - `crates/dbflux_ssh/`: tunnel SSH vía implementación de `TunnelConnector`.
   Todas las operaciones SSH se serializan a un único thread por seguridad de
   libssh2.
+- `crates/dbflux_egress_http/`: el egress HTTP del daemon. `ProvidedStreamConnector` es un `Service<Uri>` de hyper que pide a un `StreamDialer` (un salto de proxy o SSH, nunca un listener local) un stream hacia el `host:port` real y ejecuta rustls sobre él con ese host como nombre de servidor, contra las raíces web PKI incluidas más el `egress_ca_file` del daemon; no hay forma de omitir la verificación. `dbflux_aws::egress` construye sobre él el cliente HTTP del SDK de AWS (`AwsEgress`), y los drivers de DynamoDB, CloudWatch Logs, S3 y AWS Secrets lo usan en modo daemon. Ver `docs/HEADLESS_SERVER.md` § AWS drivers. `client` es el pequeño cliente HTTP bloqueante (el cliente legacy de hyper-util sobre ese conector: pares de consulta, cabeceras, autenticación basic y bearer, cuerpos en bytes y JSON, timeouts, gzip, keep-alive, cuerpos de respuesta en streaming, sin redirecciones) que Trino, Presto, InfluxDB y ClickHouse usan en todas las rutas: estricto en el daemon (solo `https://`, a través del salto del perfil, sin proxy de entorno) y, en el escritorio, con `http://` permitido y las variables de entorno de proxy y, en macOS y Windows, la configuración de proxy del sistema respetadas (proxies HTTP, SOCKS5 y `https://`; este último mediante el marcado HTTPS CONNECT de `dbflux_proxy`, en Unix). Ver `docs/HEADLESS_SERVER.md` § HTTP drivers.
 - Proxy+SSH son mutuamente excluyentes por conexión (impuesto en
   `ConnectProfileParams::execute()`).
 - El callback `CreateTunnelFn` en `dbflux_core` evita una dependencia circular:
@@ -1386,7 +1410,7 @@ stateDiagram-v2
   (`auth.rs`).
 - `crates/dbflux_ui/src/ipc_server.rs` (permanece en `dbflux_ui`) ejecuta el
   servidor IPC de app-control para el comportamiento de instancia única
-  (`Focus`, `OpenScript`). `crates/dbflux/src/cli.rs` actúa como cliente IPC
+  (`Focus`, `OpenScript`). `crates/dbflux_cli/` actúa como cliente IPC
   cuando se lanza una segunda instancia.
 - `crates/dbflux_core/src/config/app.rs` maneja solo el import legacy de
   config.json (deprecated).
@@ -1471,6 +1495,7 @@ tres stores separados (config.db, state.db, audit.sqlite).
   `AuditRepository` maneja los audit events con `AuditEventDto`.
 - `legacy.rs`: importa archivos JSON legacy a SQLite en el primer inicio
   (idempotente, rastreado en `sys_legacy_imports`)
+- Límite: solo `dbflux_storage` accede a la base de datos interna `dbflux.db` y no expone ningún tipo de conexión. Los demás crates usan los accesores de `StorageRuntime` y los repositorios (los tests usan `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary` lo verifica; el código que lee un archivo SQLite propio del usuario figura en `scripts/storage_boundary_allowlist.txt`.
 
 **Orden de import de JSON legacy**: Auth/proxy/SSH primero, luego connection
 profiles (orden de dependencia de FK). Fuentes de import:
@@ -1611,12 +1636,40 @@ flujo de release/nightly en sí está documentado en `docs/RELEASE.md`.
   - Soporta SQL orientado a lectura y generación visual de SELECT; mutations
     estructuradas, DDL, transactions, SSH tunneling y parámetros de query
     genéricos no están expuestos
+- **Trino**: `crates/dbflux_driver_trino/` — driver
+  `DatabaseCategory::Relational` y `QueryLanguage::Sql` para un coordinator
+  Trino:
+  - Habla el protocolo REST de cliente con el cliente HTTP compartido (`dbflux_egress_http::client`): envía la sentencia,
+    sigue `nextUri` hasta completar el resultado, reintenta 429/502/503/504 un
+    número acotado de veces y cancela con `DELETE` sobre el último `nextUri`
+  - Los catalogs son databases y los schemas agrupan tables y views bajo
+    `SchemaLoadingStrategy::LazyPerDatabase`, descubiertos desde el
+    `information_schema` de cada catalog; `USE` y `SET SESSION` cambian la
+    sesión para las peticiones siguientes
+  - No declara contrato de mutation, DDL ni transactions, porque las
+    escrituras dependen del conector de cada catalog; una petición que exige
+    ejecución de solo lectura solo envía sentencias clasificadas como lecturas
+- **Presto**: `crates/dbflux_driver_presto/` — driver
+  `DatabaseCategory::Relational` y `QueryLanguage::Sql` para un coordinator
+  Presto, construido sobre el cliente de protocolo, la conexión, la
+  introspección, el mapeo de tipos y el dialecto de `dbflux_driver_trino`
+  mediante su descriptor `Product`:
+  - Habla el mismo protocolo REST de cliente con cabeceras `X-Presto-`, no envía
+    la cabecera de client-capabilities y habilita `OFFSET` en las sentencias que
+    lo usan mediante la propiedad de sesión `offset_clause_enabled`, porque
+    Presto 0.300 rechaza la cláusula en caso contrario
+  - Trata como objeto inexistente un catalog, schema, table o columna ausente,
+    que Presto informa como error de sintaxis; los valores array, map y row
+    llegan como texto JSON y se muestran como JSON
+  - Declara el mismo contrato orientado a lectura que Trino: sin contrato de
+    mutation, DDL ni transactions, y una petición que exige ejecución de solo
+    lectura se rechaza
 - **TursoDB**: `crates/dbflux_driver_turso/` — driver
   `DatabaseCategory::Relational` y `QueryLanguage::Sql` para Turso Cloud y
   `sqld` autoalojado:
-  - Envuelve el SDK asíncrono `turso_serverless` detrás del contrato síncrono
-    `Connection` con un runtime Tokio por perfil; los futures se ejecutan desde
-    un hilo con scope cuando el caller ya está dentro de un contexto Tokio
+  - Habla Hrana sobre HTTP (`/v3/pipeline`) con su propio cliente bloqueante en
+    `src/hrana/`, construido sobre el cliente compartido `dbflux_egress_http`,
+    así que el escritorio y el daemon headless usan el mismo camino con TLS verificado
   - Implementa `ExecutionSessionFactory` en la conexión raíz: cada sesión
     aislada es un stream Hrana nuevo, así que las transactions del editor, el
     CRUD de la grilla y las operaciones MCP nunca comparten estado
@@ -1914,7 +1967,7 @@ IA con una capa completa de gobernanza:
   contenedores agregan identificadores descriptivos (`SidebarPanel`,
   `CodeEditor`, `ResultPanel`, …) solo para predicados del usuario. El GPUI
   vendorizado trae los cambios de dispatch que necesita el motor
-  (`vendor/gpui-pre/VENDOR.md`, keyboard dispatch).
+  (`vendor/gpui/VENDOR.md`, keyboard dispatch).
 - Modo Vim: `crates/dbflux_components/src/vim/` contiene la máquina de teclas
   (`machine.rs`) y `VimBinding`, el estado y los listeners que la aplican a un
   `EditorState`. Una vista que aloja editores implementa `VimHost`, nombrando
@@ -1950,18 +2003,18 @@ IA con una capa completa de gobernanza:
 
 - PostgreSQL: cliente `tokio-postgres` con TLS opcional, soporte de cancelación,
   carga perezosa de schema, y modo de conexión por URI
-  (crates/dbflux_driver_postgres/src/driver.rs).
+  (crates/dbflux_driver_postgres/src/driver/mod.rs).
 - MySQL/MariaDB: crate `mysql` con arquitectura de conexión dual (sync para
   schema, async para queries), carga perezosa de schema, y modo de conexión por
-  URI (crates/dbflux_driver_mysql/src/driver.rs).
+  URI (crates/dbflux_driver_mysql/src/driver/mod.rs).
 - SQLite: conexiones basadas en archivo con `rusqlite` y carga perezosa de
-  schema (crates/dbflux_driver_sqlite/src/driver.rs).
+  schema (crates/dbflux_driver_sqlite/src/driver/mod.rs).
 - Microsoft SQL Server: cliente TDS `tiberius` con modos TLS
   (`off`/`on`/`required`), SSH tunneling, lookup de named-instance vía SQL
   Browser, introspección multi-database/multi-schema vía queries calificadas al
   catálogo `sys.*`, CRUD con `OUTPUT INSERTED.*` / `OUTPUT DELETED.*`, y
   cancelación cooperativa vía side-channel `KILL <spid>` con restauración
-  automática de sesión (crates/dbflux_driver_mssql/src/driver.rs).
+  automática de sesión (crates/dbflux_driver_mssql/src/driver/mod.rs).
 - MongoDB: driver async `mongodb` con manejo de BSON, query parser para la
   sintaxis `db.collection.method()`, descubrimiento de collection/index, CRUD de
   documents, generación de shell query, y soporte de descripción de collection
@@ -1969,22 +2022,30 @@ IA con una capa completa de gobernanza:
   (crates/dbflux_driver_mongodb/src/driver.rs).
 - Redis: driver `redis` con API key-value para todos los tipos de Redis,
   comandos variádicos, soporte de keyspace, key scanning, y generación de
-  comandos (crates/dbflux_driver_redis/src/driver.rs).
+  comandos (crates/dbflux_driver_redis/src/driver/mod.rs).
 - DynamoDB: driver `aws-sdk-dynamodb` con soporte de AWS profile/region para
   DynamoDB remoto, más override de endpoint opcional para emuladores locales y
   tests (crates/dbflux_driver_dynamodb/src/driver.rs).
-- ClickHouse: driver HTTP(S) usando `reqwest` con decodificación dinámica de
+- ClickHouse: driver HTTP(S) usando el cliente HTTP compartido (`dbflux_egress_http::client`) con decodificación dinámica de
   JSON, descubrimiento de database/table, y soporte de SQL orientado a lectura
   para ClickHouse self-hosted y ClickHouse Cloud
   (crates/dbflux_driver_clickhouse/src/driver.rs).
-- TursoDB: driver `turso_serverless` sobre Hrana HTTP con puente Tokio por
-  perfil, descubrimiento de schema basado en PRAGMA, CRUD tipado y sesiones de
+- Trino: driver del protocolo REST de cliente usando el cliente HTTP compartido (`dbflux_egress_http::client`) con sondeo de
+  `nextUri`, cancelación, descubrimiento de catalog/schema desde
+  `information_schema`, y soporte de SQL orientado a lectura para un
+  coordinator Trino (crates/dbflux_driver_trino/src/driver.rs).
+- Presto: driver del protocolo REST de cliente que reutiliza el cliente del
+  driver Trino con las cabeceras, el manejo de `OFFSET` y la clasificación de
+  errores de Presto, para un coordinator Presto
+  (crates/dbflux_driver_presto/src/driver/mod.rs).
+- TursoDB: cliente Hrana sobre HTTP propio y bloqueante, sobre el cliente HTTP
+  de egress compartido, descubrimiento de schema basado en PRAGMA, CRUD tipado y sesiones de
   ejecución por stream para transactions interactivas
   (crates/dbflux_driver_turso/src/connection.rs).
 - DuckDB: driver `duckdb` incluido para archivos, bases en memoria y catálogos
   DuckLake, con una instancia compartida por archivo, un catálogo por database,
   cancelación de queries y transactions de solo lectura
-  (crates/dbflux_driver_duckdb/src/connection.rs).
+  (crates/dbflux_driver_duckdb/src/connection/mod.rs).
 - Amazon S3: driver `aws-sdk-s3` con AWS profile/SSO o credenciales estáticas,
   override de endpoint y direccionamiento path-style para endpoints compatibles
   con S3 (Cloudflare R2, MinIO), CRUD de bucket/object, URLs presignadas, y
@@ -2028,7 +2089,7 @@ IA con una capa completa de gobernanza:
   dependencias compartidas.
 - Features de la app: `crates/dbflux/Cargo.toml` activa `sqlite`, `postgres`,
   `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`,
-  `redshift`, `clickhouse`, `s3`, `aws_secrets`, `lua`, `aws`, y `mcp` (habilitadas por defecto
+  `redshift`, `clickhouse`, `trino`, `presto`, `s3`, `aws_secrets`, `lua`, `aws`, y `mcp` (habilitadas por defecto
   en esta branch).
 - Datos de runtime: toda la configuración de runtime se almacena en
   `~/.local/share/dbflux/dbflux.db` (un único archivo SQLite).

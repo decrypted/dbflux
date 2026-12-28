@@ -103,6 +103,7 @@ impl GeneralSection {
             GeneralFormRow::GridFontFamily,
             GeneralFormRow::GridFontSize,
             GeneralFormRow::Scrollbars,
+            GeneralFormRow::ReduceMotion,
             GeneralFormRow::SaveButton,
         ]
     }
@@ -268,6 +269,10 @@ impl GeneralSection {
         self.commit_general_settings(window, cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_appearance_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_index = Self::theme_index(self.gen_settings.theme);
         let style_index = Self::style_index(self.gen_settings.style);
@@ -361,6 +366,15 @@ impl GeneralSection {
                         this.gen_settings.scrollbar_visibility =
                             Self::scrollbar_visibility_for_index(index)
                     },
+                    cx,
+                ))
+                .child(self.render_gen_checkbox(
+                    "reduce-motion",
+                    dbflux_i18n::t!("settings.general.reduce_motion.label"),
+                    Some(dbflux_i18n::t!("settings.general.reduce_motion.hint")),
+                    self.gen_settings.reduce_motion,
+                    GeneralFormRow::ReduceMotion,
+                    |this, value, _cx| this.gen_settings.reduce_motion = value,
                     cx,
                 )),
             &self.form_scroll,

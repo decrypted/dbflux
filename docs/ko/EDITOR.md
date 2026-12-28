@@ -168,6 +168,10 @@ DBFlux는 여러 언어에 걸친 위험한 작업을 감지합니다. SQL의 `D
 
 SQL Server에서는 문이 어떤 단어에서든 시작할 수 있으므로, `SELECT`나 `WITH`로 시작하면서 읽기 이상의 작업을 담은 배치(`SELECT 1 DELETE FROM t WHERE id = 1`, `SELECT 1 EXEC('...')` 등)도 먼저 확인을 요청하며, 메시지에 찾아낸 단어를 표시합니다. 이 메시지의 **다시 묻지 않기**는 다시 시작할 때까지 이 종류에만 적용됩니다. SQL Server 배치의 어디에든 있는 `DROP`이나 `TRUNCATE`도 배치가 무엇으로 시작하든 확인을 요청합니다(`DELETE FROM t WHERE id = 1 DROP TABLE u` 등). 여러 확인이 필요한 배치는 한 번에 하나씩 표시하며, 그중 하나라도 끄지 않았다면 계속 묻기 때문에 하나에 대한 **다시 묻지 않기**가 다른 것을 가리지 않습니다. 앞에 `;`가 없는 추가 `DELETE`, `UPDATE`, `INSERT`는 그것만으로 묻지 않습니다(`DELETE FROM t WHERE id = 1 DELETE FROM u` 등). InfluxDB에서는 주석 뒤에 있거나 배치의 어느 문에 있든 `DROP`, `ALTER`, `WHERE` 없는 `DELETE`를 찾아냅니다.
 
+연결의 환경은 여기에 자체 규칙을 더할 수 있습니다. 모든 변경 거부, 파괴적인 문 거부,
+연결 이름 입력 요구, 또는 문을 승인 대기열에 넣기입니다. 이 규칙은 위험 쿼리 확인을 꺼 두어도
+적용됩니다. [환경과 안전 규칙](ENVIRONMENTS.md)을 참고하세요.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/editor/dangerous-query-dark.webp">
   <img src="../images/editor/dangerous-query-light.webp" alt="WHERE 절 없는 DELETE에 대한 위험 쿼리 확인 대화 상자">

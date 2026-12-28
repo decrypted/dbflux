@@ -196,19 +196,22 @@ impl Workspace {
     pub(super) fn try_pending_approvals(&self, cx: &App) -> Result<Vec<PendingApproval>, String> {
         use crate::ui::document::McpApprovalsView;
 
-        let pending = self.app_state.read(cx).list_mcp_pending_executions()?;
+        let state = self.app_state.read(cx);
+        let pending = state
+            .cached_mcp_pending_executions()
+            .map_err(str::to_string)?;
 
         Ok(pending
-            .into_iter()
+            .iter()
             .map(|pending| PendingApproval {
                 classification_label: McpApprovalsView::classification_display(
                     pending.classification,
                 ),
                 classification_tone: McpApprovalsView::classification_tone(pending.classification),
-                id: pending.id,
-                tool_id: pending.tool_id,
-                actor_id: pending.actor_id,
-                connection_id: pending.connection_id,
+                id: pending.id.clone(),
+                tool_id: pending.tool_id.clone(),
+                actor_id: pending.actor_id.clone(),
+                connection_id: pending.connection_id.clone(),
                 created_at_epoch_ms: pending.created_at_epoch_ms,
             })
             .collect())
@@ -236,17 +239,28 @@ impl Workspace {
     }
 
     fn notification_sources(&self, cx: &App) -> NotificationSources {
-        let approvals = self
+        let local = self
             .pending_approvals(cx)
             .into_iter()
             .map(|pending| LiveApproval {
                 created_at: DateTime::<Utc>::from_timestamp_millis(pending.created_at_epoch_ms)
                     .unwrap_or_else(Utc::now),
                 id: pending.id,
-            })
-            .collect();
-
+                machine_id: None,
+            });
         let state = self.app_state.read(cx);
+        let remote = state
+            .machine_approvals
+            .approvals()
+            .into_iter()
+            .map(|approval| LiveApproval {
+                created_at: DateTime::<Utc>::from_timestamp_millis(approval.created_at_epoch_ms)
+                    .unwrap_or_else(Utc::now),
+                id: approval.pending_id,
+                machine_id: Some(approval.machine_id),
+            });
+        let approvals = local.chain(remote).collect();
+
         let update = state.visible_update().map(|update| LiveUpdate {
             label: update.label.clone(),
             checked_at: state.update_check().checked_at.unwrap_or_else(Utc::now),
@@ -331,6 +345,10 @@ impl Workspace {
     ) {
         match &key {
             NotificationKey::Approval(id) => self.review_approval(id.clone(), window, cx),
+            NotificationKey::MachineApproval {
+                machine_id,
+                pending_id,
+            } => self.review_machine_approval(machine_id.clone(), pending_id.clone(), window, cx),
             NotificationKey::Error(correlation_id) => {
                 self.view_error_in_audit(*correlation_id, window, cx)
             }
@@ -363,6 +381,33 @@ impl Workspace {
         #[cfg(not(feature = "mcp"))]
         {
             let _unused = pending_id;
+        }
+    }
+
+    /// Opens the approvals tab on a call a linked machine holds.
+    pub(super) fn review_machine_approval(
+        &mut self,
+        machine_id: String,
+        pending_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_notifications(window, cx);
+
+        #[cfg(feature = "mcp")]
+        {
+            self.app_state.update(cx, |state, _| {
+                state.pending_machine_approval_focus = Some((machine_id, pending_id));
+            });
+            self.open_mcp_approvals(window, cx);
+            // An open tab learns of the request from the app state's
+            // notification.
+            self.app_state.update(cx, |_, cx| cx.notify());
+        }
+
+        #[cfg(not(feature = "mcp"))]
+        {
+            let _unused = (machine_id, pending_id);
         }
     }
 
@@ -439,6 +484,13 @@ impl Workspace {
 
         match key {
             NotificationKey::Approval(id) => pending_approval_ids.contains(id),
+            NotificationKey::MachineApproval {
+                machine_id,
+                pending_id,
+            } => state
+                .machine_approvals
+                .find(machine_id, pending_id)
+                .is_some(),
             NotificationKey::Error(correlation_id) => {
                 state.notifications.error(*correlation_id).is_some()
             }
@@ -820,6 +872,10 @@ impl Workspace {
 
         let row = match &entry.key {
             NotificationKey::Approval(id) => self.approval_row(id, &key, now, cx)?,
+            NotificationKey::MachineApproval {
+                machine_id,
+                pending_id,
+            } => self.machine_approval_row(machine_id, pending_id, &key, now, cx)?,
             NotificationKey::Error(correlation_id) => {
                 let error = self
                     .app_state
@@ -883,6 +939,68 @@ impl Workspace {
                 client = pending.actor_id,
                 waiting = waiting
             ))
+            .action(
+                Button::new(
+                    action_id("review", key),
+                    dbflux_i18n::t!("notifications.approval.review"),
+                )
+                .icon(AppIcon::ChevronRight)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_notification(review_key.clone(), window, cx);
+                })),
+            ),
+        )
+    }
+
+    /// A call a linked machine holds: the same row as a local approval, with
+    /// the machine's name leading what it says about the call.
+    fn machine_approval_row(
+        &self,
+        machine_id: &str,
+        pending_id: &str,
+        key: &NotificationKey,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> Option<NotificationRow> {
+        let approval = self
+            .app_state
+            .read(cx)
+            .machine_approvals
+            .find(machine_id, pending_id)?;
+        #[cfg(feature = "mcp")]
+        let (classification, tone) =
+            crate::ui::document::McpApprovalsView::machine_classification_badge(
+                &approval.classification,
+            );
+        #[cfg(not(feature = "mcp"))]
+        let (classification, tone) = (approval.classification.clone(), BadgeTone::Neutral);
+        let waiting = waiting_label(approval.created_at_epoch_ms, now.timestamp_millis());
+        let mut meta = dbflux_i18n::t!(
+            "notifications.approval.meta_machine",
+            machine = approval.machine_name,
+            connection = approval.connection,
+            client = approval.actor_id,
+            waiting = waiting
+        );
+        if approval.stale {
+            meta = format!(
+                "{meta} · {}",
+                dbflux_i18n::t!("notifications.approval.stale")
+            );
+        }
+
+        let review_key = key.clone();
+        Some(
+            NotificationRow::new(
+                row_id(key),
+                AppIcon::Bot,
+                NotificationIconTone::Accent,
+                approval.tool_id,
+            )
+            .mono_title()
+            .chip(classification, tone)
+            .meta(meta)
             .action(
                 Button::new(
                     action_id("review", key),
@@ -1047,6 +1165,7 @@ mod tests {
     use crate::ui::document::DocumentIcon;
     use crate::ui::views::workspace::Workspace;
     use dbflux_components::composites::BellUrgency;
+    use dbflux_ui_base::machine_approvals::MachineApproval;
     use dbflux_ui_base::notifications::{NotificationFilter, NotificationKey, NotificationUrgency};
     use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
     use dbflux_ui_base::{AppStateEntity, OpenAuditRequested};
@@ -1171,6 +1290,38 @@ mod tests {
         fn report_error(&mut self, summary: &str) {
             let error = UserFacingError::new(ErrorKind::Storage, summary);
             self.window.update(|_, cx| report_error(error, cx));
+            self.window.run_until_parked();
+        }
+
+        /// What the bell's badge counts.
+        fn unread(&mut self) -> usize {
+            let workspace = self.workspace.clone();
+            self.window
+                .update(|_, cx| workspace.read(cx).notifications_snapshot(cx).unread_count())
+        }
+
+        /// What a linked machine reports as pending, as the follower
+        /// publishes it.
+        fn publish_machine_approvals(&mut self, machine_id: &str, name: &str, ids: &[&str]) {
+            let approvals: Vec<MachineApproval> = ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| MachineApproval {
+                    machine_id: machine_id.to_string(),
+                    machine_name: name.to_string(),
+                    pending_id: (*id).to_string(),
+                    tool_id: "delete_records".to_string(),
+                    actor_id: "claude".to_string(),
+                    connection: "shop-eu".to_string(),
+                    classification: "Destructive".to_string(),
+                    created_at_epoch_ms: 1_700_000_000_000 + index as i64,
+                    stale: false,
+                })
+                .collect();
+            let (machine_id, name) = (machine_id.to_string(), name.to_string());
+            self.app_state.update(self.window, |state, cx| {
+                state.publish_machine_approvals(&machine_id, &name, false, approvals, cx)
+            });
             self.window.run_until_parked();
         }
 
@@ -1720,6 +1871,68 @@ mod tests {
 
     #[cfg(feature = "mcp")]
     #[gpui::test]
+    fn the_popover_readers_follow_the_snapshot_until_it_is_refreshed(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        let workspace = harness.workspace.clone();
+        let app_state = harness.app_state.clone();
+
+        let id = harness.window.update(|_, cx| {
+            crate::ui::approvals_fixture::queue_from_another_process(&app_state, "update", cx)
+        });
+        let listed = |harness: &mut Harness<'_>| {
+            let workspace = workspace.clone();
+            harness.window.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .try_pending_approvals(cx)
+                    .map(|pending| pending.into_iter().map(|row| row.id).collect::<Vec<_>>())
+            })
+        };
+
+        assert_eq!(listed(&mut harness), Ok(Vec::new()));
+
+        harness.window.update(|_, cx| {
+            app_state.update(cx, |state, _| state.refresh_pending_approvals_snapshot());
+        });
+
+        assert_eq!(listed(&mut harness), Ok(vec![id]));
+    }
+
+    /// A store that cannot be read reaches the popover reader as the same
+    /// error the store returned, not as an empty queue.
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn an_unreadable_store_reaches_the_popover_reader_as_an_error(cx: &mut TestAppContext) {
+        let harness = open_workspace(cx);
+        let workspace = harness.workspace.clone();
+        let app_state = harness.app_state.clone();
+
+        let (store_error, read) = harness.window.update(|_, cx| {
+            dbflux_storage::test_support::execute_batch(
+                app_state.read(cx).storage_runtime(),
+                "DROP TABLE app_pending_executions",
+            )
+            .expect("drop the pending executions table");
+            let store_error = app_state
+                .read(cx)
+                .list_mcp_pending_executions()
+                .expect_err("the store cannot be read");
+            app_state.update(cx, |state, _| state.refresh_pending_approvals_snapshot());
+
+            (
+                store_error,
+                workspace
+                    .read(cx)
+                    .try_pending_approvals(cx)
+                    .map(|pending| pending.len()),
+            )
+        });
+
+        assert_eq!(read, Err(store_error));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
     fn review_opens_the_approvals_tab_on_that_request(cx: &mut TestAppContext) {
         let mut harness = open_workspace(cx);
         let app_state = harness.app_state.clone();
@@ -1836,6 +2049,8 @@ mod tests {
             "notifications.empty.title",
             "notifications.empty.message",
             "notifications.approval.meta",
+            "notifications.approval.meta_machine",
+            "notifications.approval.stale",
             "notifications.approval.review",
             "notifications.update.meta",
             "notifications.update.meta_unchecked",
@@ -1856,5 +2071,155 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn the_bell_counts_the_calls_of_the_machines(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        assert_eq!(harness.unread(), 0);
+        assert_eq!(harness.urgency(), NotificationUrgency::None);
+
+        harness.publish_machine_approvals("m1", "vps-agents", &["a", "b"]);
+        harness.publish_machine_approvals("m2", "staging", &["c"]);
+
+        assert_eq!(harness.unread(), 3);
+        assert_eq!(harness.urgency(), NotificationUrgency::Approval);
+
+        harness.publish_machine_approvals("m1", "vps-agents", &["b"]);
+        assert_eq!(harness.unread(), 2, "a decided call leaves the count");
+
+        harness.publish_machine_approvals("m1", "vps-agents", &[]);
+        harness.publish_machine_approvals("m2", "staging", &[]);
+        assert_eq!(harness.unread(), 0);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn the_bell_counts_local_and_machine_calls_together(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        let app_state = harness.app_state.clone();
+
+        harness.window.update(|_, cx| {
+            app_state.update(cx, |state, _| {
+                state
+                    .request_mcp_execution(
+                        "claude-desktop".to_string(),
+                        String::new(),
+                        "update_records".to_string(),
+                        serde_json::from_value(serde_json::json!("write"))
+                            .expect("write classification"),
+                        serde_json::json!({ "table": "orders" }),
+                    )
+                    .expect("queue a pending execution")
+            })
+        });
+        assert_eq!(harness.unread(), 1);
+
+        harness.publish_machine_approvals("m1", "vps-agents", &["a", "b"]);
+
+        assert_eq!(harness.unread(), 3);
+    }
+
+    #[gpui::test]
+    fn the_popover_lists_a_machine_call_tagged_with_the_machine(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        harness.publish_machine_approvals("m1", "vps-agents", &["a"]);
+
+        harness.click("notifications-bell");
+
+        assert!(harness.is_rendered("notification-row-machine-approval-m1-a"));
+        assert!(harness.is_rendered("notification-review-machine-approval-m1-a"));
+        let key = NotificationKey::MachineApproval {
+            machine_id: "m1".to_string(),
+            pending_id: "a".to_string(),
+        };
+        let workspace = harness.workspace.clone();
+        let tag = harness.window.update(|_, cx| {
+            let approval = workspace
+                .read(cx)
+                .app_state
+                .read(cx)
+                .machine_approvals
+                .find("m1", "a")
+                .expect("published");
+            (
+                approval.machine_name,
+                workspace.read(cx).visible_notification_keys(cx),
+            )
+        });
+        assert_eq!(tag.0, "vps-agents");
+        assert_eq!(tag.1, vec![key]);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn review_of_a_machine_call_opens_the_approvals_tab_on_it(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        let app_state = harness.app_state.clone();
+        harness.publish_machine_approvals("m1", "vps-agents", &["a"]);
+        assert_eq!(harness.urgency(), NotificationUrgency::Approval);
+
+        harness.click("notifications-bell");
+        harness.click("notification-review-machine-approval-m1-a");
+
+        let workspace = harness.workspace.clone();
+        let (active_icon, request_left) = harness.window.update(|_, cx| {
+            (
+                workspace
+                    .read(cx)
+                    .tab_manager
+                    .read(cx)
+                    .active_tab()
+                    .map(|tab| tab.meta_snapshot(cx).icon),
+                app_state.read(cx).pending_machine_approval_focus.clone(),
+            )
+        });
+        assert_eq!(active_icon, Some(DocumentIcon::McpApprovals));
+        assert_eq!(
+            request_left, None,
+            "the approvals document took the request to select the call"
+        );
+        assert!(!harness.is_open());
+        assert_eq!(harness.urgency(), NotificationUrgency::None);
+        assert_eq!(harness.unread(), 0, "the clicked call is read");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn the_badge_counts_unread_calls_so_opening_one_machine_call_leaves_the_others(
+        cx: &mut TestAppContext,
+    ) {
+        let mut harness = open_workspace(cx);
+        harness.publish_machine_approvals("m1", "vps-agents", &["a", "b"]);
+        assert_eq!(harness.unread(), 2);
+
+        harness.click("notifications-bell");
+        harness.click("notification-review-machine-approval-m1-a");
+
+        assert_eq!(
+            harness.unread(),
+            1,
+            "like a local approval, an opened machine call is read while both still wait"
+        );
+        let workspace = harness.workspace.clone();
+        let waiting = harness.window.update(|_, cx| {
+            workspace
+                .read(cx)
+                .notifications_snapshot(cx)
+                .count(NotificationFilter::Approvals)
+        });
+        assert_eq!(waiting, 2, "both calls are still listed as waiting");
+    }
+
+    #[gpui::test]
+    fn keyboard_enter_reviews_a_machine_call(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        harness.publish_machine_approvals("m1", "vps-agents", &["a"]);
+
+        harness.click("notifications-bell");
+        harness.keys("enter");
+
+        assert!(!harness.is_open());
+        assert_eq!(harness.unread(), 0);
     }
 }

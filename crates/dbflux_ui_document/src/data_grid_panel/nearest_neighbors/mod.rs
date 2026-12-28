@@ -311,8 +311,8 @@ impl DataGridPanel {
             .map(|table_state| {
                 let buffer = table_state.read(cx).edit_buffer();
                 buffer.dirty_row_count()
-                    + buffer.pending_insert_rows().len()
-                    + buffer.pending_delete_rows().len()
+                    + buffer.pending_inserts().len()
+                    + buffer.pending_delete_count()
             })
             .unwrap_or(0)
     }
@@ -595,6 +595,10 @@ impl DataGridPanel {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn run_nearest_neighbors(&mut self, search: NearestNeighborSearch, cx: &mut Context<Self>) {
         let DataSource::Table {
             profile_id,

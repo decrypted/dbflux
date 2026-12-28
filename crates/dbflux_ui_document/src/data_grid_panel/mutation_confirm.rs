@@ -9,6 +9,7 @@ use dbflux_core::{
     Connection, FilterNode, QueryRequest, Value, VisualMutationSpec, inline_params,
     render_filter_node_sql,
 };
+use dbflux_ui_base::environment_gate::EnvironmentGate;
 use dbflux_ui_base::user_error::UserFacingError;
 
 /// Controls which mutation confirmation modal opens, and carries its request payload.
@@ -21,6 +22,27 @@ pub(crate) enum PendingMutationModal {
     Light(MutationConfirmRequest),
     /// Hard confirmation (E-2/E-3/E-4/E-6): danger variant with TypeToConfirm + opt-in.
     Hard(MutationConfirmHardRequest),
+}
+
+impl PendingMutationModal {
+    /// The same confirmation asking for the connection name instead: the hard
+    /// dialog, whose Run button stays disabled until the field matches.
+    fn requiring_typed_name(self, connection_name: &str) -> Self {
+        match self {
+            Self::Light(request) => Self::Hard(MutationConfirmHardRequest {
+                summary: request.summary,
+                type_to_confirm: connection_name.to_string(),
+                sql_preview: request.sql_preview,
+                sample_rows: request.sample_rows,
+                sample_columns: request.sample_columns,
+                require_opt_in: false,
+            }),
+            Self::Hard(mut request) => {
+                request.type_to_confirm = connection_name.to_string();
+                Self::Hard(request)
+            }
+        }
+    }
 }
 
 /// A confirmed visual mutation, resolved and ready to run: everything the
@@ -39,6 +61,21 @@ struct MutationStart {
     work_profile_id: uuid::Uuid,
 }
 
+/// What the environment safety rules judge a visual mutation to be.
+fn environment_classification(
+    kind: &dbflux_core::MutationKind,
+) -> dbflux_core::ExecutionClassification {
+    match kind {
+        dbflux_core::MutationKind::Delete => dbflux_core::ExecutionClassification::Destructive,
+        dbflux_core::MutationKind::Update { .. } => dbflux_core::ExecutionClassification::Write,
+    }
+}
+
+/// Identity of one visual mutation, which a typed confirmation covers.
+fn mutation_subject(spec: &VisualMutationSpec) -> String {
+    serde_json::to_string(spec).unwrap_or_default()
+}
+
 /// Fetches up to 5 sample rows for the mutation confirmation preview.
 ///
 /// Builds the SELECT using the connection's dialect for correct identifier quoting and
@@ -51,7 +88,7 @@ struct MutationStart {
 pub(crate) fn fetch_sample_rows(
     connection: Arc<dyn Connection>,
     spec: &VisualMutationSpec,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(crate::result_warnings::HandoffWarning),
 ) -> (Vec<String>, Vec<Vec<String>>) {
     let dialect = connection.dialect();
     let qualified_table = dialect.qualified_table(spec.from.schema.as_deref(), &spec.from.name);
@@ -89,7 +126,7 @@ pub(crate) fn fetch_sample_rows(
 
 fn sample_rows_from_result(
     result: &mut dbflux_core::QueryResult,
-    report: impl FnMut(UserFacingError),
+    report: impl FnMut(crate::result_warnings::HandoffWarning),
 ) -> (Vec<String>, Vec<Vec<String>>) {
     crate::result_warnings::handoff_mutation_preview_result(result, report);
 
@@ -235,12 +272,78 @@ pub(crate) fn format_value(value: &Value) -> String {
 }
 
 impl DataGridPanel {
+    /// The approval payload of a visual mutation: the spec plus the target it
+    /// runs on, so an approval for one database does not authorize the same
+    /// mutation on another. Every queue and consume site builds it from
+    /// here, so their payloads stay identical.
+    fn mutation_approval_payload(&self, spec: &VisualMutationSpec) -> serde_json::Value {
+        serde_json::json!({
+            "spec": serde_json::to_value(spec).unwrap_or_default(),
+            "context": self.source.approval_context(),
+        })
+    }
+
+    /// The environment tag and rule line of the typed confirmation about to
+    /// open, or `None` when the dialog is not the environment rule's.
+    pub(super) fn typed_confirmation_environment(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<dbflux_components::modals::MutationConfirmEnvironment> {
+        let pending = self.pending_mutation_exec.as_ref()?;
+        pending.typed_connection_name.as_ref()?;
+
+        let notice = dbflux_ui_base::environment_gate::environment_notice(
+            self.app_state.read(cx),
+            pending.profile_id,
+        )?;
+
+        Some(dbflux_components::modals::MutationConfirmEnvironment {
+            definition: notice.definition,
+            rule_line: notice.rule_line,
+        })
+    }
+
+    /// Applies the connection's environment safety rule to `spec` and returns
+    /// whether it may go on. A refused or queued mutation has already been
+    /// reported to the user.
+    fn environment_rule_allows_mutation(
+        &self,
+        profile_id: Uuid,
+        spec: &VisualMutationSpec,
+        warn: bool,
+        stage: dbflux_ui_base::environment_gate::ApprovalStage,
+        confirmation: Option<&dbflux_ui_base::environment_gate::TypedConfirmation>,
+        cx: &mut Context<Self>,
+    ) -> dbflux_ui_base::environment_gate::EnvironmentGate {
+        let payload = self.mutation_approval_payload(spec);
+        let subject = mutation_subject(spec);
+
+        dbflux_ui_base::environment_gate::enforce_environment_rule(
+            &self.app_state,
+            dbflux_ui_base::environment_gate::EnvironmentGateRequest {
+                profile_id,
+                classification: environment_classification(&spec.kind),
+                tool_id: "mutation.run",
+                payload,
+                subject: &subject,
+                confirmation,
+            },
+            warn,
+            stage,
+            cx,
+        )
+    }
+
     /// Handles `BuilderEvent::MutationRunRequested`.
     ///
     /// 1. Reads `mutation_policy` from `ConnectedProfile`. `ReadOnly` → error toast; returns.
     /// 2. Generates the SQL preview via the driver's `QueryGenerator`.
     /// 3. Fetches sample rows from the connection (2s deadline, synchronous on background thread).
     /// 4. Builds `PendingMutationModal` and stores it; the render cycle will open the modal.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn on_mutation_run_requested(
         &mut self,
         spec: dbflux_core::VisualMutationSpec,
@@ -282,6 +385,46 @@ impl DataGridPanel {
                 );
                 return;
             }
+            MutationPolicy::ApprovalRequired | MutationPolicy::Allowed => {}
+        }
+
+        // After the profile's read-only refusal, so a read-only profile never
+        // queues an approval it could not use, and before the approval branch
+        // below so a refusing rule does not queue either.
+        let mut typed_connection_name = None;
+        match self.environment_rule_allows_mutation(
+            profile_id,
+            &spec,
+            true,
+            dbflux_ui_base::environment_gate::ApprovalStage::Peek,
+            None,
+            cx,
+        ) {
+            EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => {}
+            EnvironmentGate::Stop => return,
+            EnvironmentGate::NeedsTypedConfirmation => {
+                let name = dbflux_ui_base::environment_gate::connection_name(
+                    self.app_state.read(cx),
+                    profile_id,
+                )
+                .filter(|name| !name.is_empty());
+                match name {
+                    Some(name) => typed_connection_name = Some(name),
+                    None => {
+                        dbflux_ui_base::environment_gate::report_unconfirmed(
+                            &self.app_state,
+                            profile_id,
+                            Some(environment_classification(&spec.kind)),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        match policy {
+            MutationPolicy::ReadOnly | MutationPolicy::Allowed => {}
             MutationPolicy::ApprovalRequired => {
                 #[cfg(feature = "mcp")]
                 {
@@ -291,7 +434,7 @@ impl DataGridPanel {
                         MutationKind::Delete => ExecutionClassification::Destructive,
                         MutationKind::Update { .. } => ExecutionClassification::Write,
                     };
-                    let spec_json = serde_json::to_value(&spec).unwrap_or_default();
+                    let spec_json = self.mutation_approval_payload(&spec);
                     let connection_id = profile_id.to_string();
                     let enqueue_result = self.app_state.update(cx, |app, _| {
                         app.request_mcp_execution(
@@ -336,7 +479,6 @@ impl DataGridPanel {
                     return;
                 }
             }
-            MutationPolicy::Allowed => {}
         }
 
         #[cfg(feature = "telemetry")]
@@ -367,7 +509,7 @@ impl DataGridPanel {
             crate::data_grid_panel::mutation_confirm::fetch_sample_rows(
                 connection,
                 &spec,
-                |warning| dbflux_ui_base::user_error::report_error(warning, cx),
+                |warning| warning.report(cx),
             );
 
         let sample_rows_opt = if sample_rows.is_empty() {
@@ -389,6 +531,10 @@ impl DataGridPanel {
             sample_rows_opt,
             &pk_col_refs,
         );
+        let modal = match &typed_connection_name {
+            Some(name) => modal.requiring_typed_name(name),
+            None => modal,
+        };
 
         self.pending_mutation_exec = Some(PendingMutationExec {
             #[cfg(feature = "telemetry")]
@@ -397,6 +543,7 @@ impl DataGridPanel {
             opts,
             profile_id,
             intent: MutationIntent::Direct,
+            typed_connection_name,
         });
         self.pending.mutation_modal = Some(modal);
         cx.notify();
@@ -408,6 +555,10 @@ impl DataGridPanel {
     /// On `Confirmed`: takes `pending_mutation_exec`, dispatches `MutationExecutor`
     /// to a background thread, and emits audit events via `EventSink`.
     /// On `Cancelled`: clears `pending_mutation_exec` with no side effects.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_mutation_confirm_outcome(
         &mut self,
         outcome: MutationConfirmOutcome,
@@ -466,12 +617,77 @@ impl DataGridPanel {
             } else {
                 Arc::clone(&connected.connection)
             };
-            let event_sink: Option<Arc<dyn dbflux_core::EventSink>> =
-                Some(Arc::new(state.audit_service().clone()) as Arc<dyn dbflux_core::EventSink>);
+            let environment = state.environment_audit(
+                pending.profile_id,
+                Some(environment_classification(&pending.spec.kind)),
+            );
+            let environment_sink: Arc<dyn dbflux_core::EventSink> =
+                Arc::new(dbflux_core::EnvironmentTaggedSink::new(
+                    Arc::new(state.audit_service().clone()),
+                    environment,
+                ));
+            let event_sink: Option<Arc<dyn dbflux_core::EventSink>> = Some(Arc::new(
+                crate::data_grid_panel::mutation_executor::ConnectionTaggedSink::new(
+                    environment_sink,
+                    pending.profile_id.to_string(),
+                    connected.profile.driver_id(),
+                ),
+            ));
             let policy = connected.mutation_policy;
 
             (connection, event_sink, policy)
         };
+
+        // The confirmation may have been open while the rule changed. The
+        // token is made from the text the hard dialog captured when it
+        // confirmed, and covers this mutation alone, so a run that never went
+        // through the typed dialog does not pass.
+        let captured = self
+            .mutation_confirm
+            .mutation_confirm_hard
+            .update(cx, |modal, _| modal.take_confirmed_entry());
+        let confirmation = pending
+            .typed_connection_name
+            .as_deref()
+            .zip(captured.as_ref())
+            .and_then(|(name, captured)| {
+                dbflux_ui_base::environment_gate::TypedConfirmation::from_dialog(
+                    name,
+                    captured,
+                    mutation_subject(&pending.spec),
+                )
+            });
+        // A chunked run is guarded by a key check that can still refuse it,
+        // so its approval is only peeked at here and consumed once the guard
+        // has passed, inside the closure below.
+        let is_chunked = matches!(
+            pending.opts.mode,
+            crate::data_grid_panel::mutation_executor::ExecutionMode::ChunkedTransaction
+        );
+        match self.environment_rule_allows_mutation(
+            pending.profile_id,
+            &pending.spec,
+            false,
+            if is_chunked {
+                dbflux_ui_base::environment_gate::ApprovalStage::Peek
+            } else {
+                dbflux_ui_base::environment_gate::ApprovalStage::Request
+            },
+            confirmation.as_ref(),
+            cx,
+        ) {
+            EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => {}
+            EnvironmentGate::Stop => return,
+            EnvironmentGate::NeedsTypedConfirmation => {
+                dbflux_ui_base::environment_gate::report_unconfirmed(
+                    &self.app_state,
+                    pending.profile_id,
+                    Some(environment_classification(&pending.spec.kind)),
+                    cx,
+                );
+                return;
+            }
+        }
 
         #[cfg(feature = "mcp")]
         if matches!(policy, dbflux_core::MutationPolicy::ApprovalRequired) {
@@ -481,7 +697,7 @@ impl DataGridPanel {
                 MutationKind::Delete => ExecutionClassification::Destructive,
                 MutationKind::Update { .. } => ExecutionClassification::Write,
             };
-            let spec_json = serde_json::to_value(&pending.spec).unwrap_or_default();
+            let spec_json = self.mutation_approval_payload(&pending.spec);
             let connection_id = pending.profile_id.to_string();
             let enqueue_result = self.app_state.update(cx, |app, _| {
                 app.request_mcp_execution(
@@ -525,11 +741,8 @@ impl DataGridPanel {
         let spec = pending.spec;
         let mut opts = pending.opts;
         let intent = pending.intent;
-
-        let is_chunked = matches!(
-            opts.mode,
-            crate::data_grid_panel::mutation_executor::ExecutionMode::ChunkedTransaction
-        );
+        let guard_profile_id = pending.profile_id;
+        let guard_confirmation = confirmation.clone();
 
         let table_name = spec.from.name.clone();
 
@@ -665,6 +878,30 @@ impl DataGridPanel {
                         panel.report_guard_failure(&reason, on_stop, cx);
                         return;
                     }
+                    // The guard passed, so the approval is consumed only now:
+                    // a guard that refuses the run leaves it for the next
+                    // attempt. The rule is read again too, so a rule that
+                    // arrived while the check ran still refuses the run.
+                    match panel.environment_rule_allows_mutation(
+                        guard_profile_id,
+                        &start.spec,
+                        false,
+                        dbflux_ui_base::environment_gate::ApprovalStage::Request,
+                        guard_confirmation.as_ref(),
+                        cx,
+                    ) {
+                        EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => {}
+                        EnvironmentGate::Stop => return,
+                        EnvironmentGate::NeedsTypedConfirmation => {
+                            dbflux_ui_base::environment_gate::report_unconfirmed(
+                                &panel.app_state,
+                                guard_profile_id,
+                                Some(environment_classification(&start.spec.kind)),
+                                cx,
+                            );
+                            return;
+                        }
+                    }
                     panel.start_mutation_run(start, cx);
                 },
                 cx,
@@ -760,7 +997,7 @@ impl DataGridPanel {
                     async move {
                         let execute = move || {
                             let executor = MutationExecutor::new(spec, opts, deps);
-                            match mode {
+                            let outcome = match mode {
                                 crate::labels::VisualMutationTaskMode::Chunked => {
                                     let pk_refs: Vec<&str> =
                                         pk_columns.iter().map(String::as_str).collect();
@@ -772,7 +1009,8 @@ impl DataGridPanel {
                                 crate::labels::VisualMutationTaskMode::SingleTransaction => {
                                     executor.run_single_tx(&cancel_handle)
                                 }
-                            }
+                            };
+                            (outcome, executor.take_noticed())
                         };
                         #[cfg(all(test, feature = "telemetry"))]
                         return super::tests::run_builder_fixture_worker(execute).await;
@@ -783,11 +1021,21 @@ impl DataGridPanel {
                 )
             });
             // Cancelled while it waited for a query slot: nothing was sent.
-            let result = run_mutation.await.unwrap_or(Ok(
-                crate::data_grid_panel::mutation_executor::MutationOutcome::Cancelled {
-                    rows_affected: 0,
-                },
-            ));
+            let result = run_mutation.await.unwrap_or_else(|_refusal| {
+                (
+                    Ok(
+                        crate::data_grid_panel::mutation_executor::MutationOutcome::Cancelled {
+                            rows_affected: 0,
+                        },
+                    ),
+                    Vec::new(),
+                )
+            });
+
+            let (result, mut noticed) = result;
+            crate::result_warnings::handoff_mutation_statement_results(&mut noticed, |warning| {
+                warning.report_async(cx)
+            });
 
             #[cfg(feature = "telemetry")]
             let run = {
@@ -1002,7 +1250,7 @@ mod tests {
         result.set_unsupported_types(["bit".to_string(), "bit".to_string()]);
 
         let mut summaries = Vec::new();
-        let _ = sample_rows_from_result(&mut result, |warning| summaries.push(warning.summary));
+        let _ = sample_rows_from_result(&mut result, |warning| summaries.push(warning.label()));
 
         assert_eq!(
             summaries,

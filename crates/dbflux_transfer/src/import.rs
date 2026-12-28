@@ -855,8 +855,8 @@ mod tests {
     }
 
     /// A shared bundle's manifest names its data files; one pointing out of
-    /// the bundle (an absolute path, `..`, or a link) must fail that table
-    /// without reading the file or writing a row.
+    /// the bundle (an absolute path, `..`, or a link) must be refused without
+    /// reading the file or writing a row.
     #[test]
     fn manifest_files_outside_the_bundle_are_refused() {
         let outside = temp_dir("outside_bundle");
@@ -894,14 +894,17 @@ mod tests {
                 &default_options("main"),
                 &CancelToken::new(),
                 |_, _, _| {},
-            )
-            .unwrap();
-
-            assert!(
-                matches!(outcome.tables[0].status, TableTransferStatus::Failed { .. }),
-                "{file}: {:?}",
-                outcome.tables[0].status
             );
+
+            // Names that leave the folder refuse the whole manifest; a link
+            // fails only its own table.
+            if let Ok(outcome) = outcome {
+                assert!(
+                    matches!(outcome.tables[0].status, TableTransferStatus::Failed { .. }),
+                    "{file}: {:?}",
+                    outcome.tables[0].status
+                );
+            }
             assert!(
                 fake.executed_sql.lock().unwrap().is_empty(),
                 "{file}: rows from outside the bundle reached the database"
@@ -955,6 +958,10 @@ mod tests {
     /// must both be preserved in the returned outcome — not discarded by a
     /// bare `Err` that only carries the last error.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn a_mid_run_table_failure_itemizes_completed_failed_and_not_started_tables() {
         let dir = temp_dir("partial_failure");
         std::fs::write(dir.join("t1.csv"), "id\n1\n2\n").unwrap();

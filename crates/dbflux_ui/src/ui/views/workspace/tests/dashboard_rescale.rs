@@ -5,8 +5,7 @@ use crate::ui::document::DocumentKey;
 use crate::ui::views::workspace::Workspace;
 use dbflux_components::SavedChartRefreshPolicy;
 use dbflux_core::{ConnectionProfile, DbConfig};
-use dbflux_storage::repositories::viz_dashboard_panels::DashboardPanelsRepository;
-use dbflux_storage::repositories::viz_dashboards::DashboardsRepository;
+use dbflux_storage::test_support;
 use dbflux_ui_base::{AppStateEntity, DashboardManager, DashboardPanelDraft, DraftGridLayout};
 use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext};
 use std::sync::Arc;
@@ -50,6 +49,13 @@ fn stored_dashboard(
             },
         );
         let profile_id = profile.id;
+        // The profile's own write lands later, and the dashboard's key needs its row now.
+        dbflux_storage::test_support::insert_connection_profile(
+            state.storage_runtime(),
+            &profile_id.to_string(),
+            "test",
+        )
+        .expect("the dashboard's profile");
         state.add_profile_in_folder(profile, None);
 
         let id = state
@@ -67,29 +73,25 @@ fn stored_dashboard(
             .append_panels(id, drafts)
             .expect("panels stored");
 
-        let conn = state
-            .storage_runtime()
-            .viz_connection()
-            .expect("viz connection");
-        conn.lock()
-            .expect("connection")
-            .execute_batch(&format!(
-                "UPDATE viz_dashboards SET grid_columns = {grid_columns} WHERE id = '{id}'"
-            ))
-            .expect("older grid stored");
+        test_support::execute(
+            state.storage_runtime(),
+            "UPDATE viz_dashboards SET grid_columns = ?1 WHERE id = ?2",
+            &[i64::from(grid_columns).into(), id.to_string().into()],
+        )
+        .expect("older grid stored");
         state.dashboards = read_storage(state);
         id
     })
 }
 
 fn read_storage(state: &AppStateEntity) -> DashboardManager {
-    let conn = state
+    let repositories = state
         .storage_runtime()
-        .viz_connection()
-        .expect("viz connection");
+        .shared_repositories()
+        .expect("shared repositories");
     DashboardManager::new(
-        Arc::new(DashboardsRepository::new(Arc::clone(&conn))),
-        Arc::new(DashboardPanelsRepository::new(conn)),
+        Arc::new(repositories.dashboards),
+        Arc::new(repositories.dashboard_panels),
     )
 }
 
@@ -217,17 +219,12 @@ fn an_older_dashboard_that_cannot_be_written_draws_the_same_and_stores_nothing(
     let dashboard_id = stored_dashboard(&app_state, 2, &rows, window);
 
     app_state.update(window, |state, _| {
-        let conn = state
-            .storage_runtime()
-            .viz_connection()
-            .expect("viz connection");
-        conn.lock()
-            .expect("connection")
-            .execute_batch(
-                "CREATE TRIGGER refuse_grid BEFORE UPDATE OF grid_columns ON viz_dashboards
-                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-            )
-            .expect("trigger");
+        test_support::execute_batch(
+            state.storage_runtime(),
+            "CREATE TRIGGER refuse_grid BEFORE UPDATE OF grid_columns ON viz_dashboards
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("trigger");
     });
 
     open(&workspace, dashboard_id, window);
@@ -288,17 +285,12 @@ fn a_failed_move_does_not_add_panels_when_the_app_state_changes(cx: &mut TestApp
             .replace_panels(dashboard_id, rows)
             .expect("rows stored");
 
-        let conn = state
-            .storage_runtime()
-            .viz_connection()
-            .expect("viz connection");
-        conn.lock()
-            .expect("connection")
-            .execute_batch(
-                "CREATE TRIGGER refuse_grid BEFORE UPDATE OF grid_columns ON viz_dashboards
-                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-            )
-            .expect("trigger");
+        test_support::execute_batch(
+            state.storage_runtime(),
+            "CREATE TRIGGER refuse_grid BEFORE UPDATE OF grid_columns ON viz_dashboards
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("trigger");
     });
 
     open(&workspace, dashboard_id, window);

@@ -117,7 +117,7 @@ fn minus_marks_every_selected_row_for_delete(cx: &mut TestAppContext) {
     window.update(|_, cx| {
         table_state.update(cx, |state, cx| {
             state.select_cell(CellCoord::new(0, 1), cx);
-            state.click_cell(CellCoord::new(2, 0), gpui::Modifiers::secondary_key(), cx);
+            state.click_cell(CellCoord::new(2, 0), gpui::Modifiers::secondary_key(cx), cx);
         });
     });
     window.run_until_parked();

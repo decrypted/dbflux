@@ -4,7 +4,6 @@ pub mod confirm;
 pub mod delete_connection;
 pub mod document_preview;
 pub mod drop_table;
-pub mod host_key_confirm;
 pub mod import_dashboard;
 pub mod json_report_preview;
 pub mod modal;
@@ -31,19 +30,18 @@ pub use document_preview::{
     DOC_INDEX_NEW, DocumentPreviewClosedEvent, DocumentPreviewModal, DocumentPreviewSaveEvent,
 };
 pub use drop_table::{DropTableOutcome, DropTableRequest, ModalDropTable};
-pub use host_key_confirm::{HostKeyConfirmOutcome, HostKeyConfirmRequest, ModalHostKeyConfirm};
 pub use import_dashboard::{
     ImportDashboardCancelled, ImportDashboardConfirmed, ModalImportDashboard,
 };
 pub use json_report_preview::{JsonReportPreviewRequest, ModalJsonReportPreview};
 pub use modal::{MODAL_KEY_CONTEXT, Modal, ModalFocus, ModalVariant, ResizeEdge};
 pub use mutation_confirm::{
-    ModalMutationConfirm, ModalMutationConfirmHard, MutationConfirmHardRequest,
-    MutationConfirmOutcome, MutationConfirmRequest,
+    ModalMutationConfirm, ModalMutationConfirmHard, MutationConfirmEnvironment,
+    MutationConfirmHardRequest, MutationConfirmOutcome, MutationConfirmRequest, TypedEntry,
 };
 pub use parts::{
-    inline_code, modal_code, modal_field, modal_form_row, modal_frame, modal_hint, modal_lead,
-    modal_value_field,
+    inline_code, modal_code, modal_emphasised, modal_field, modal_form_row, modal_frame,
+    modal_hint, modal_lead, modal_value_field, modal_warning_edge,
 };
 pub use schema_drift::{ModalSchemaDrift, SchemaDriftDismissed, SchemaDriftRefresh};
 pub use tunnel_auth::{

@@ -61,15 +61,13 @@ fn seed(
                 ));
             }
 
-            state
-                .storage_runtime()
-                .dbflux_db()
-                .execute_batch(
-                    "INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
+            dbflux_storage::test_support::execute_batch(
+                state.storage_runtime(),
+                "INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
                      VALUES ('user', 'query', 'allow', 1700000000000),
                             ('user', 'query', 'allow', 1760000000000);",
-                )
-                .expect("seed audit");
+            )
+            .expect("seed audit");
         });
         section.update(cx, |section, cx| {
             section.refresh_stats(cx);

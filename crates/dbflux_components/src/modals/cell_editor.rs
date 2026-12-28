@@ -832,6 +832,10 @@ fn vim_wrapper(element: Div, input: EntityId, cx: &mut Context<CellEditorModal>)
 }
 
 impl Render for CellEditorModal {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();
@@ -1634,6 +1638,9 @@ mod structured_text_tests {
     fn bind_keys(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
+            // No entrance animation, so the card sits in its final place on
+            // the first frame and clicks and drags land where they aim.
+            cx.set_reduce_motion(true);
             let context = Some(ContextId::CellEditorModal.as_gpui_context());
             cx.bind_keys([
                 gpui::KeyBinding::new("escape", actions::Cancel, context),
@@ -2128,6 +2135,9 @@ mod layout_tests {
     fn bind_keys(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
+            // No entrance animation, so the card sits in its final place on
+            // the first frame and clicks and drags land where they aim.
+            cx.set_reduce_motion(true);
             let context = Some(ContextId::CellEditorModal.as_gpui_context());
             cx.bind_keys([
                 gpui::KeyBinding::new("escape", actions::Cancel, context),

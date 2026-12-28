@@ -20,7 +20,8 @@
 ```mermaid
 flowchart TB
     subgraph Shell["二进制外壳"]
-        bin["dbflux<br/>（main、CLI、单实例 IPC、<br/>mcp 子命令）"]
+        bin["dbflux<br/>（main、GUI 启动）"]
+        cli["dbflux_cli<br/>（clap 解析器、mcp 子命令、<br/>单实例 IPC 客户端）"]
     end
 
     subgraph UI["呈现层 —— 6 个 UI crate"]
@@ -53,6 +54,7 @@ flowchart TB
         policy["ExecutionClassification、<br/>模式变更分类"]
     end
 
+    bin --> cli --> app
     bin --> uithin --> app --> core
     drv --> core
     sup --> core
@@ -113,7 +115,7 @@ flowchart TB
 
 - 语言：Rust 2024 edition（crates/dbflux/Cargo.toml）。
 - 界面：`gpui`、`gpui-component`（Cargo.toml）。
-- 数据库：`tokio-postgres`（PostgreSQL）、`rusqlite`（SQLite）、`mysql`（MySQL/MariaDB）、`mongodb`（MongoDB）、`redis`（Redis）、`aws-sdk-dynamodb`（DynamoDB），以及基于 `reqwest` 的 HTTP（ClickHouse）（Cargo.toml）。
+- 数据库：`tokio-postgres`（PostgreSQL）、`rusqlite`（SQLite）、`mysql`（MySQL/MariaDB）、`mongodb`（MongoDB）、`redis`（Redis）、`aws-sdk-dynamodb`（DynamoDB），以及基于共享 `dbflux_egress_http` 客户端的 HTTP（ClickHouse、Trino、Presto、InfluxDB）（Cargo.toml）。
 - AWS 认证/集成：`aws-config`、`aws-sdk-sso`、`aws-sdk-ssooidc`、`aws-sdk-sts`、`aws-sdk-secretsmanager`、`aws-sdk-ssm`（`dbflux_aws`）。
 - IPC/RPC：`interprocess` 本地 Socket + `postcard` 消息分帧（`dbflux_ipc`、`dbflux_driver_ipc`、`dbflux_driver_host`）。
 - SSH：经由 `dbflux_ssh` 使用 `ssh2`（crates/dbflux_ssh/src/lib.rs）。
@@ -128,7 +130,14 @@ crates/
   dbflux/                   # 二进制外壳：main 入口、CLI、单实例 IPC
     src/
       main.rs               # 应用入口、日志、窗口引导、IPC socket
-      cli.rs                # CLI 参数解析、单实例 IPC 客户端
+  dbflux_cli/               # CLI（clap）：参数解析、无窗口命令、单实例 IPC 客户端
+    src/lib.rs              # `Cli` 解析器，分派到 GUI 或命令
+    src/commands/           # 子命令（`mcp`、`mcp approvals`），受 `mcp` feature 控制
+    src/launcher/           # 聚焦正在运行的实例或在其中打开脚本，启动 GUI
+  dbflux_server/            # 无 GPUI 的 `dbflux-server` 二进制：不依赖 UI crate 的无窗口命令
+  dbflux_agent/             # `dbflux-agent`：智能体 SSH 密钥执行的强制命令，仅用 tokio 把 stdio 转发到守护进程的智能体套接字
+  dbflux_driver_remote/     # 通过操作员协议在已链接机器上运行的 Connection：惰性架构、分页结果、输入确认（传输是一个 trait，由 `dbflux_app::machine_links` 实现）
+  dbflux_machine_link/      # 已链接机器的桌面端，无 GPUI：机器记录、加固的 `ssh` 桥、带钥匙串副本的固定密钥存储、指纹登记和一条受监督的操作员连接
   dbflux_components/        # 与领域无关的叶子 crate：主题、设计令牌、图标、基础组件、复合组件、
     src/                    # 控件、排版、数据表格、文档树、树形导航、
       theme.rs              # 主题定义
@@ -364,8 +373,8 @@ crates/
       proxy.rs               # 供 CreateTunnelFn 使用的 create_proxy_tunnel 回调
       config_loader.rs       # 基于 SQLite 的配置持久化
       rpc_services/          # 用于运行时引导的 RPC 服务发现/适配接缝（external_audit 等）
-      history_manager_sqlite.rs # 基于 SQLite 的查询历史
-      mcp_command.rs         # MCP 子命令集成与参数解析
+      history_manager_sqlite/   # 基于 SQLite 的查询历史
+      mcp_command.rs         # 运行 MCP 服务器与 `mcp approvals`（参数由 dbflux_cli 解析）
       keymap/                # 键盘系统（纯领域类型）
         mod.rs               # 从 dbflux_core::keymap_types 重新导出 Command/ContextId
         focus.rs             # FocusTarget 枚举（纯领域）
@@ -473,6 +482,16 @@ crates/
     src/connection.rs       # 查询执行与系统目录发现
     src/types.rs            # ClickHouse 类型解析与值解码
     src/dialect.rs          # SQL 生成方言
+  dbflux_driver_trino/      # 基于 REST 客户端协议的 Trino 协调器驱动程序
+    src/driver.rs           # 元数据、连接表单、URL 与密码校验、连接
+    src/connection.rs       # 查询执行、只读门控、取消与结果映射
+    src/introspection.rs    # 基于 information_schema 的目录、Schema、表与列发现
+    src/protocol/           # 语句 POST、nextUri 轮询、重试、会话头与取消
+    src/types.rs            # Trino 类型解析与值解码
+    src/dialect.rs          # SQL 生成方言
+  dbflux_driver_presto/     # 基于 Trino 驱动程序客户端的 Presto 协调器驱动程序
+    src/driver/mod.rs        # 元数据、连接表单与 Presto 产品定义
+    src/error_formatter.rs  # Presto 错误信息
   dbflux_driver_turso/      # 基于 Hrana HTTP 的 TursoDB / libSQL 远程驱动程序
     src/driver.rs           # 元数据、连接表单、URL 校验与连接
     src/connection.rs       # Tokio 桥接、批量执行、Schema 发现、CRUD 与错误映射
@@ -504,6 +523,9 @@ crates/
     src/lib.rs              # Tunnel、TunnelConnector、ForwardingConnection<R>
   dbflux_proxy/             # SOCKS5/HTTP CONNECT 代理隧道
     src/lib.rs              # ProxyTunnelConfig、SOCKS5/HTTP 握手、隧道循环
+  dbflux_egress_http/       # 基于所提供流的已验证 TLS hyper 连接器，以及 HTTP 驱动共享的阻塞式 HTTP 客户端（无 GPUI）
+    src/connector.rs        # ProvidedStreamConnector：经 StreamDialer 拨号，以真实主机作为 SNI 运行 rustls
+    src/tls.rs              # TlsSettings（Web PKI 根 + 可选证书颁发机构）、install_process_authorities
   dbflux_ssh/               # SSH 隧道支持
   dbflux_byte_source/       # 供文件读取器使用的随机访问字节源（内存、本地文件）
   dbflux_parquet/           # 基于字节源读取 Parquet 页脚与页索引（不依赖 GPUI）
@@ -567,6 +589,7 @@ crates/
     src/layout.rs           # 表格尺寸计算 + LeftRight、Snowflake、Compact，由 dbflux_diagram 负责摆放
     src/dbml.rs             # DBML 导出（3 种范围：FocalTable、Subgraph、FullSchema）
     src/sql.rs              # SQL DDL 导出：CREATE TABLE + ALTER TABLE ADD CONSTRAINT（同样 3 种范围）
+  dbflux_sync_protocol/      # 实验性同步功能的线路契约（消息、规范编码、测试向量）；应用程序暂未使用
   dbflux_test_support/       # 用于集成测试的 Docker 容器与固件（Fixture）
     src/containers.rs       # Docker 容器生命周期（Postgres、MySQL、MongoDB、Redis、DynamoDB Local）
     src/fixtures.rs         # 固件辅助函数
@@ -579,7 +602,7 @@ crates/
 
 - 应用入口：`crates/dbflux/src/main.rs` 负责初始化日志、主题与主 GPUI 窗口。
 - 全局应用状态：`crates/dbflux_app/src/app_state.rs`（普通结构体，不依赖 GPUI）持有驱动程序、配置、活动连接、历史记录、任务管理器与密钥存储访问入口。
-- CLI 与单实例：`crates/dbflux/src/cli.rs` 负责解析参数；`crates/dbflux_ui/src/ipc_server.rs` 运行应用控制 IPC 服务器，处理 `Focus` 与 `OpenScript` 命令。
+- CLI 与单实例：`crates/dbflux_cli/` 负责解析参数；`crates/dbflux_ui/src/ipc_server.rs` 运行应用控制 IPC 服务器，处理 `Focus` 与 `OpenScript` 命令。
 - 资源：`crates/dbflux_ui/src/assets.rs` 实现 GPUI 的 `AssetSource`，用于提供内嵌的 SVG 图标。
 - 工作区界面外壳：`crates/dbflux_ui/src/ui/views/workspace/` 串联各面板（侧边栏/dock、文档区、底部 dock）、命令面板与焦点路由，分散在 `mod.rs`、`actions.rs`、`dispatch.rs` 与 `render.rs` 中。该模块留在 `dbflux_ui`。
 
@@ -702,7 +725,7 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - 侧边栏：`crates/dbflux_ui_sidebar/src/` 显示两个标签页 —— 连接（带文件夹组织、拖放、多选的 Schema 树）与脚本（用于已保存查询文件、脚本 Hook 及其他用户文件的文件/文件夹管理）。用 `q` 或 `e` 键切换标签页。按数据库类别显示表/集合、列、索引，并采用延迟加载。通过 `crates/dbflux_ui/src/ui/views/sidebar/mod.rs` 处的垫片重新导出。
 - 由驱动程序拥有的、位于集合/容器之下的子资源，通过通用的 `CollectionChildInfo` 元数据发布。侧边栏不得根据名称、字段类型或驱动程序 ID 去推断驱动程序特有的子项。
 - 例程（函数、存储过程、聚合函数、窗口函数）会在驱动程序设置了 `ROUTINES` 能力并填充 `schema_routines` 接缝时，显示为一个按 Schema 划分的「例程」文件夹。界面通用地渲染该文件夹，不会为任何驱动程序做特殊处理。
-- 侧边栏 dock：`crates/dbflux_ui/src/ui/dock/sidebar_dock.rs` 仍可通过 ToggleSidebar（Ctrl+B）折叠和调整大小，同时将临时展开与明确的折叠选择分开管理。
+- 侧边栏 dock：`crates/dbflux_ui/src/ui/dock/sidebar_dock/mod.rs` 仍可通过 ToggleSidebar（Ctrl+B）折叠和调整大小，同时将临时展开与明确的折叠选择分开管理。
 - 连接树只遍历一个投影：`SchemaSnapshot::database_layout`（`crates/dbflux_core/src/schema/listing.rs`）说明每个数据库是把表和视图归入 schema、把对象列在一个 `ObjectFolder`（集合或度量）中，还是一个 keyspace。侧边栏（`tree_builder/object_folder.rs`）根据该描述构建每个数据库的内容，其上下文菜单读取对象的 facet 和同一布局。驱动程序在连接根部显示的对象类型（例如 S3 存储桶）不在快照中，而是来自驱动程序的根分区（参见驱动程序系统）。
 - `dbflux_ui_base::object_tree` 提供通用的延迟加载层级结构，每个 `AppStateEntity` 配备一个协调器。core/app 边界按会话及目标槽位限定结果的应用；侧边栏和向导适配器保留兼容的 ID，同时各自管理交互状态。并非所有侧边栏特有类别都已迁移。
 - 连接树：`crates/dbflux_core/src/connection/tree.rs` 把文件夹与连接建模为树结构；`tree_manager.rs` 负责内存中的管理。
@@ -754,6 +777,7 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - `adaptive_sleep()`：空闲时 50ms，存在连接时 1ms，已传输数据时跳过。
 - `crates/dbflux_proxy/`：经由 `TunnelConnector` 实现 SOCKS5 与 HTTP CONNECT 代理隧道。
 - `crates/dbflux_ssh/`：经由 `TunnelConnector` 实现 SSH 隧道。为保障 libssh2 的安全，所有 SSH 操作都串行到单个线程上。
+- `crates/dbflux_egress_http/`：守护进程的 HTTP 出口。`ProvidedStreamConnector` 是一个 hyper `Service<Uri>`，向 `StreamDialer`（代理或 SSH 跳转，绝不是本地监听端口）索取通往真实 `host:port` 的流，并在其上以该主机作为服务器名运行 rustls，按内置的 Web PKI 根加上守护进程的 `egress_ca_file` 校验；无法跳过校验。`dbflux_aws::egress` 在其上构建 AWS SDK 的 HTTP 客户端（`AwsEgress`），DynamoDB、CloudWatch Logs、S3 与 AWS Secrets 驱动在守护进程模式下使用它。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。 `client` 是 Trino、Presto、InfluxDB 和 ClickHouse 在所有路径上使用的小型阻塞式 HTTP 客户端（该连接器之上的 hyper-util legacy 客户端：查询参数、请求头、basic 与 bearer 认证、字节与 JSON 请求体、超时、gzip、keep-alive、流式响应体、不跟随重定向）：在守护进程中是严格模式（仅 `https://`，经由配置的跳转，不使用环境代理），在桌面端则允许 `http://` 并遵循代理环境变量，以及 macOS 和 Windows 上的系统代理设置（HTTP、SOCKS5 和 `https://` 代理；后者通过 `dbflux_proxy` 的 HTTPS CONNECT 拨号，仅限 Unix）。参见 `docs/HEADLESS_SERVER.md` § HTTP drivers。
 - 每个连接的代理与 SSH 互斥（在 `ConnectProfileParams::execute()` 中强制）。
 - `dbflux_core` 中的 `CreateTunnelFn` 回调避免了循环依赖：由 app crate 提供真实的代理实现。
 
@@ -811,7 +835,7 @@ stateDiagram-v2
 ### IPC/RPC 集成
 
 - `crates/dbflux_ipc/` 定义带版本号的应用控制与驱动程序 RPC 契约、传输分帧、跨平台 Socket 命名，以及 IPC 认证令牌（`auth.rs`）。
-- `crates/dbflux_ui/src/ipc_server.rs`（留在 `dbflux_ui`）运行应用控制 IPC 服务器，实现单实例行为（`Focus`、`OpenScript`）。当启动第二个实例时，`crates/dbflux/src/cli.rs` 充当 IPC 客户端。
+- `crates/dbflux_ui/src/ipc_server.rs`（留在 `dbflux_ui`）运行应用控制 IPC 服务器，实现单实例行为（`Focus`、`OpenScript`）。当启动第二个实例时，`crates/dbflux_cli/` 充当 IPC 客户端。
 - `crates/dbflux_core/src/config/app.rs` 仅处理旧版 config.json 的导入（已弃用）。
 - `crates/dbflux_app/src/app_state.rs` 在启动时探测每个已配置的 RPC 服务（`Hello`），并以内存中的驱动程序键 `rpc:<socket_id>` 注册它。
 - `crates/dbflux_driver_ipc/src/driver.rs` 把 `DbDriver` 实现为 RPC 代理，并且只关闭由 DBFlux 自己启动的受管宿主进程。
@@ -851,6 +875,7 @@ stateDiagram-v2
 - `migrations/`：基于 trait 的迁移系统（`Migration` trait，含 `name()` 与 `run(&Transaction)`）。`MigrationRegistry` 持有全部迁移并按顺序执行，在 `sys_migrations` 中跟踪完成情况。具幂等性 —— 执行前先检查 `sys_migrations`。
 - `repositories/`：所有领域存储库都实现 `Repository` trait（`all()`、`find_by_id()`、`upsert()`、`delete()`）。`AuditRepository` 用 `AuditEventDto` 处理审计事件。
 - `legacy.rs`：在首次启动时把旧版 JSON 文件导入 SQLite（幂等，在 `sys_legacy_imports` 中跟踪）
+- 边界：只有 `dbflux_storage` 访问内部的 `dbflux.db`，且不暴露任何连接类型。其他 crate 使用 `StorageRuntime` 访问器和仓库（测试使用 `dbflux_storage::test_support`）。`python3 scripts/lint.py storage-boundary` 负责检查；读取用户自己 SQLite 文件的代码列在 `scripts/storage_boundary_allowlist.txt` 中。
 
 **旧版 JSON 导入顺序**：先认证/代理/SSH，再是连接配置（外键依赖顺序）。导入来源：
 - `profiles.json` → `cfg_connection_profiles` + 子表
@@ -911,8 +936,16 @@ stateDiagram-v2
   - 使用 ClickHouse 的 HTTP(S) 接口，并对任意 Schema 做动态 JSON 结果解码
   - 发现数据库、表、视图、列与引擎元数据，但不把数据库表示成 schema
   - 支持以读取为主的 SQL 与可视化 SELECT 生成；不暴露结构化变更、DDL、事务、SSH 隧道与通用查询参数
+- **Trino**：`crates/dbflux_driver_trino/` —— 面向 Trino 协调器的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序：
+  - 使用共享 HTTP 客户端（`dbflux_egress_http::client`）走 REST 客户端协议：提交语句，跟随 `nextUri` 直到结果完成，对 429/502/503/504 做有限次重试，并通过对最新 `nextUri` 发送 `DELETE` 来取消
+  - 目录即数据库，Schema 在 `SchemaLoadingStrategy::LazyPerDatabase` 下对表和视图分组，从每个目录的 `information_schema` 发现；`USE` 与 `SET SESSION` 会改变后续请求的会话
+  - 不声明变更、DDL 或事务契约，因为写入取决于各目录背后的连接器；要求只读执行的请求只会发送被归类为读取的语句
+- **Presto**：`crates/dbflux_driver_presto/` —— 面向 Presto 协调器的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序，通过 `Product` 描述符复用 `dbflux_driver_trino` 的协议客户端、连接、元数据发现、类型映射与方言：
+  - 在 `X-Presto-` 请求头下使用同一套 REST 客户端协议，不发送 client-capabilities 头；由于 Presto 0.300 否则会拒绝 `OFFSET` 子句，只对使用它的语句通过会话属性 `offset_clause_enabled` 启用
+  - 把 Presto 以语法错误形式报告的缺失目录、Schema、表或列当作对象不存在处理；array、map 与 row 值以 JSON 文本到达，并按 JSON 显示
+  - 声明与 Trino 相同的以读取为主的契约：不声明变更、DDL 或事务契约，要求只读执行的请求会被拒绝
 - **TursoDB**：`crates/dbflux_driver_turso/` —— 面向 Turso Cloud 与自托管 `sqld` 的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序：
-  - 把异步的 `turso_serverless` SDK 封装在同步的 `Connection` 契约之后，每个配置一个 Tokio 运行时；当调用方已处于 Tokio 上下文时，future 会在作用域线程中驱动
+  - 通过 `src/hrana/` 中自有的阻塞客户端（构建在共享的 `dbflux_egress_http` 客户端之上）以 HTTP 讲 Hrana（`/v3/pipeline`），因此桌面端与无头守护进程使用同一条经过验证的 TLS 路径
   - 在根连接上实现 `ExecutionSessionFactory`：每个隔离会话都是一条新的 Hrana 流，因此编辑器事务、网格 CRUD 与 MCP 操作绝不共享服务端事务状态
   - 复用 SQLite 方言、基于 PRAGMA 的发现与共享 SQL 构建器；不支持查询取消、SSH 隧道或副本
 - **DuckDB**：`crates/dbflux_driver_duckdb/` —— 面向嵌入式 DuckDB 文件、内存数据库与 DuckLake 目录的 `DatabaseCategory::Relational` + `QueryLanguage::Sql` 驱动程序：
@@ -1023,7 +1056,7 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 ## 键盘与焦点架构
 
 - 键位映射引擎：`crates/dbflux_ui_base/src/keymap/` 存放默认层（`defaults.rs`，每个 `ContextId` 一层），并把生效的键位映射（默认值加上 `dbflux_app::keymap` 中的用户覆盖设置）转换为原生 GPUI 键绑定。每个绑定都有一个按键序列和一个使用 GPUI 语言的上下文谓词（`Editor && vim_mode == normal`），因此优先级、按键序列及其超时都由 GPUI 处理。领域命令类型（`Command`、`ContextId`）定义在 `dbflux_core::keymap_types` 中，并通过 `crates/dbflux_app/src/keymap/` 重新导出；该模块还包含覆盖模型、其存储以及设置编辑器背后的录制器。
-- 键上下文：每个窗口的根（工作区、设置窗口、连接管理器）设置拥有键盘的上下文的标识符（由其焦点模型计算），当该上下文继承全局绑定时再加上 `Global`，以及活动文档提供的条目（`vim_mode`、`language`）。这些上下文的绑定分发由根处理的 `RunCommand`。元素设置自己的上下文（`DataTable`、`Input`、`Modal`、`DocumentTree`、模态编辑器、`KeyValueView`）；它们的绑定分发元素自身的 action，并因层级更深而优先。容器添加仅供用户谓词使用的描述性标识符（`SidebarPanel`、`CodeEditor`、`ResultPanel`……）。内置的 GPUI 带有引擎所需的分发改动（`vendor/gpui-pre/VENDOR.md`，keyboard dispatch）。
+- 键上下文：每个窗口的根（工作区、设置窗口、连接管理器）设置拥有键盘的上下文的标识符（由其焦点模型计算），当该上下文继承全局绑定时再加上 `Global`，以及活动文档提供的条目（`vim_mode`、`language`）。这些上下文的绑定分发由根处理的 `RunCommand`。元素设置自己的上下文（`DataTable`、`Input`、`Modal`、`DocumentTree`、模态编辑器、`KeyValueView`）；它们的绑定分发元素自身的 action，并因层级更深而优先。容器添加仅供用户谓词使用的描述性标识符（`SidebarPanel`、`CodeEditor`、`ResultPanel`……）。内置的 GPUI 带有引擎所需的分发改动（`vendor/gpui/VENDOR.md`，keyboard dispatch）。
 - Vim 模式：`crates/dbflux_components/src/vim/` 存放按键状态机（`machine.rs`）和 `VimBinding`，后者是把状态机应用到单个 `EditorState` 的状态和监听器。承载编辑器的视图实现 `VimHost`，按输入实体的 entity id 区分每个编辑器，并通过 `VimBinding::editor` 构建编辑器元素，这样即使元素每一帧都重新应用只读标志，普通模式的锁定仍然有效。宿主绑定到 Vim 也使用的按键上的 action（对话框的 Cancel 或 Execute、`RunCommand`）通过 `VimBinding::capture_action` / `capture_run_command` 捕获，它们会先把最后一个按键交给 Vim。设置通过 `VimSettingGlobal` 传给没有应用状态的 crate，每个工作区都会根据常规设置发布它。
 - 命令分发：`Workspace` 实现 `CommandDispatcher` trait；`views/workspace/dispatch.rs` 中的 `dispatch()` 依据 `focus_target`（Document、Sidebar、BackgroundTasks）路由命令。拥有部分命令的文档会先在自己的根上处理 `RunCommand`，其余的放行。
 - 以文档为中心的设计：FocusTarget 从 Editor/Results/Sidebar/BackgroundTasks 简化为 Document/Sidebar/BackgroundTasks，让文档自行管理其内部焦点状态。
@@ -1033,16 +1066,18 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 
 ## 外部集成
 
-- PostgreSQL：`tokio-postgres` 客户端，带可选 TLS、取消支持、延迟 Schema 加载与 URI 连接模式（crates/dbflux_driver_postgres/src/driver.rs）。
-- MySQL/MariaDB：`mysql` crate，采用双连接架构（同步用于 Schema，异步用于查询）、延迟 Schema 加载与 URI 连接模式（crates/dbflux_driver_mysql/src/driver.rs）。
-- SQLite：`rusqlite` 文件连接，带延迟 Schema 加载（crates/dbflux_driver_sqlite/src/driver.rs）。
-- Microsoft SQL Server：`tiberius` TDS 客户端，带 TLS 模式（`off`/`on`/`required`）、SSH 隧道、SQL Browser 命名实例查找、经由限定 `sys.*` 目录查询的多数据库/多 Schema 探查、使用 `OUTPUT INSERTED.*` / `OUTPUT DELETED.*` 的 CRUD，以及基于旁路通道 `KILL <spid>` 并自动恢复会话的协作式取消（crates/dbflux_driver_mssql/src/driver.rs）。
+- PostgreSQL：`tokio-postgres` 客户端，带可选 TLS、取消支持、延迟 Schema 加载与 URI 连接模式（crates/dbflux_driver_postgres/src/driver/mod.rs）。
+- MySQL/MariaDB：`mysql` crate，采用双连接架构（同步用于 Schema，异步用于查询）、延迟 Schema 加载与 URI 连接模式（crates/dbflux_driver_mysql/src/driver/mod.rs）。
+- SQLite：`rusqlite` 文件连接，带延迟 Schema 加载（crates/dbflux_driver_sqlite/src/driver/mod.rs）。
+- Microsoft SQL Server：`tiberius` TDS 客户端，带 TLS 模式（`off`/`on`/`required`）、SSH 隧道、SQL Browser 命名实例查找、经由限定 `sys.*` 目录查询的多数据库/多 Schema 探查、使用 `OUTPUT INSERTED.*` / `OUTPUT DELETED.*` 的 CRUD，以及基于旁路通道 `KILL <spid>` 并自动恢复会话的协作式取消（crates/dbflux_driver_mssql/src/driver/mod.rs）。
 - MongoDB：`mongodb` 异步驱动程序，带 BSON 处理、针对 `db.collection.method()` 语法的查询解析器、集合/索引发现、文档 CRUD、shell 查询生成，以及面向 MCP/界面元数据工作流的集合描述支持（crates/dbflux_driver_mongodb/src/driver.rs）。
-- Redis：`redis` 驱动程序，带面向所有 Redis 类型的键值 API、变参命令、键空间支持、键扫描与命令生成（crates/dbflux_driver_redis/src/driver.rs）。
+- Redis：`redis` 驱动程序，带面向所有 Redis 类型的键值 API、变参命令、键空间支持、键扫描与命令生成（crates/dbflux_driver_redis/src/driver/mod.rs）。
 - DynamoDB：`aws-sdk-dynamodb` 驱动程序，支持 AWS 配置/区域以连接远端 DynamoDB，并可为本地模拟器与测试覆盖端点（crates/dbflux_driver_dynamodb/src/driver.rs）。
-- ClickHouse：使用 `reqwest` 的 HTTP(S) 驱动程序，带动态 JSON 解码、数据库/表发现，以及面向自托管 ClickHouse 与 ClickHouse Cloud 的以读取为主的 SQL 支持（crates/dbflux_driver_clickhouse/src/driver.rs）。
-- TursoDB：基于 Hrana HTTP 的 `turso_serverless` 驱动程序，带按配置的 Tokio 桥接、基于 PRAGMA 的 Schema 发现、类型化 CRUD，以及用于交互式事务的按流执行会话（crates/dbflux_driver_turso/src/connection.rs）。
-- DuckDB：内置的 `duckdb` 驱动程序，面向文件、内存数据库与 DuckLake 目录，每个文件共享一个实例，按目录发现数据库，支持查询取消与只读事务（crates/dbflux_driver_duckdb/src/connection.rs）。
+- ClickHouse：使用共享 HTTP 客户端（`dbflux_egress_http::client`）的 HTTP(S) 驱动程序，带动态 JSON 解码、数据库/表发现，以及面向自托管 ClickHouse 与 ClickHouse Cloud 的以读取为主的 SQL 支持（crates/dbflux_driver_clickhouse/src/driver.rs）。
+- Trino：使用共享 HTTP 客户端（`dbflux_egress_http::client`）的 REST 客户端协议驱动程序，带 `nextUri` 轮询、取消、基于 `information_schema` 的目录/Schema 发现，以及面向 Trino 协调器的以读取为主的 SQL 支持（crates/dbflux_driver_trino/src/driver.rs）。
+- Presto：复用 Trino 驱动程序客户端的 REST 客户端协议驱动程序，带 Presto 的请求头、`OFFSET` 处理与错误分类，面向 Presto 协调器（crates/dbflux_driver_presto/src/driver/mod.rs）。
+- TursoDB：构建在共享出站 HTTP 客户端之上的自有阻塞 Hrana-over-HTTP 客户端，基于 PRAGMA 的 Schema 发现、类型化 CRUD，以及用于交互式事务的按流执行会话（crates/dbflux_driver_turso/src/connection.rs）。
+- DuckDB：内置的 `duckdb` 驱动程序，面向文件、内存数据库与 DuckLake 目录，每个文件共享一个实例，按目录发现数据库，支持查询取消与只读事务（crates/dbflux_driver_duckdb/src/connection/mod.rs）。
 - Amazon S3：`aws-sdk-s3` 驱动程序，支持 AWS 配置/SSO 或静态凭据，对兼容 S3 的端点（Cloudflare R2、MinIO）支持端点覆盖与路径风格寻址，并支持存储桶/对象 CRUD、预签名 URL 与复制/版本（crates/dbflux_driver_s3/src/driver.rs）。
 - AWS Secrets：`aws-sdk-secretsmanager` 与 `aws-sdk-ssm` 驱动程序，支持 AWS 配置/SSO 或静态凭据与端点覆盖、分页的密钥与参数列表、详情以及显式读取值（crates/dbflux_driver_aws_secrets/src/driver/mod.rs）。
 - AWS 认证栈：`dbflux_aws` 提供 AWS SSO/共享/静态认证提供程序、SSO 登录编排、账户/角色发现，以及新保存认证配置对 `~/.aws/config` 的回写。
@@ -1055,7 +1090,7 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 ## 配置
 
 - 工作区设置：`Cargo.toml` 定义工作区成员与共享依赖。
-- 应用 feature：`crates/dbflux/Cargo.toml` 门控 `sqlite`、`postgres`、`mysql`、`mongodb`、`redis`、`dynamodb`、`cloudwatch`、`influxdb`、`mssql`、`redshift`、`clickhouse`、`s3`、`aws_secrets`、`lua`、`aws` 与 `mcp`（本分支默认启用）。
+- 应用 feature：`crates/dbflux/Cargo.toml` 门控 `sqlite`、`postgres`、`mysql`、`mongodb`、`redis`、`dynamodb`、`cloudwatch`、`influxdb`、`mssql`、`redshift`、`clickhouse`、`trino`、`presto`、`s3`、`aws_secrets`、`lua`、`aws` 与 `mcp`（本分支默认启用）。
 - 运行时数据：所有运行时配置都存放在 `~/.local/share/dbflux/dbflux.db`（单个 SQLite 文件）。
   - `cfg_connection_profiles` + 子表（认证、代理、SSH 绑定）
   - `cfg_auth_profiles`（与提供程序无关的认证配置存储）

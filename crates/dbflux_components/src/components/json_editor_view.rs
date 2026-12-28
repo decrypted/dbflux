@@ -309,6 +309,10 @@ impl JsonEditorView {
         self
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn render(self, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let prefix = self.id_prefix;

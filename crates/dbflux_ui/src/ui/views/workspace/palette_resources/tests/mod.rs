@@ -12,7 +12,7 @@ use dbflux_core::{
     DocumentSchema, MeasurementInfo, RelationalSchema, SchemaLoadingStrategy, SchemaSnapshot,
     TableInfo, TimeSeriesSchema, ViewInfo,
 };
-use dbflux_storage::{IndexedObject, IndexedObjectKind, PaletteObjectIndexRepo};
+use dbflux_storage::{IndexedObject, IndexedObjectKind};
 use dbflux_ui_base::object_tree::ObjectTreeRequestKey;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
@@ -959,13 +959,9 @@ fn an_empty_database_list_forgets_nothing() {
 fn a_write_that_fails_is_reported_back() {
     let runtime =
         dbflux_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage");
-    let connection = runtime.viz_connection().expect("connection");
-    connection
-        .lock()
-        .expect("lock")
-        .execute("DROP TABLE pal_object_index", [])
+    dbflux_storage::test_support::execute_batch(&runtime, "DROP TABLE pal_object_index")
         .expect("drop the index table");
-    let repo = dbflux_storage::PaletteObjectIndexRepo::new(connection);
+    let repo = runtime.palette_object_index().expect("palette index");
     let profile_id = Uuid::new_v4();
     let state = app_state();
     let mut cache = loaded_cache(&state, profile_id);
@@ -1045,8 +1041,7 @@ fn the_first_open_does_not_wait_for_the_index_and_fills_in_once_it_is_read() {
 
     let runtime =
         dbflux_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage");
-    let connection = runtime.viz_connection().expect("connection");
-    let repo = Arc::new(PaletteObjectIndexRepo::new(Arc::clone(&connection)));
+    let repo = Arc::new(runtime.palette_object_index().expect("palette index"));
     repo.replace_database(
         &profile_id.to_string(),
         "f3trade",
@@ -1063,11 +1058,13 @@ fn the_first_open_does_not_wait_for_the_index_and_fills_in_once_it_is_read() {
     let (locked_tx, locked_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let writer = std::thread::spawn({
-        let connection = Arc::clone(&connection);
+        let repo = Arc::clone(&repo);
         move || {
-            let _held = connection.lock().expect("lock");
-            locked_tx.send(()).expect("report the lock");
-            release_rx.recv_timeout(Duration::from_secs(10)).is_ok()
+            repo.while_held(|| {
+                locked_tx.send(()).expect("report the lock");
+                release_rx.recv_timeout(Duration::from_secs(10)).is_ok()
+            })
+            .expect("hold the connection")
         }
     });
     locked_rx.recv().expect("the writer holds the connection");

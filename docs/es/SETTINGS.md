@@ -13,6 +13,7 @@ lateral. La ventana está organizada en secciones a lo largo del lado izquierdo.
 | [Apariencia](#apariencia) | Theme, color de acento, densidad, idioma, fuentes y barras de desplazamiento. |
 | [Actualizaciones y privacidad](#actualizaciones-y-privacidad) | Comprobaciones de actualizaciones, el changelog y los niveles de telemetría opcionales. |
 | [Audit](#audit)                                     | Qué captura el audit log y cuánto tiempo se conserva.                        |
+| [Entornos](#entornos) | Nombres y tonos de los entornos, y la regla de seguridad de cada uno. |
 | [Keybindings](#keybindings)                         | Explora y cambia el keymap.                                                  |
 | [Snippets](#snippets) | Plantillas que se insertan en el editor de queries por prefijo o desde el selector. |
 | [Actualizaciones](#actualizaciones)                 | Búsqueda de actualizaciones al iniciar y las novedades tras actualizar.      |
@@ -90,6 +91,30 @@ guarda de nuevo para conservarlos.
 | **Pause auto-refresh on error**         | On      | Detiene el auto-refresh de una view después de que falla. |
 | **Auto-refresh only if tab is visible** | Off     | Se salta el refresh de las tabs que no estás mirando.     |
 
+#### La cola de queries
+
+El trabajo por encima del límite espera en una cola por conexión y empieza cuando
+se libera un hueco. El trabajo interactivo (una ejecución explícita en el editor
+SQL, un guardado u otra escritura desde el grid y una búsqueda de filas similares)
+empieza antes que el trabajo en segundo plano en cola (cargas de páginas,
+recuentos de filas, búsquedas de claves, exportaciones, gráficos); dentro de cada
+nivel, la cola atiende por orden de llegada. Una pestaña cuyas lecturas esperan
+muestra su estado de carga.
+
+El trabajo en cola aparece en el panel de tareas como en espera, con la conexión
+que espera, y se puede cancelar allí como una tarea en curso: sale de la cola, no
+se ejecuta nunca y el grid muestra el estado cancelado habitual. **Vaciar cola
+(N)** en la cabecera del panel de tareas (`Shift+c` en el panel, el comando
+**Vaciar cola de consultas** de la paleta o el menú de la conexión en la barra
+lateral) cancela de una vez todo lo que espera en una conexión; lo que ya se
+ejecuta continúa. Cerrar una pestaña descarta sus lecturas en cola, y desconectar
+descarta todo lo que hay en cola en la conexión.
+
+Un hueco se retiene solo para la llamada para la que se tomó, y el trabajo que se
+deriva de ella (la lectura tras un guardado, el recuento de filas tras una página)
+pide su propio hueco después de liberar el primero, así que la cola no puede
+bloquearse a sí misma.
+
 ### Notificaciones
 
 | Ajuste | Opciones | Predeterminado |
@@ -125,15 +150,6 @@ las mismas reglas aplican a `DELETE`/`DROP`/`TRUNCATE` de SQL,
 | **Confirm dangerous queries**                    | On      | Muestra una confirmación antes de ejecutar una query peligrosa. Desactívalo para permitirlas sin preguntar. |
 | **Require WHERE for DELETE/UPDATE**              | On      | Trata un `DELETE`/`UPDATE` sin `WHERE` como peligroso.                                                      |
 | **Always require preview (ignore suppressions)** | Off     | Fuerza el modal de confirmación/preview incluso para queries que anteriormente elegiste dejar de confirmar. |
-
-**Confiar en claves de host SSH nuevas sin preguntar** (desactivado, no
-recomendado) deja que un túnel SSH conecte a un servidor cuya clave de host no
-conocen ni tus archivos known_hosts ni DBFlux y la recuerde, en lugar de pedirte
-que compares antes su huella. También cubre las conexiones que no pueden
-preguntar, como Conectar al iniciar y el servidor MCP. Una clave cambiada
-siempre se rechaza. No se aplica cuando known_hosts o DBFlux ya tienen una clave de
-otro tipo para el host, y el servidor MCP solo lo lee al arrancar. Ver
-[Claves de host](CONNECTIONS.md#claves-de-host).
 
 **Editor row limit** (límite de filas del editor, 10.000 por defecto) limita
 cuántas filas devuelve una query ejecutada desde el editor. Es una opción de
@@ -197,6 +213,7 @@ Theme, color de acento, densidad, idioma, fuentes y barras de desplazamiento. Gu
 | **Fuente de la tabla de datos** | Igual que el editor o cualquier fuente instalada | Igual que el editor |
 | **Tamaño de fuente de la tabla de datos** | De 8 a 32 px, admite decimales | 12.5 |
 | **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+| **Reducir movimiento** | Activado, Desactivado | Desactivado |
 
 **Color de acento** controla los botones primarios, las casillas marcadas, la
 barra de progreso, el cursor de texto, la selección, el anillo de foco y las
@@ -381,6 +398,17 @@ tecla o predicado de contexto con el campo de texto, o muestra un solo contexto
 con el filtro de contexto. Un contexto que hereda de otro (el Editor hereda de
 Global) también lista los bindings heredados que no sombrea. El keymap por
 defecto completo está documentado en [Referencia de teclado](KEYBOARD.md).
+
+**Indicaciones de teclas.** El grupo Indicaciones de teclas, arriba de la
+página, configura el popup which-key que lista las teclas que pueden venir a
+continuación mientras una secuencia está pendiente. **Mostrar indicaciones de
+teclas** lo enciende y apaga, **Estilo** elige la isla centrada, la barra de
+ancho completo sobre la barra de estado o la lista de una columna en la
+esquina, **Retardo** fija cuánto espera antes de mostrarse (en milisegundos),
+**Orden** mantiene el orden del mapa de teclas u ordena las entradas
+alfabéticamente, y **Mostrar con** lo limita a la tecla líder o lo muestra
+para cada secuencia pendiente, como `d d` e `y y` en la cuadrícula de
+resultados. Cada cambio se aplica y se guarda al instante.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/settings/keybindings-dark.webp">
@@ -567,6 +595,27 @@ la fila bajo el cursor.
 
 ---
 
+## Entornos
+
+**Settings → Entornos** nombra dónde se ejecutan las conexiones y decide qué hace
+DBFlux antes de que un cambio las alcance. La página lista los entornos
+**Integrados** (Desarrollo, Staging, Producción) y los **Personalizados**, cada
+uno con una **Etiqueta**, un **Nombre**, un **Tono** y una **Regla de seguridad**.
+
+| Control | Qué hace |
+|---------|----------|
+| **Regla de seguridad** | **Sin regla** (el valor por defecto de todos los entornos, Producción incluido), **Solo advertir**, **Exigir confirmación escrita**, **Exigir aprobación**, **Bloquear operaciones destructivas** o **Solo lectura**. Se aplica a todas las conexiones del entorno. |
+| **Tono** | **Neutro**, **Info**, **Éxito**, **Advertencia** o **Peligro**: el color de la etiqueta. Los tonos salen de la paleta de la app. |
+| **Añadir entorno** | Crea un entorno personalizado con un **Nombre**, un **Tono** y una **Regla de seguridad**. Un nombre que ya existe se rechaza. |
+| **Eliminar entorno** | Elimina un entorno personalizado. Se rechaza mientras haya conexiones que lo usen: muévelas antes a otro entorno. Los entornos integrados no se pueden renombrar ni eliminar. |
+
+Una conexión puede añadir una regla propia más estricta en el Connection Manager.
+Qué hace cada regla y dónde se aplica está en
+[Entornos y reglas de seguridad](ENVIRONMENTS.md). Los ajustes de queries
+peligrosas de la sección Ejecución segura son independientes y siguen vigentes.
+
+---
+
 ## Auth Profiles, Proxies, Túneles SSH
 
 Estas tres secciones gestionan los perfiles reutilizables que luego seleccionas
@@ -730,6 +779,7 @@ tope de 4 MiB por hook.
 - [Referencia de teclado](KEYBOARD.md) — el keymap por defecto completo.
 - [Connecting → Advanced Setup](CONNECTIONS.md) — SSH, proxy, auth, fuentes de
   valores.
+- [Entornos y reglas de seguridad](ENVIRONMENTS.md) — qué hace cada regla de seguridad.
 - [Data & Privacy](PRIVACY.md#tus-datos-en-este-equipo) — dónde se almacenan los settings y
   secrets.
 - [Lua Scripting](LUA.md) — el runtime de Lua embebido para hooks.

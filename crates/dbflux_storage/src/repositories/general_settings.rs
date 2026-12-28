@@ -17,8 +17,20 @@ pub struct GeneralSettingsRepository {
 
 impl GeneralSettingsRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
+    }
+
+    /// Opens a repository over its own connection to the database at `path`,
+    /// for a caller that has no [`crate::StorageRuntime`] on its thread.
+    pub fn open_at(path: &std::path::Path) -> Result<Self, StorageError> {
+        let connection = crate::sqlite::open_database(path)?;
+
+        // The connection never leaves the thread that opened it.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let connection = std::sync::Arc::new(connection);
+
+        Ok(Self::new(connection))
     }
 
     /// Borrows the underlying connection.
@@ -44,10 +56,12 @@ impl GeneralSettingsRepository {
                        ui_font_family, ui_font_size, editor_font_family, editor_font_size,
                        grid_font_family, grid_font_size, toast_auto_dismiss_secs,
                        table_alias_completion, table_alias_use_as,
-                       grid_fk_labels, grid_pk_sort_desc, grid_copy_column_names, grid_review_before_save, grid_filter_autoquote, grid_header_click_sorts,
-                       max_concurrent_queries, max_queued_queries, grid_copy_protect_formulas,
-                       ssh_accept_new_host_keys, scrollbar_visibility, workspace_inspector_width_px,
-                       accent_dark, accent_light, mcp_approval_notifications, updated_at
+                       grid_fk_labels, grid_pk_sort_desc, grid_copy_column_names, grid_review_before_save,
+                       grid_filter_autoquote, grid_header_click_sorts, max_concurrent_queries,
+                       max_queued_queries, grid_copy_protect_formulas, scrollbar_visibility,
+                       workspace_inspector_width_px, accent_dark, accent_light,
+                       mcp_approval_notifications, reduce_motion, key_hints_enabled, key_hints_style,
+                       key_hints_delay_ms, key_hints_order, key_hints_scope, updated_at
                 FROM cfg_general_settings WHERE id = 1
                 "#,
             )
@@ -99,13 +113,18 @@ impl GeneralSettingsRepository {
                 max_concurrent_queries: row.get(38)?,
                 max_queued_queries: row.get(39)?,
                 grid_copy_protect_formulas: row.get(40)?,
-                ssh_accept_new_host_keys: row.get(41)?,
-                scrollbar_visibility: row.get(42)?,
-                workspace_inspector_width_px: read_inspector_width(row, 43)?,
-                accent_dark: row.get(44)?,
-                accent_light: row.get(45)?,
-                mcp_approval_notifications: row.get(46)?,
-                updated_at: row.get(47)?,
+                scrollbar_visibility: row.get(41)?,
+                workspace_inspector_width_px: read_inspector_width(row, 42)?,
+                accent_dark: row.get(43)?,
+                accent_light: row.get(44)?,
+                mcp_approval_notifications: row.get(45)?,
+                reduce_motion: row.get(46)?,
+                key_hints_enabled: row.get(47)?,
+                key_hints_style: row.get(48)?,
+                key_hints_delay_ms: row.get(49)?,
+                key_hints_order: row.get(50)?,
+                key_hints_scope: row.get(51)?,
+                updated_at: row.get(52)?,
             })
         });
 
@@ -120,6 +139,10 @@ impl GeneralSettingsRepository {
     }
 
     /// Upserts the general settings.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn upsert(&self, settings: &GeneralSettingsDto) -> Result<(), StorageError> {
         self.conn()
             .execute(
@@ -137,11 +160,13 @@ impl GeneralSettingsRepository {
                     ui_font_family, ui_font_size, editor_font_family, editor_font_size,
                     grid_font_family, grid_font_size, toast_auto_dismiss_secs,
                     table_alias_completion, table_alias_use_as,
-                    grid_fk_labels, grid_pk_sort_desc, grid_copy_column_names, grid_review_before_save, grid_filter_autoquote, grid_header_click_sorts,
-                    max_concurrent_queries, max_queued_queries, grid_copy_protect_formulas,
-                    ssh_accept_new_host_keys, scrollbar_visibility, workspace_inspector_width_px,
-                    accent_dark, accent_light, mcp_approval_notifications, updated_at
-                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, datetime('now'))
+                    grid_fk_labels, grid_pk_sort_desc, grid_copy_column_names, grid_review_before_save,
+                    grid_filter_autoquote, grid_header_click_sorts, max_concurrent_queries,
+                    max_queued_queries, grid_copy_protect_formulas, scrollbar_visibility,
+                    workspace_inspector_width_px, accent_dark, accent_light,
+                    mcp_approval_notifications, reduce_motion, key_hints_enabled, key_hints_style,
+                    key_hints_delay_ms, key_hints_order, key_hints_scope, updated_at
+                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     theme = excluded.theme,
                     restore_session_on_startup = excluded.restore_session_on_startup,
@@ -183,12 +208,17 @@ impl GeneralSettingsRepository {
                     max_concurrent_queries = excluded.max_concurrent_queries,
                     max_queued_queries = excluded.max_queued_queries,
                     grid_copy_protect_formulas = excluded.grid_copy_protect_formulas,
-                    ssh_accept_new_host_keys = excluded.ssh_accept_new_host_keys,
                     scrollbar_visibility = excluded.scrollbar_visibility,
                     workspace_inspector_width_px = excluded.workspace_inspector_width_px,
                     accent_dark = excluded.accent_dark,
                     accent_light = excluded.accent_light,
                     mcp_approval_notifications = excluded.mcp_approval_notifications,
+                    reduce_motion = excluded.reduce_motion,
+                    key_hints_enabled = excluded.key_hints_enabled,
+                    key_hints_style = excluded.key_hints_style,
+                    key_hints_delay_ms = excluded.key_hints_delay_ms,
+                    key_hints_order = excluded.key_hints_order,
+                    key_hints_scope = excluded.key_hints_scope,
                     updated_at = datetime('now')
                 "#,
                 params![
@@ -232,12 +262,17 @@ impl GeneralSettingsRepository {
                     settings.max_concurrent_queries,
                     settings.max_queued_queries,
                     settings.grid_copy_protect_formulas,
-                    settings.ssh_accept_new_host_keys,
                     settings.scrollbar_visibility,
                     settings.workspace_inspector_width_px,
                     settings.accent_dark,
                     settings.accent_light,
                     settings.mcp_approval_notifications,
+                    settings.reduce_motion,
+                    settings.key_hints_enabled,
+                    settings.key_hints_style,
+                    settings.key_hints_delay_ms,
+                    settings.key_hints_order,
+                    settings.key_hints_scope,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -347,8 +382,6 @@ pub struct GeneralSettingsDto {
     /// 1 when cells copied from the grid are guarded against spreadsheet
     /// formulas.
     pub grid_copy_protect_formulas: i32,
-    /// 1 when SSH tunnels pin new host keys without asking.
-    pub ssh_accept_new_host_keys: i32,
     /// Serialized `ScrollbarVisibility` value: `"while_scrolling"`,
     /// `"on_hover"` or `"always"`. Unknown values fall back to
     /// `"while_scrolling"` at the loader layer.
@@ -363,6 +396,25 @@ pub struct GeneralSettingsDto {
     pub accent_light: Option<String>,
     /// Whether a new pending MCP approval raises a notification (1) or not (0).
     pub mcp_approval_notifications: i32,
+    /// Whether interface changes show instantly (1) or animate (0).
+    pub reduce_motion: i32,
+    /// Whether the key-hints popup shows while a key sequence is pending: 1 on, 0 off.
+    pub key_hints_enabled: i32,
+    /// Serialized `KeyHintStyleSetting` value: `"island"`, `"bar"` or
+    /// `"corner"`. Unknown values fall back to `"island"` at the loader
+    /// layer.
+    pub key_hints_style: String,
+    /// How long the key hints wait after the first pending key, in
+    /// milliseconds.
+    pub key_hints_delay_ms: i64,
+    /// Serialized `KeyHintOrderSetting` value: `"keymap"` or
+    /// `"alphabetical"`. Unknown values fall back to `"keymap"` at the
+    /// loader layer.
+    pub key_hints_order: String,
+    /// Serialized `KeyHintScopeSetting` value: `"leader_only"` or
+    /// `"any_pending"`. Unknown values fall back to `"leader_only"` at the
+    /// loader layer.
+    pub key_hints_scope: String,
     pub updated_at: String,
 }
 
@@ -379,8 +431,20 @@ mod tests {
             name,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
         path
     }
@@ -464,12 +528,17 @@ mod tests {
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -483,6 +552,10 @@ mod tests {
         assert_eq!(fetched.schema_snapshot_retention, 15);
         assert_eq!(fetched.object_preview_size_limit_mib, 25);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -540,12 +613,17 @@ mod tests {
                 max_concurrent_queries: 8,
                 max_queued_queries: 50,
                 grid_copy_protect_formulas: 0,
-                ssh_accept_new_host_keys: 0,
                 scrollbar_visibility: "while_scrolling".to_string(),
                 workspace_inspector_width_px: None,
                 accent_dark: None,
                 accent_light: None,
                 mcp_approval_notifications: 1,
+                reduce_motion: 0,
+                key_hints_enabled: 1,
+                key_hints_style: "island".to_string(),
+                key_hints_delay_ms: 200,
+                key_hints_order: "keymap".to_string(),
+                key_hints_scope: "leader_only".to_string(),
                 updated_at: String::new(),
             };
 
@@ -557,6 +635,10 @@ mod tests {
                 label
             );
 
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -580,6 +662,10 @@ mod tests {
             "language column default should be the empty string"
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -636,12 +722,17 @@ mod tests {
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -650,6 +741,10 @@ mod tests {
         let fetched = repo.get().expect("should get").expect("should exist");
         assert_eq!(fetched.language, "es");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -698,6 +793,10 @@ mod tests {
             "vim_leader column default should be 'space'"
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -754,12 +853,17 @@ mod tests {
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -768,6 +872,10 @@ mod tests {
         let fetched = repo.get().expect("should get").expect("should exist");
         assert_eq!(fetched.key_value_size_limit_mib, 42);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
     }
 
@@ -824,12 +932,17 @@ mod tests {
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -926,12 +1039,17 @@ mod tests {
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -1018,12 +1136,17 @@ mod tests {
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -1100,12 +1223,17 @@ mod tests {
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -1173,12 +1301,17 @@ mod tests {
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -1245,12 +1378,17 @@ mod tests {
             max_concurrent_queries: 3,
             max_queued_queries: 17,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             scrollbar_visibility: "while_scrolling".to_string(),
             workspace_inspector_width_px: None,
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -1262,6 +1400,55 @@ mod tests {
         assert_eq!(
             fetched.max_concurrent_background_tasks, 8,
             "a column of its own"
+        );
+
+        drop(repo);
+        std::fs::remove_file(&path).expect("remove the test database");
+    }
+
+    #[test]
+    fn key_hints_round_trip_with_non_default_values_in_every_column() {
+        let path = temp_db("key_hints_round_trip");
+        let conn = open_database(&path).expect("should open");
+        MigrationRegistry::new()
+            .run_all(&conn)
+            .expect("migration should run");
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let repo = GeneralSettingsRepository::new(Arc::new(conn));
+
+        let seeded = repo.get().expect("should get").expect("the row is seeded");
+        assert_eq!(seeded.key_hints_enabled, 1);
+        assert_eq!(seeded.key_hints_style, "island");
+        assert_eq!(seeded.key_hints_delay_ms, 200);
+        assert_eq!(seeded.key_hints_order, "keymap");
+        assert_eq!(seeded.key_hints_scope, "leader_only");
+
+        repo.upsert(&GeneralSettingsDto {
+            key_hints_enabled: 0,
+            key_hints_style: "corner".to_string(),
+            key_hints_delay_ms: 1500,
+            key_hints_order: "alphabetical".to_string(),
+            key_hints_scope: "any_pending".to_string(),
+            reduce_motion: 1,
+            mcp_approval_notifications: 0,
+            ..seeded.clone()
+        })
+        .expect("should upsert key hints");
+
+        let fetched = repo.get().expect("should get").expect("should exist");
+        assert_eq!(fetched.key_hints_enabled, 0);
+        assert_eq!(fetched.key_hints_style, "corner");
+        assert_eq!(fetched.key_hints_delay_ms, 1500);
+        assert_eq!(fetched.key_hints_order, "alphabetical");
+        assert_eq!(fetched.key_hints_scope, "any_pending");
+        assert_eq!(
+            fetched.reduce_motion, 1,
+            "reduce_motion keeps its own value"
+        );
+        assert_eq!(
+            fetched.mcp_approval_notifications, 0,
+            "mcp_approval_notifications keeps its own value"
         );
 
         drop(repo);
@@ -1283,9 +1470,36 @@ mod tests {
         assert_eq!(seeded.accent_dark, None);
         assert_eq!(seeded.accent_light, None);
         assert_eq!(seeded.mcp_approval_notifications, 1);
+        assert_eq!(seeded.reduce_motion, 0, "existing databases keep motion on");
+
+        repo.upsert(&GeneralSettingsDto {
+            reduce_motion: 1,
+            ..seeded.clone()
+        })
+        .expect("should upsert reduce motion on");
+        let reduced = repo.get().expect("should get").expect("should exist");
+        assert_eq!(reduced.reduce_motion, 1);
+        assert_eq!(
+            reduced.mcp_approval_notifications, 1,
+            "other toggles unchanged"
+        );
+
+        repo.upsert(&GeneralSettingsDto {
+            reduce_motion: 0,
+            ..seeded.clone()
+        })
+        .expect("should upsert reduce motion off");
+        let restored = repo.get().expect("should get").expect("should exist");
+        assert_eq!(restored.reduce_motion, 0);
 
         repo.upsert(&GeneralSettingsDto {
             mcp_approval_notifications: 0,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             ..seeded.clone()
         })
         .expect("should upsert the notification toggle");

@@ -47,6 +47,13 @@ fn stored_dashboard(
             },
         );
         let profile_id = profile.id;
+        // The profile's own write lands later, and the dashboard's key needs its row now.
+        dbflux_storage::test_support::insert_connection_profile(
+            state.storage_runtime(),
+            &profile_id.to_string(),
+            "test",
+        )
+        .expect("the dashboard's profile");
         state.add_profile_in_folder(profile, None);
 
         let id = state

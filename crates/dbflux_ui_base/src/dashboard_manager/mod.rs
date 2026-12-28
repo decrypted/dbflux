@@ -4,6 +4,7 @@
 //! Wraps `DashboardsRepository` and `DashboardPanelsRepository` from
 //! `dbflux_storage`. Keeps in-memory caches for synchronous reads.
 //! All writes go to the repository first; caches are updated only on success.
+//! Production writes run off the foreground through [`writes`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,9 +18,15 @@ use dbflux_storage::{
 };
 use uuid::Uuid;
 
+use crate::write_turn::{WriteQueue, WriteTurn};
+
 mod grid;
+pub mod writes;
 
 pub use grid::{DASHBOARD_GRID_COLUMNS, rescale_panel_to_12_cols};
+
+#[cfg(test)]
+mod tests;
 
 // ---------------------------------------------------------------------------
 // Domain types
@@ -370,22 +377,6 @@ fn shown_rows(panels: &[DashboardPanel]) -> Vec<DashboardPanel> {
     rows
 }
 
-/// The stored index of the panel shown at `shown_index`.
-fn stored_index(
-    panels: &[DashboardPanel],
-    dashboard_id: Uuid,
-    shown_index: u32,
-) -> Result<u32, StorageError> {
-    shown_rows(panels)
-        .get(shown_index as usize)
-        .map(|p| p.panel_index)
-        .ok_or_else(|| {
-            StorageError::Data(format!(
-                "no panel shown at {shown_index} in dashboard {dashboard_id}"
-            ))
-        })
-}
-
 /// Returns the first grid row that lies past every panel in `panels`.
 ///
 /// Equivalent to `max(grid_row + grid_height)` over the slice, or `0` when the
@@ -400,13 +391,298 @@ fn next_free_row(panels: &[DashboardPanel]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// Pure edits
+//
+// Each edit takes what a dashboard or its panels are and returns what they
+// become. The synchronous methods and the background writes both go through
+// them, so the two paths cannot drift apart.
+// ---------------------------------------------------------------------------
+
+/// A dashboard to create, before it gets its id and timestamps.
+#[derive(Debug, Clone)]
+pub struct NewDashboard {
+    pub name: String,
+    pub description: Option<String>,
+    pub profile_id: Uuid,
+    pub shared_time_range_preset: Option<TimeRangePreset>,
+    pub shared_refresh_policy: SavedChartRefreshPolicy,
+}
+
+impl NewDashboard {
+    fn into_dashboard(self) -> Dashboard {
+        let now = Utc::now();
+
+        Dashboard {
+            id: Uuid::new_v4(),
+            name: self.name,
+            description: self.description,
+            profile_id: Some(self.profile_id),
+            shared_time_range_preset: self.shared_time_range_preset,
+            shared_refresh_policy: self.shared_refresh_policy,
+            grid_columns: 12,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+fn dashboard_not_found(dashboard_id: Uuid) -> StorageError {
+    StorageError::Data(format!("dashboard not found: {dashboard_id}"))
+}
+
+fn panel_not_shown(dashboard_id: Uuid, shown_index: u32) -> StorageError {
+    StorageError::Data(format!(
+        "no panel shown at {shown_index} in dashboard {dashboard_id}"
+    ))
+}
+
+/// `dashboard` after `change`, with `updated_at` bumped.
+fn touched(dashboard: &Dashboard, change: impl FnOnce(&mut Dashboard)) -> Dashboard {
+    let mut updated = dashboard.clone();
+    change(&mut updated);
+    updated.updated_at = Utc::now();
+    updated
+}
+
+/// A copy of a dashboard and its panels under a new id, named "Copy of …".
+fn duplicate_of(source: &Dashboard, panels: &[DashboardPanel]) -> (Dashboard, Vec<DashboardPanel>) {
+    let new_id = Uuid::new_v4();
+    let now = Utc::now();
+
+    let dashboard = Dashboard {
+        id: new_id,
+        name: format!("Copy of {}", source.name),
+        description: source.description.clone(),
+        profile_id: source.profile_id,
+        shared_time_range_preset: source.shared_time_range_preset,
+        shared_refresh_policy: source.shared_refresh_policy,
+        grid_columns: source.grid_columns,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let copied = panels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| DashboardPanel {
+            dashboard_id: new_id,
+            panel_index: i as u32,
+            kind: p.kind.clone(),
+            title_override: p.title_override.clone(),
+            grid_row: p.grid_row,
+            grid_column: p.grid_column,
+            grid_width: p.grid_width,
+            grid_height: p.grid_height,
+        })
+        .collect();
+
+    (dashboard, copied)
+}
+
+/// `current` with one panel per draft appended (see
+/// [`DashboardManager::append_panels`] for the placement rules).
+fn appended_panels(
+    dashboard_id: Uuid,
+    current: Vec<DashboardPanel>,
+    drafts: Vec<DashboardPanelDraft>,
+) -> Vec<DashboardPanel> {
+    let base_index = current.len() as u32;
+    let mut next_row = next_free_row(&current);
+    let mut new_panels = current;
+
+    for (i, draft) in drafts.into_iter().enumerate() {
+        let panel_index = base_index + i as u32;
+
+        let (kind, layout_override) = match draft {
+            DashboardPanelDraft::Chart {
+                saved_chart_id,
+                layout,
+            } => (DashboardPanelKind::Chart { saved_chart_id }, layout),
+            DashboardPanelDraft::Inspector { metric_id, layout } => {
+                (DashboardPanelKind::Inspector { metric_id }, layout)
+            }
+        };
+
+        let (grid_row, grid_column, grid_width, grid_height) = if let Some(lo) = layout_override {
+            (lo.grid_row, lo.grid_column, lo.grid_width, lo.grid_height)
+        } else {
+            (
+                next_row,
+                0,
+                DEFAULT_NEW_PANEL_WIDTH,
+                DEFAULT_NEW_PANEL_HEIGHT,
+            )
+        };
+
+        new_panels.push(DashboardPanel {
+            dashboard_id,
+            panel_index,
+            kind,
+            title_override: None,
+            grid_row,
+            grid_column,
+            grid_width,
+            grid_height,
+        });
+
+        next_row = next_row.saturating_add(grid_height);
+    }
+
+    new_panels
+}
+
+/// The stored panel shown at `shown_index`.
+fn shown_panel_mut(
+    panels: &mut [DashboardPanel],
+    dashboard_id: Uuid,
+    shown_index: u32,
+) -> Result<&mut DashboardPanel, StorageError> {
+    let stored_index = shown_rows(panels)
+        .get(shown_index as usize)
+        .map(|p| p.panel_index);
+
+    panels
+        .iter_mut()
+        .find(|p| Some(p.panel_index) == stored_index)
+        .ok_or_else(|| panel_not_shown(dashboard_id, shown_index))
+}
+
+fn panels_with_position(
+    mut panels: Vec<DashboardPanel>,
+    dashboard_id: Uuid,
+    shown_index: u32,
+    grid_column: u32,
+    grid_row: u32,
+    grid_width: u32,
+    grid_height: u32,
+) -> Result<Vec<DashboardPanel>, StorageError> {
+    let panel = shown_panel_mut(&mut panels, dashboard_id, shown_index)?;
+
+    panel.grid_column = grid_column.min(11);
+    panel.grid_row = grid_row;
+    panel.grid_width = grid_width.clamp(1, 12);
+    panel.grid_height = grid_height.clamp(1, 12);
+
+    Ok(panels)
+}
+
+/// `panels` without the one shown at `shown_index`. Other rows for the same
+/// saved chart go with it: showing the panels hides them, so they would come
+/// back as a panel on the next open.
+///
+/// The other panels keep their place and size, which is what the screen shows,
+/// and the gap stays. Only `panel_index` is renumbered, dense (0..N-1).
+fn panels_without(mut panels: Vec<DashboardPanel>, shown_index: u32) -> Vec<DashboardPanel> {
+    // Sort by panel_index to ensure deterministic removal.
+    panels.sort_by_key(|p| p.panel_index);
+
+    if let Some(removed) = shown_rows(&panels).get(shown_index as usize) {
+        let chart = removed.saved_chart_id();
+        panels.retain(|p| {
+            p.panel_index != removed.panel_index && (chart.is_none() || p.saved_chart_id() != chart)
+        });
+    }
+
+    for (index, panel) in panels.iter_mut().enumerate() {
+        panel.panel_index = index as u32;
+    }
+
+    panels
+}
+
+fn panels_resized(
+    mut panels: Vec<DashboardPanel>,
+    dashboard_id: Uuid,
+    shown_index: u32,
+    new_width: u32,
+    new_height: u32,
+) -> Result<Vec<DashboardPanel>, StorageError> {
+    let clamped_width = new_width.clamp(1, DASHBOARD_GRID_COLUMNS);
+    let clamped_height = new_height.clamp(1, 4);
+
+    let panel = shown_panel_mut(&mut panels, dashboard_id, shown_index)?;
+    panel.grid_width = clamped_width;
+    panel.grid_height = clamped_height;
+
+    Ok(panels)
+}
+
+/// An empty string is treated as `None` (reverts to the source chart name).
+fn panels_with_title(
+    mut panels: Vec<DashboardPanel>,
+    dashboard_id: Uuid,
+    shown_index: u32,
+    override_text: Option<String>,
+) -> Result<Vec<DashboardPanel>, StorageError> {
+    let panel = shown_panel_mut(&mut panels, dashboard_id, shown_index)?;
+
+    panel.title_override = override_text.filter(|text| !text.is_empty());
+
+    Ok(panels)
+}
+
+// ---------------------------------------------------------------------------
 // DashboardManager
 // ---------------------------------------------------------------------------
 
+/// What one background write stores for one dashboard. When both parts are
+/// present they are written in one repository transaction and applied to the
+/// cache in one step, so a failure cannot leave a row without its panels.
+#[derive(Debug, Clone)]
+pub struct DashboardWrite {
+    /// `None` when only the panels change.
+    pub dashboard: Option<Dashboard>,
+    /// `None` when only the dashboard row changes; the stored panels stay.
+    pub panels: Option<Vec<DashboardPanel>>,
+}
+
+/// Which parts of a [`DashboardWrite`] the repository accepted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stored {
+    pub dashboard: bool,
+    pub panels: bool,
+}
+
+/// A place in the line of background writes: the turn to wait for before the
+/// repository call, and the sequence number the result is applied under.
+pub struct Operation {
+    pub turn: WriteTurn,
+    pub sequence: u64,
+}
+
+/// What the user last asked one part of a dashboard to become, and the write
+/// that asked it. The row and the panels each have their own, so a write only
+/// ever speaks for the parts it stores.
+struct Pending<T> {
+    sequence: u64,
+    /// `None` for a delete.
+    value: Option<T>,
+}
+
 /// In-memory manager for `Dashboard` and `DashboardPanel` records.
 ///
-/// Dashboards and their panels are loaded eagerly on construction. Writes go
-/// through the repositories first; caches are updated only on success.
+/// Dashboards and their panels are loaded eagerly on construction.
+///
+/// ## Writes
+///
+/// In production the repositories are only written off the foreground,
+/// through [`writes`]: each write takes an [`Operation`] when it is
+/// requested, so the repositories see the writes in request order, and its
+/// result reaches the cache under that sequence number. A dashboard's rows in
+/// the cache only move forward: a result older than the last one applied for
+/// that dashboard (or its panels) is dropped, so a late completion can
+/// neither undo a newer write nor bring back a deleted dashboard. The cache
+/// is updated only for rows the repository accepted. Reads stay synchronous
+/// over the cache.
+///
+/// Read-modify-write actions (rename, panel edits, duplicate) start from the
+/// dashboard as the user last asked it to be, including writes still waiting
+/// for their turn ([`Self::latest_dashboard`], [`Self::latest_panels`]), so
+/// they never undo one another.
+///
+/// The synchronous methods (`upsert_dashboard`, `replace_panels`,
+/// `create_dashboard`, …) call the repositories on the caller's thread and
+/// have no production caller; they stay for tests.
 pub struct DashboardManager {
     dashboards: Vec<Dashboard>,
     panels: HashMap<Uuid, Vec<DashboardPanel>>,
@@ -414,11 +690,19 @@ pub struct DashboardManager {
     /// the whole stored set, so writing the incomplete cache would delete the
     /// unread panels; writes to these dashboards are refused instead.
     incompletely_loaded: HashSet<Uuid>,
-    /// Dashboards `move_to_12_columns` could not write this session. Their cached rows
-    /// are on 12 columns and storage isn't, so writes are refused until the next start.
-    move_failed: HashSet<Uuid>,
     dashboards_repo: Arc<DashboardsRepository>,
     panels_repo: Arc<DashboardPanelsRepository>,
+    next_sequence: u64,
+    write_queue: WriteQueue,
+    /// Sequence number of the last write applied to each dashboard row, kept
+    /// after a delete so a late older write cannot bring the dashboard back.
+    applied_dashboard: HashMap<Uuid, u64>,
+    /// Same for each dashboard's panel set.
+    applied_panels: HashMap<Uuid, u64>,
+    /// The dashboard row as last asked, set only by writes that carry a row.
+    pending_rows: HashMap<Uuid, Pending<Dashboard>>,
+    /// The panel set as last asked, set only by writes that carry panels.
+    pending_panels: HashMap<Uuid, Pending<Vec<DashboardPanel>>>,
 }
 
 impl DashboardManager {
@@ -481,13 +765,282 @@ impl DashboardManager {
             dashboards,
             panels,
             incompletely_loaded,
-            move_failed: HashSet::new(),
             dashboards_repo,
             panels_repo,
+            next_sequence: 0,
+            write_queue: WriteQueue::default(),
+            applied_dashboard: HashMap::new(),
+            applied_panels: HashMap::new(),
+            pending_rows: HashMap::new(),
+            pending_panels: HashMap::new(),
         }
     }
 
-    /// Insert or replace a dashboard by `id`.
+    /// Clones of the repository handles, for a step that runs off the
+    /// foreground.
+    pub fn repos(&self) -> (Arc<DashboardsRepository>, Arc<DashboardPanelsRepository>) {
+        (
+            Arc::clone(&self.dashboards_repo),
+            Arc::clone(&self.panels_repo),
+        )
+    }
+
+    fn next_operation(&mut self) -> Operation {
+        self.next_sequence += 1;
+
+        Operation {
+            turn: self.write_queue.next_turn(),
+            sequence: self.next_sequence,
+        }
+    }
+
+    /// The dashboard as the user last asked it to be, including a write that
+    /// has not reached the repository yet; `None` when it is unknown or a
+    /// delete of it is pending.
+    pub fn latest_dashboard(&self, id: Uuid) -> Option<&Dashboard> {
+        match self.pending_rows.get(&id) {
+            Some(pending) => pending.value.as_ref(),
+            None => self.dashboard_by_id(id),
+        }
+    }
+
+    /// Whether a write of dashboard `id`'s panels (or a delete of it) has been
+    /// requested and has not settled yet. Row-only writes do not count.
+    pub fn has_pending_panels(&self, id: Uuid) -> bool {
+        self.pending_panels.contains_key(&id)
+    }
+
+    /// The panels of dashboard `id` as the user last asked them to be, to be
+    /// modified and written back. Refused like the synchronous panel writes
+    /// when some panels could not be read on load.
+    pub fn latest_panels(&self, id: Uuid) -> Result<Vec<DashboardPanel>, StorageError> {
+        self.ensure_panels_writable(id)?;
+
+        Ok(self.latest_panels_unchecked(id))
+    }
+
+    /// The panels a dashboard shows, in the order of its slots: a chart's first row,
+    /// on the 12-column grid, including a write that has not landed yet. Past bugs
+    /// could store two rows for one chart, and showing one keeps such a dashboard
+    /// usable without asking anyone to delete panels. Every panel edit takes a
+    /// position in this list, which is what a slot's index is, not a stored index.
+    pub fn shown_panels(&self, dashboard_id: Uuid) -> Vec<DashboardPanel> {
+        let panels = self.latest_panels_unchecked(dashboard_id);
+        let panels = match self.latest_dashboard(dashboard_id) {
+            Some(dashboard) => grid::on_12_columns(panels, dashboard.grid_columns),
+            None => panels,
+        };
+
+        shown_rows(&panels)
+    }
+
+    fn latest_panels_unchecked(&self, id: Uuid) -> Vec<DashboardPanel> {
+        match self.pending_panels.get(&id) {
+            Some(pending) => pending.value.clone().unwrap_or_default(),
+            None => self.panels.get(&id).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Plans an edit of dashboard `id`'s panels from what they last were, on the
+    /// 12-column grid.
+    ///
+    /// A dashboard stored for a narrower grid is moved by the edit: its row goes
+    /// along with the new `grid_columns`, in the same transaction, until a write
+    /// that moved it has landed. Panels are never stored in other coordinates than
+    /// their dashboard's row says, or the next open would rescale them again.
+    fn plan_panel_edit(
+        &self,
+        id: Uuid,
+        change: impl FnOnce(Vec<DashboardPanel>) -> Result<Vec<DashboardPanel>, StorageError>,
+    ) -> Result<DashboardWrite, StorageError> {
+        let dashboard = self
+            .latest_dashboard(id)
+            .ok_or_else(|| dashboard_not_found(id))?;
+        let panels = grid::on_12_columns(self.latest_panels(id)?, dashboard.grid_columns);
+
+        let moves = self
+            .dashboard_by_id(id)
+            .is_some_and(|cached| cached.grid_columns < DASHBOARD_GRID_COLUMNS);
+
+        Ok(DashboardWrite {
+            dashboard: moves.then(|| Dashboard {
+                grid_columns: DASHBOARD_GRID_COLUMNS,
+                ..dashboard.clone()
+            }),
+            panels: Some(change(panels)?),
+        })
+    }
+
+    /// Plans a change of dashboard `id`'s row from what it last was. The panels are
+    /// only part of it while a move to 12 columns is still waiting to land (see
+    /// [`Self::plan_panel_edit`]).
+    fn plan_row_edit(
+        &self,
+        id: Uuid,
+        change: impl FnOnce(&Dashboard) -> Dashboard,
+    ) -> Result<DashboardWrite, StorageError> {
+        let dashboard = self
+            .latest_dashboard(id)
+            .ok_or_else(|| dashboard_not_found(id))?;
+        let move_is_pending = self
+            .dashboard_by_id(id)
+            .is_some_and(|cached| cached.grid_columns < dashboard.grid_columns);
+
+        Ok(DashboardWrite {
+            dashboard: Some(change(dashboard)),
+            panels: move_is_pending.then(|| self.latest_panels_unchecked(id)),
+        })
+    }
+
+    /// Takes the next place in the line for `write`, and remembers each part
+    /// it carries as what that part is going to be. A part the write leaves
+    /// out is not remembered: it keeps whatever an earlier write, or the
+    /// cache, says, so a failed write cannot leave a copy of it behind.
+    ///
+    /// Fails, without taking a place, when the write has no dashboard row and
+    /// the dashboard is unknown or about to be deleted.
+    pub fn begin_write(
+        &mut self,
+        id: Uuid,
+        write: &DashboardWrite,
+    ) -> Result<Operation, StorageError> {
+        if write.dashboard.is_none() && self.latest_dashboard(id).is_none() {
+            return Err(dashboard_not_found(id));
+        }
+
+        let operation = self.next_operation();
+
+        if let Some(dashboard) = &write.dashboard {
+            self.pending_rows.insert(
+                id,
+                Pending {
+                    sequence: operation.sequence,
+                    value: Some(dashboard.clone()),
+                },
+            );
+        }
+        if let Some(panels) = &write.panels {
+            self.pending_panels.insert(
+                id,
+                Pending {
+                    sequence: operation.sequence,
+                    value: Some(panels.clone()),
+                },
+            );
+        }
+
+        Ok(operation)
+    }
+
+    /// Takes the next place in the line for deleting dashboard `id`.
+    pub fn begin_delete(&mut self, id: Uuid) -> Operation {
+        let operation = self.next_operation();
+
+        self.pending_rows.insert(
+            id,
+            Pending {
+                sequence: operation.sequence,
+                value: None,
+            },
+        );
+        self.pending_panels.insert(
+            id,
+            Pending {
+                sequence: operation.sequence,
+                value: None,
+            },
+        );
+
+        operation
+    }
+
+    /// Adopts the parts of `write` the repository accepted for the write
+    /// `sequence`, in one step so no reader sees the dashboard with panels of
+    /// an older request, and forgets its pending state. A part whose cache
+    /// entry already comes from a later write keeps it.
+    pub fn complete_write(
+        &mut self,
+        sequence: u64,
+        id: Uuid,
+        write: DashboardWrite,
+        stored: Stored,
+    ) {
+        if stored.dashboard
+            && let Some(dashboard) = write.dashboard
+        {
+            self.apply_dashboard(sequence, dashboard);
+        }
+
+        if stored.panels
+            && let Some(panels) = write.panels
+        {
+            self.apply_panels(sequence, id, panels);
+        }
+
+        self.clear_pending(sequence, id);
+    }
+
+    /// Evicts dashboard `id` and its panels once the repository deleted it,
+    /// unless a later write already decided its fate; `deleted` is false when
+    /// the delete failed.
+    pub fn complete_delete(&mut self, sequence: u64, id: Uuid, deleted: bool) {
+        if deleted
+            && self.applied_dashboard.get(&id).copied().unwrap_or(0) < sequence
+            && self.applied_panels.get(&id).copied().unwrap_or(0) < sequence
+        {
+            self.applied_dashboard.insert(id, sequence);
+            self.applied_panels.insert(id, sequence);
+            self.dashboards.retain(|d| d.id != id);
+            self.panels.remove(&id);
+        }
+
+        self.clear_pending(sequence, id);
+    }
+
+    /// Forgets the parts `sequence` set, unless a later write set them again.
+    fn clear_pending(&mut self, sequence: u64, id: Uuid) {
+        if self
+            .pending_rows
+            .get(&id)
+            .is_some_and(|pending| pending.sequence == sequence)
+        {
+            self.pending_rows.remove(&id);
+        }
+        if self
+            .pending_panels
+            .get(&id)
+            .is_some_and(|pending| pending.sequence == sequence)
+        {
+            self.pending_panels.remove(&id);
+        }
+    }
+
+    fn apply_dashboard(&mut self, sequence: u64, dashboard: Dashboard) {
+        let id = dashboard.id;
+
+        if self.applied_dashboard.get(&id).copied().unwrap_or(0) >= sequence {
+            return;
+        }
+        self.applied_dashboard.insert(id, sequence);
+
+        if let Some(existing) = self.dashboards.iter_mut().find(|d| d.id == id) {
+            *existing = dashboard;
+        } else {
+            self.dashboards.push(dashboard);
+            self.panels.entry(id).or_default();
+        }
+    }
+
+    fn apply_panels(&mut self, sequence: u64, id: Uuid, panels: Vec<DashboardPanel>) {
+        if self.applied_panels.get(&id).copied().unwrap_or(0) >= sequence {
+            return;
+        }
+        self.applied_panels.insert(id, sequence);
+
+        self.panels.insert(id, panels);
+    }
+
+    /// Insert or replace a dashboard by `id`. The stored panels stay.
     ///
     /// Returns `Ok(true)` when an existing record was replaced, `Ok(false)`
     /// when a new record was inserted. Cache updated only on success; on
@@ -518,6 +1071,15 @@ impl DashboardManager {
     ) -> Result<(), StorageError> {
         self.ensure_panels_writable(dashboard_id)?;
 
+        self.store_panels(dashboard_id, panels)
+    }
+
+    /// Writes `panels` as the whole set of `dashboard_id`, then caches them.
+    fn store_panels(
+        &mut self,
+        dashboard_id: Uuid,
+        panels: Vec<DashboardPanel>,
+    ) -> Result<(), StorageError> {
         let dtos: Vec<DashboardPanelDto> = panels.iter().map(panel_to_dto).collect();
 
         self.panels_repo
@@ -536,29 +1098,7 @@ impl DashboardManager {
             )));
         }
 
-        if self.move_failed.contains(&dashboard_id) {
-            return Err(StorageError::Data(format!(
-                "dashboard {dashboard_id} could not be moved to the 12-column grid; \
-                 its panels can't be changed until the app restarts and tries again"
-            )));
-        }
-
         Ok(())
-    }
-
-    /// The panels a dashboard shows, in the order of its slots: a chart's first row.
-    /// Past bugs could store two rows for one chart, and showing one keeps such a
-    /// dashboard usable without asking anyone to delete panels. Every edit below takes
-    /// a position in this list, which is what a slot's index is, not a stored index.
-    pub fn shown_panels(&self, dashboard_id: Uuid) -> Vec<DashboardPanel> {
-        shown_rows(self.panels_for_dashboard(dashboard_id))
-    }
-
-    /// The cached panels of `dashboard_id`, to be modified and written back.
-    fn writable_panels(&self, dashboard_id: Uuid) -> Result<Vec<DashboardPanel>, StorageError> {
-        self.ensure_panels_writable(dashboard_id)?;
-
-        Ok(self.panels.get(&dashboard_id).cloned().unwrap_or_default())
     }
 
     /// Every loaded dashboard, whatever its profile.
@@ -599,20 +1139,15 @@ impl DashboardManager {
         shared_time_range_preset: Option<TimeRangePreset>,
         shared_refresh_policy: SavedChartRefreshPolicy,
     ) -> Result<Uuid, StorageError> {
-        let now = Utc::now();
-        let id = Uuid::new_v4();
-
-        let dashboard = Dashboard {
-            id,
+        let dashboard = NewDashboard {
             name,
             description,
-            profile_id: Some(profile_id),
+            profile_id,
             shared_time_range_preset,
             shared_refresh_policy,
-            grid_columns: 12,
-            created_at: now,
-            updated_at: now,
-        };
+        }
+        .into_dashboard();
+        let id = dashboard.id;
 
         let dto = dashboard_to_dto(&dashboard);
         self.dashboards_repo.upsert(&dto)?;
@@ -623,31 +1158,32 @@ impl DashboardManager {
         Ok(id)
     }
 
+    /// Writes `updated` over the cached row of the same id and caches it. The
+    /// stored panels are not touched.
+    fn store_updated(&mut self, updated: Dashboard) -> Result<(), StorageError> {
+        let dto = dashboard_to_dto(&updated);
+        self.dashboards_repo.upsert(&dto)?;
+
+        if let Some(existing) = self.dashboards.iter_mut().find(|d| d.id == updated.id) {
+            *existing = updated;
+        }
+        Ok(())
+    }
+
+    fn cached_dashboard(&self, dashboard_id: Uuid) -> Result<&Dashboard, StorageError> {
+        self.dashboard_by_id(dashboard_id)
+            .ok_or_else(|| dashboard_not_found(dashboard_id))
+    }
+
     /// Renames a dashboard, bumps `updated_at`, and updates the cache.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`idx` comes from `position` over `self.dashboards` and `self.dashboards` is not mutated between that search and the two indexes below, so `idx < self.dashboards.len()` holds"
-    )]
     pub fn rename_dashboard(
         &mut self,
         dashboard_id: Uuid,
         new_name: String,
     ) -> Result<(), StorageError> {
-        let idx = self
-            .dashboards
-            .iter()
-            .position(|d| d.id == dashboard_id)
-            .ok_or_else(|| StorageError::Data(format!("dashboard not found: {dashboard_id}")))?;
+        let updated = touched(self.cached_dashboard(dashboard_id)?, |d| d.name = new_name);
 
-        let mut updated = self.dashboards[idx].clone();
-        updated.name = new_name;
-        updated.updated_at = Utc::now();
-
-        let dto = dashboard_to_dto(&updated);
-        self.dashboards_repo.upsert(&dto)?;
-
-        self.dashboards[idx] = updated;
-        Ok(())
+        self.store_updated(updated)
     }
 
     /// Deletes a dashboard row. SQLite CASCADE on `viz_dashboard_panels` handles
@@ -665,51 +1201,15 @@ impl DashboardManager {
     ///
     /// Returns the new dashboard's UUID.
     pub fn duplicate_dashboard(&mut self, dashboard_id: Uuid) -> Result<Uuid, StorageError> {
-        let src = self
-            .dashboards
-            .iter()
-            .find(|d| d.id == dashboard_id)
-            .ok_or_else(|| StorageError::Data(format!("dashboard not found: {dashboard_id}")))?
-            .clone();
+        let source = self.cached_dashboard(dashboard_id)?.clone();
+        let source_panels = self.latest_panels(dashboard_id)?;
 
-        let src_panels = self.writable_panels(dashboard_id)?;
-
-        let new_id = Uuid::new_v4();
-        let now = Utc::now();
-
-        let new_dashboard = Dashboard {
-            id: new_id,
-            name: format!("Copy of {}", src.name),
-            description: src.description.clone(),
-            profile_id: src.profile_id,
-            shared_time_range_preset: src.shared_time_range_preset,
-            shared_refresh_policy: src.shared_refresh_policy,
-            grid_columns: src.grid_columns,
-            created_at: now,
-            updated_at: now,
-        };
-
-        let new_panels: Vec<DashboardPanel> = src_panels
-            .iter()
-            .enumerate()
-            .map(|(i, p)| DashboardPanel {
-                dashboard_id: new_id,
-                panel_index: i as u32,
-                kind: p.kind.clone(),
-                title_override: p.title_override.clone(),
-                grid_row: p.grid_row,
-                grid_column: p.grid_column,
-                grid_width: p.grid_width,
-                grid_height: p.grid_height,
-            })
-            .collect();
+        let (new_dashboard, new_panels) = duplicate_of(&source, &source_panels);
+        let new_id = new_dashboard.id;
 
         let dto = dashboard_to_dto(&new_dashboard);
-        self.dashboards_repo.upsert(&dto)?;
-
         let panel_dtos: Vec<DashboardPanelDto> = new_panels.iter().map(panel_to_dto).collect();
-        self.panels_repo
-            .replace_panels_for_dashboard(new_id, &panel_dtos)?;
+        self.dashboards_repo.upsert_with_panels(&dto, &panel_dtos)?;
 
         self.dashboards.push(new_dashboard);
         self.panels.insert(new_id, new_panels);
@@ -718,57 +1218,29 @@ impl DashboardManager {
     }
 
     /// Updates the shared time-range preset and bumps `updated_at`.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`idx` comes from `position` over `self.dashboards` and `self.dashboards` is not mutated between that search and the two indexes below, so `idx < self.dashboards.len()` holds"
-    )]
     pub fn update_shared_time_range(
         &mut self,
         dashboard_id: Uuid,
         preset: Option<TimeRangePreset>,
     ) -> Result<(), StorageError> {
-        let idx = self
-            .dashboards
-            .iter()
-            .position(|d| d.id == dashboard_id)
-            .ok_or_else(|| StorageError::Data(format!("dashboard not found: {dashboard_id}")))?;
+        let updated = touched(self.cached_dashboard(dashboard_id)?, |d| {
+            d.shared_time_range_preset = preset
+        });
 
-        let mut updated = self.dashboards[idx].clone();
-        updated.shared_time_range_preset = preset;
-        updated.updated_at = Utc::now();
-
-        let dto = dashboard_to_dto(&updated);
-        self.dashboards_repo.upsert(&dto)?;
-
-        self.dashboards[idx] = updated;
-        Ok(())
+        self.store_updated(updated)
     }
 
     /// Updates the shared refresh policy and bumps `updated_at`.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`idx` comes from `position` over `self.dashboards` and `self.dashboards` is not mutated between that search and the two indexes below, so `idx < self.dashboards.len()` holds"
-    )]
     pub fn update_shared_refresh_policy(
         &mut self,
         dashboard_id: Uuid,
         policy: SavedChartRefreshPolicy,
     ) -> Result<(), StorageError> {
-        let idx = self
-            .dashboards
-            .iter()
-            .position(|d| d.id == dashboard_id)
-            .ok_or_else(|| StorageError::Data(format!("dashboard not found: {dashboard_id}")))?;
+        let updated = touched(self.cached_dashboard(dashboard_id)?, |d| {
+            d.shared_refresh_policy = policy
+        });
 
-        let mut updated = self.dashboards[idx].clone();
-        updated.shared_refresh_policy = policy;
-        updated.updated_at = Utc::now();
-
-        let dto = dashboard_to_dto(&updated);
-        self.dashboards_repo.upsert(&dto)?;
-
-        self.dashboards[idx] = updated;
-        Ok(())
+        self.store_updated(updated)
     }
 
     /// Appends `drafts.len()` panels to the dashboard.
@@ -784,65 +1256,9 @@ impl DashboardManager {
         dashboard_id: Uuid,
         drafts: Vec<DashboardPanelDraft>,
     ) -> Result<(), StorageError> {
-        // Verify the dashboard exists. `grid_columns` is intentionally ignored
-        // here — the dashboard grid is always 12 wide at the UI level.
-        if !self.dashboards.iter().any(|d| d.id == dashboard_id) {
-            return Err(StorageError::Data(format!(
-                "dashboard not found: {dashboard_id}"
-            )));
-        }
-
-        let current_panels = self.writable_panels(dashboard_id)?;
-        let base_index = current_panels.len() as u32;
-        let mut next_row = next_free_row(&current_panels);
-
-        let mut new_panels = current_panels.clone();
-
-        for (i, draft) in drafts.into_iter().enumerate() {
-            let panel_index = base_index + i as u32;
-
-            let (kind, layout_override) = match draft {
-                DashboardPanelDraft::Chart {
-                    saved_chart_id,
-                    layout,
-                } => (DashboardPanelKind::Chart { saved_chart_id }, layout),
-                DashboardPanelDraft::Inspector { metric_id, layout } => {
-                    (DashboardPanelKind::Inspector { metric_id }, layout)
-                }
-            };
-
-            let (grid_row, grid_column, grid_width, grid_height) = if let Some(lo) = layout_override
-            {
-                (lo.grid_row, lo.grid_column, lo.grid_width, lo.grid_height)
-            } else {
-                (
-                    next_row,
-                    0,
-                    DEFAULT_NEW_PANEL_WIDTH,
-                    DEFAULT_NEW_PANEL_HEIGHT,
-                )
-            };
-
-            new_panels.push(DashboardPanel {
-                dashboard_id,
-                panel_index,
-                kind,
-                title_override: None,
-                grid_row,
-                grid_column,
-                grid_width,
-                grid_height,
-            });
-
-            next_row = next_row.saturating_add(grid_height);
-        }
-
-        let dtos: Vec<DashboardPanelDto> = new_panels.iter().map(panel_to_dto).collect();
-        self.panels_repo
-            .replace_panels_for_dashboard(dashboard_id, &dtos)?;
-
-        self.panels.insert(dashboard_id, new_panels);
-        Ok(())
+        self.edit_panels(dashboard_id, |panels| {
+            Ok(appended_panels(dashboard_id, panels, drafts))
+        })
     }
 
     /// Replace the grid position and size of a single panel.
@@ -860,71 +1276,32 @@ impl DashboardManager {
         grid_width: u32,
         grid_height: u32,
     ) -> Result<(), StorageError> {
-        let mut panels = self.writable_panels(dashboard_id)?;
-        let row = stored_index(&panels, dashboard_id, shown_index)?;
-        let Some(panel) = panels.iter_mut().find(|p| p.panel_index == row) else {
-            return Err(StorageError::Data(format!(
-                "panel_index {row} not found in dashboard {dashboard_id}"
-            )));
-        };
-
-        panel.grid_column = grid_column.min(11);
-        panel.grid_row = grid_row;
-        panel.grid_width = grid_width.clamp(1, 12);
-        panel.grid_height = grid_height.clamp(1, 12);
-
-        let dtos: Vec<DashboardPanelDto> = panels.iter().map(panel_to_dto).collect();
-        self.panels_repo
-            .replace_panels_for_dashboard(dashboard_id, &dtos)?;
-
-        self.panels.insert(dashboard_id, panels);
-        Ok(())
+        self.edit_panels(dashboard_id, |panels| {
+            panels_with_position(
+                panels,
+                dashboard_id,
+                shown_index,
+                grid_column,
+                grid_row,
+                grid_width,
+                grid_height,
+            )
+        })
     }
 
-    /// Removes the panel shown at `shown_index` and persists via
-    /// `replace_panels_for_dashboard`. Other rows for the same saved chart go with it:
-    /// reading the panels hides them, so they would come back as a panel on the next
-    /// open.
-    ///
-    /// The other panels keep their place and size, which is what the screen shows, and
-    /// the gap stays. Only `panel_index` is renumbered, dense (0..N-1).
+    /// Removes the panel shown at `shown_index`, with every other row of its
+    /// chart. The other panels keep their place and size.
     pub fn remove_panel(
         &mut self,
         dashboard_id: Uuid,
         shown_index: u32,
     ) -> Result<(), StorageError> {
-        if !self.dashboards.iter().any(|d| d.id == dashboard_id) {
-            return Err(StorageError::Data(format!(
-                "dashboard not found: {dashboard_id}"
-            )));
-        }
-
-        let mut panels = self.writable_panels(dashboard_id)?;
-
-        // Sort by panel_index to ensure deterministic removal.
-        panels.sort_by_key(|p| p.panel_index);
-        if let Some(removed) = shown_rows(&panels).get(shown_index as usize) {
-            let chart = removed.saved_chart_id();
-            panels.retain(|p| {
-                p.panel_index != removed.panel_index
-                    && (chart.is_none() || p.saved_chart_id() != chart)
-            });
-        }
-
-        for (index, panel) in panels.iter_mut().enumerate() {
-            panel.panel_index = index as u32;
-        }
-
-        let dtos: Vec<DashboardPanelDto> = panels.iter().map(panel_to_dto).collect();
-        self.panels_repo
-            .replace_panels_for_dashboard(dashboard_id, &dtos)?;
-
-        self.panels.insert(dashboard_id, panels);
-        Ok(())
+        self.edit_panels(dashboard_id, |panels| {
+            Ok(panels_without(panels, shown_index))
+        })
     }
 
-    /// Resizes the panel at `panel_index`. Clamps `new_width` to
-    /// `1..=grid_columns` and `new_height` to `1..=4`.
+    /// Resizes a panel. `new_width` is clamped to the grid and `new_height` to `[1, 4]`.
     pub fn resize_panel(
         &mut self,
         dashboard_id: Uuid,
@@ -932,61 +1309,23 @@ impl DashboardManager {
         new_width: u32,
         new_height: u32,
     ) -> Result<(), StorageError> {
-        let grid_columns = self
-            .dashboards
-            .iter()
-            .find(|d| d.id == dashboard_id)
-            .map(|d| d.grid_columns)
-            .ok_or_else(|| StorageError::Data(format!("dashboard not found: {dashboard_id}")))?;
-
-        let clamped_width = new_width.clamp(1, grid_columns);
-        let clamped_height = new_height.clamp(1, 4);
-
-        let mut panels = self.writable_panels(dashboard_id)?;
-        let row = stored_index(&panels, dashboard_id, shown_index)?;
-        let Some(panel) = panels.iter_mut().find(|p| p.panel_index == row) else {
-            return Err(StorageError::Data(format!(
-                "panel_index {row} not found in dashboard {dashboard_id}"
-            )));
-        };
-
-        panel.grid_width = clamped_width;
-        panel.grid_height = clamped_height;
-
-        let dtos: Vec<DashboardPanelDto> = panels.iter().map(panel_to_dto).collect();
-        self.panels_repo
-            .replace_panels_for_dashboard(dashboard_id, &dtos)?;
-
-        self.panels.insert(dashboard_id, panels);
-        Ok(())
+        self.edit_panels(dashboard_id, |panels| {
+            panels_resized(panels, dashboard_id, shown_index, new_width, new_height)
+        })
     }
 
-    /// Sets or clears the per-panel title override. An empty string is treated
-    /// as `None` (reverts to source chart name).
+    /// Sets or clears the title override for a panel.
+    ///
+    /// An empty string is treated as `None` (reverts to the source chart name).
     pub fn update_panel_title_override(
         &mut self,
         dashboard_id: Uuid,
         shown_index: u32,
         override_text: Option<String>,
     ) -> Result<(), StorageError> {
-        let mut panels = self.writable_panels(dashboard_id)?;
-        let row = stored_index(&panels, dashboard_id, shown_index)?;
-        let Some(panel) = panels.iter_mut().find(|p| p.panel_index == row) else {
-            return Err(StorageError::Data(format!(
-                "panel_index {row} not found in dashboard {dashboard_id}"
-            )));
-        };
-
-        // Normalize: empty string → None.
-        panel.title_override =
-            override_text.and_then(|s| if s.is_empty() { None } else { Some(s) });
-
-        let dtos: Vec<DashboardPanelDto> = panels.iter().map(panel_to_dto).collect();
-        self.panels_repo
-            .replace_panels_for_dashboard(dashboard_id, &dtos)?;
-
-        self.panels.insert(dashboard_id, panels);
-        Ok(())
+        self.edit_panels(dashboard_id, |panels| {
+            panels_with_title(panels, dashboard_id, shown_index, override_text)
+        })
     }
 
     /// Remove a dashboard by id. Returns `Ok(true)` if a record was removed,
@@ -1005,685 +1344,45 @@ impl DashboardManager {
         self.panels.remove(&id);
         Ok(true)
     }
-}
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dbflux_storage::{
-        bootstrap::StorageRuntime, repositories::viz_dashboard_panels::DashboardPanelsRepository,
-        repositories::viz_dashboards::DashboardsRepository,
-    };
-
-    fn sample_dashboard(name: &str) -> Dashboard {
-        let now = Utc::now();
-        Dashboard {
-            id: Uuid::new_v4(),
-            name: name.to_string(),
-            description: None,
-            profile_id: None,
-            shared_time_range_preset: None,
-            shared_refresh_policy: SavedChartRefreshPolicy::Off,
-            grid_columns: 12,
-            created_at: now,
-            updated_at: now,
+    /// Moves a dashboard stored for a grid under 12 columns onto the 12-column
+    /// grid, once. Nothing to do for any other dashboard.
+    pub fn move_to_12_columns(&mut self, dashboard_id: Uuid) -> Result<(), StorageError> {
+        if !self.is_on_a_narrower_grid(dashboard_id) {
+            return Ok(());
         }
+
+        self.edit_panels(dashboard_id, Ok)
     }
 
-    fn sample_panel(dashboard_id: Uuid, saved_chart_id: Uuid, index: u32) -> DashboardPanel {
-        DashboardPanel {
-            dashboard_id,
-            panel_index: index,
-            kind: DashboardPanelKind::Chart { saved_chart_id },
-            title_override: None,
-            grid_row: 0,
-            grid_column: index * 4,
-            grid_width: 4,
-            grid_height: 3,
-        }
+    /// Whether dashboard `id`, as last asked, is stored for a grid under 12 columns.
+    pub fn is_on_a_narrower_grid(&self, id: Uuid) -> bool {
+        self.latest_dashboard(id)
+            .is_some_and(|dashboard| dashboard.grid_columns < DASHBOARD_GRID_COLUMNS)
     }
 
-    fn make_manager_with_rt() -> (DashboardManager, StorageRuntime) {
-        let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let dashboards_repo = Arc::new(DashboardsRepository::new(Arc::clone(&conn)));
-        let panels_repo = Arc::new(DashboardPanelsRepository::new(Arc::clone(&conn)));
-        let mgr = DashboardManager::new(dashboards_repo, panels_repo);
-        (mgr, rt)
-    }
+    /// Stores an edit of the panels, with the dashboard row when it moves to
+    /// 12 columns, then caches what was stored.
+    fn edit_panels(
+        &mut self,
+        dashboard_id: Uuid,
+        change: impl FnOnce(Vec<DashboardPanel>) -> Result<Vec<DashboardPanel>, StorageError>,
+    ) -> Result<(), StorageError> {
+        let write = self.plan_panel_edit(dashboard_id, change)?;
+        let panels = write.panels.unwrap_or_default();
 
-    /// Inserts a minimal profile row and returns its UUID.
-    fn insert_profile(rt: &StorageRuntime) -> Uuid {
-        let id = Uuid::new_v4();
-        let conn_guard = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let conn = conn_guard.lock().unwrap();
-        conn.execute(
-            "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-            rusqlite::params![id.to_string(), "test-profile"],
-        )
-        .unwrap();
-        id
-    }
-
-    #[test]
-    fn a_dashboard_whose_panels_failed_to_load_refuses_panel_writes() {
-        let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let dashboards_repo = Arc::new(DashboardsRepository::new(Arc::clone(&conn)));
-        let panels_repo = Arc::new(DashboardPanelsRepository::new(Arc::clone(&conn)));
-
-        let mut writer =
-            DashboardManager::new(Arc::clone(&dashboards_repo), Arc::clone(&panels_repo));
-        let dashboard = sample_dashboard("damaged");
-        let dashboard_id = dashboard.id;
-        writer
-            .upsert_dashboard(dashboard)
-            .expect("upsert dashboard");
-        writer
-            .replace_panels(
-                dashboard_id,
-                vec![
-                    sample_panel(dashboard_id, Uuid::new_v4(), 0),
-                    sample_panel(dashboard_id, Uuid::new_v4(), 1),
-                ],
-            )
-            .expect("store two panels");
-
-        // A BLOB keeps its storage class in a TEXT column, so reading
-        // `title_override` fails for this panel row only.
-        conn.lock()
-            .unwrap()
-            .execute(
-                "UPDATE viz_dashboard_panels SET title_override = X'00' WHERE panel_index = 1",
-                [],
-            )
-            .unwrap();
-
-        let mut manager =
-            DashboardManager::new(Arc::clone(&dashboards_repo), Arc::clone(&panels_repo));
-
-        assert!(manager.remove_panel(dashboard_id, 0).is_err());
-        assert!(
-            manager
-                .append_panels(
-                    dashboard_id,
-                    vec![DashboardPanelDraft::Chart {
-                        saved_chart_id: Uuid::new_v4(),
-                        layout: None,
-                    }],
-                )
-                .is_err()
-        );
-
-        let stored_panels: i64 = conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM viz_dashboard_panels WHERE dashboard_id = ?1",
-                [dashboard_id.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            stored_panels, 2,
-            "a refused write must leave the stored panels alone"
-        );
-    }
-
-    // ---- create_dashboard ---------------------------------------------------
-
-    #[test]
-    fn test_create_dashboard_persists_and_returns_id() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let id = mgr
-            .create_dashboard(
-                "Alpha".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        let found = mgr.dashboard_by_id(id).expect("must be in cache");
-        assert_eq!(found.name, "Alpha");
-        assert_eq!(found.profile_id, Some(profile_id));
-        assert_eq!(mgr.panels_for_dashboard(id).len(), 0);
-    }
-
-    #[test]
-    fn test_create_dashboard_appears_in_dashboards_for_profile() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let id = mgr
-            .create_dashboard(
-                "Beta".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        let list = mgr.dashboards_for_profile(profile_id);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, id);
-    }
-
-    // ---- rename_dashboard ---------------------------------------------------
-
-    #[test]
-    fn test_rename_dashboard_updates_name_in_cache() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let id = mgr
-            .create_dashboard(
-                "Old".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        mgr.rename_dashboard(id, "New".to_string()).unwrap();
-
-        assert_eq!(mgr.dashboard_by_id(id).unwrap().name, "New");
-    }
-
-    #[test]
-    fn test_rename_dashboard_not_found_returns_err() {
-        let (mut mgr, _rt) = make_manager_with_rt();
-        let result = mgr.rename_dashboard(Uuid::new_v4(), "X".to_string());
-        assert!(result.is_err());
-    }
-
-    // ---- delete_dashboard ---------------------------------------------------
-
-    #[test]
-    fn test_delete_dashboard_removes_from_cache() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let id = mgr
-            .create_dashboard(
-                "D".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        mgr.delete_dashboard(id).unwrap();
-
-        assert!(mgr.dashboard_by_id(id).is_none());
-        assert!(mgr.dashboards_for_profile(profile_id).is_empty());
-    }
-
-    // ---- duplicate_dashboard ------------------------------------------------
-
-    #[test]
-    fn test_duplicate_dashboard_creates_copy_with_copy_of_prefix() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let orig_id = mgr
-            .create_dashboard(
-                "Orig".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        let dup_id = mgr.duplicate_dashboard(orig_id).unwrap();
-
-        assert_ne!(orig_id, dup_id);
-        let dup = mgr.dashboard_by_id(dup_id).unwrap();
-        assert_eq!(dup.name, "Copy of Orig");
-        assert_eq!(dup.profile_id, Some(profile_id));
-    }
-
-    // ---- append / remove / reorder / resize / title_override ---------------
-
-    #[test]
-    fn test_append_panels_assigns_dense_indices() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let dash_id = mgr
-            .create_dashboard(
-                "D".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        let drafts = vec![
-            DashboardPanelDraft::Chart {
-                saved_chart_id: Uuid::new_v4(),
-                layout: None,
-            },
-            DashboardPanelDraft::Chart {
-                saved_chart_id: Uuid::new_v4(),
-                layout: None,
-            },
-        ];
-        mgr.append_panels(dash_id, drafts).unwrap();
-
-        let panels = mgr.panels_for_dashboard(dash_id);
-        assert_eq!(panels.len(), 2);
-        assert_eq!(panels[0].panel_index, 0);
-        assert_eq!(panels[1].panel_index, 1);
-    }
-
-    #[test]
-    fn test_remove_panel_reindexes_remaining() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let dash_id = mgr
-            .create_dashboard(
-                "D".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        let chart_a = Uuid::new_v4();
-        let chart_b = Uuid::new_v4();
-        let chart_c = Uuid::new_v4();
-        mgr.append_panels(
-            dash_id,
-            vec![
-                DashboardPanelDraft::Chart {
-                    saved_chart_id: chart_a,
-                    layout: None,
-                },
-                DashboardPanelDraft::Chart {
-                    saved_chart_id: chart_b,
-                    layout: None,
-                },
-                DashboardPanelDraft::Chart {
-                    saved_chart_id: chart_c,
-                    layout: None,
-                },
-            ],
-        )
-        .unwrap();
-
-        // Remove middle panel (index 1 = chart_b).
-        mgr.remove_panel(dash_id, 1).unwrap();
-
-        let panels = mgr.panels_for_dashboard(dash_id);
-        assert_eq!(panels.len(), 2);
-        assert_eq!(panels[0].panel_index, 0);
-        assert_eq!(panels[0].saved_chart_id(), Some(chart_a));
-        assert_eq!(panels[1].panel_index, 1);
-        assert_eq!(panels[1].saved_chart_id(), Some(chart_c));
-    }
-
-    #[test]
-    fn test_resize_panel_clamps_to_grid_bounds() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let dash_id = mgr
-            .create_dashboard(
-                "D".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        mgr.append_panels(
-            dash_id,
-            vec![DashboardPanelDraft::Chart {
-                saved_chart_id: Uuid::new_v4(),
-                layout: None,
-            }],
-        )
-        .unwrap();
-
-        // grid_columns defaults to 12; requesting width=99, height=99 should be clamped.
-        mgr.resize_panel(dash_id, 0, 99, 99).unwrap();
-
-        let panel = &mgr.panels_for_dashboard(dash_id)[0];
-        assert_eq!(panel.grid_width, 12); // clamped to grid_columns
-        assert_eq!(panel.grid_height, 4); // clamped to max 4
-    }
-
-    #[test]
-    fn test_update_panel_title_override_empty_string_becomes_none() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let dash_id = mgr
-            .create_dashboard(
-                "D".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        mgr.append_panels(
-            dash_id,
-            vec![DashboardPanelDraft::Chart {
-                saved_chart_id: Uuid::new_v4(),
-                layout: None,
-            }],
-        )
-        .unwrap();
-
-        // Set a title override.
-        mgr.update_panel_title_override(dash_id, 0, Some("Custom".to_string()))
-            .unwrap();
-        assert_eq!(
-            mgr.panels_for_dashboard(dash_id)[0]
-                .title_override
-                .as_deref(),
-            Some("Custom")
-        );
-
-        // Clear with empty string.
-        mgr.update_panel_title_override(dash_id, 0, Some(String::new()))
-            .unwrap();
-        assert!(
-            mgr.panels_for_dashboard(dash_id)[0]
-                .title_override
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_append_panels_defaults_to_full_width_on_new_row() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let dash_id = mgr
-            .create_dashboard(
-                "D".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        mgr.append_panels(
-            dash_id,
-            vec![
-                DashboardPanelDraft::Chart {
-                    saved_chart_id: Uuid::new_v4(),
-                    layout: None,
-                },
-                DashboardPanelDraft::Chart {
-                    saved_chart_id: Uuid::new_v4(),
-                    layout: None,
-                },
-            ],
-        )
-        .unwrap();
-
-        let panels = mgr.panels_for_dashboard(dash_id);
-        assert_eq!(panels.len(), 2);
-        // Both panels span the full 12-column row, stacked vertically.
-        assert_eq!(panels[0].grid_column, 0);
-        assert_eq!(panels[0].grid_row, 0);
-        assert_eq!(panels[0].grid_width, 12);
-        assert_eq!(panels[0].grid_height, 4);
-        assert_eq!(panels[1].grid_column, 0);
-        assert_eq!(panels[1].grid_row, 4);
-        assert_eq!(panels[1].grid_width, 12);
-        assert_eq!(panels[1].grid_height, 4);
-    }
-
-    /// Rows a past bug stored twice for one chart: removing the panel removes them
-    /// all, or the hidden one would come back on the next open.
-    #[test]
-    fn removing_a_panel_removes_the_other_rows_of_its_chart() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let dash_id = mgr
-            .create_dashboard(
-                "D".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-        let (twice, other) = (Uuid::new_v4(), Uuid::new_v4());
-        let chart = |saved_chart_id| DashboardPanelDraft::Chart {
-            saved_chart_id,
-            layout: None,
+        let Some(dashboard) = write.dashboard else {
+            return self.store_panels(dashboard_id, panels);
         };
 
-        mgr.append_panels(dash_id, vec![chart(twice), chart(other), chart(twice)])
-            .unwrap();
-        mgr.remove_panel(dash_id, 0).unwrap();
+        let panel_dtos: Vec<DashboardPanelDto> = panels.iter().map(panel_to_dto).collect();
+        self.dashboards_repo
+            .upsert_with_panels(&dashboard_to_dto(&dashboard), &panel_dtos)?;
 
-        let left: Vec<_> = mgr
-            .panels_for_dashboard(dash_id)
-            .iter()
-            .map(|p| (p.panel_index, p.saved_chart_id()))
-            .collect();
-        assert_eq!(left, [(0, Some(other))]);
-    }
-
-    mod move_to_12_columns;
-    mod remove_keeps_layout;
-    mod shown_panels;
-    mod upsert_keeps_panels;
-
-    #[test]
-    fn test_append_panels_with_layout_override_preserves_exact_positions() {
-        // P3 regression guard: the save-as-editable flow calls append_panels with
-        // DraftGridLayout on every panel (mirroring the driver's default dashboard
-        // descriptor). If the positions are not preserved verbatim the rendered
-        // dashboard shows visually overlapping panels.
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let dash_id = mgr
-            .create_dashboard(
-                "PG editable copy".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        // Mirror the PG default layout from PgInstanceCatalog::static_default_dashboard():
-        //   panel 0: col=0, row=0, w=6, h=3
-        //   panel 1: col=6, row=0, w=6, h=3
-        //   panel 2: col=0, row=3, w=6, h=3
-        //   panel 3: col=6, row=3, w=6, h=3
-        //   panel 4: col=0, row=6, w=12, h=4  (full-width inspector)
-        let layouts = [
-            DraftGridLayout {
-                grid_row: 0,
-                grid_column: 0,
-                grid_width: 6,
-                grid_height: 3,
-            },
-            DraftGridLayout {
-                grid_row: 0,
-                grid_column: 6,
-                grid_width: 6,
-                grid_height: 3,
-            },
-            DraftGridLayout {
-                grid_row: 3,
-                grid_column: 0,
-                grid_width: 6,
-                grid_height: 3,
-            },
-            DraftGridLayout {
-                grid_row: 3,
-                grid_column: 6,
-                grid_width: 6,
-                grid_height: 3,
-            },
-            DraftGridLayout {
-                grid_row: 6,
-                grid_column: 0,
-                grid_width: 12,
-                grid_height: 4,
-            },
-        ];
-
-        let drafts: Vec<DashboardPanelDraft> = layouts
-            .iter()
-            .enumerate()
-            .map(|(i, layout)| {
-                if i == 4 {
-                    DashboardPanelDraft::Inspector {
-                        metric_id: "pg_active_connections".to_string(),
-                        layout: Some(layout.clone()),
-                    }
-                } else {
-                    DashboardPanelDraft::Chart {
-                        saved_chart_id: Uuid::new_v4(),
-                        layout: Some(layout.clone()),
-                    }
-                }
-            })
-            .collect();
-
-        mgr.append_panels(dash_id, drafts).unwrap();
-
-        let panels = mgr.panels_for_dashboard(dash_id);
-        assert_eq!(panels.len(), 5, "all five panels must be persisted");
-
-        for (i, (panel, expected)) in panels.iter().zip(layouts.iter()).enumerate() {
-            assert_eq!(
-                panel.grid_row, expected.grid_row,
-                "panel {i}: grid_row mismatch — panels would overlap"
-            );
-            assert_eq!(
-                panel.grid_column, expected.grid_column,
-                "panel {i}: grid_column mismatch — panels would overlap"
-            );
-            assert_eq!(
-                panel.grid_width, expected.grid_width,
-                "panel {i}: grid_width mismatch — panels would overlap"
-            );
-            assert_eq!(
-                panel.grid_height, expected.grid_height,
-                "panel {i}: grid_height mismatch — panels would overlap"
-            );
+        if let Some(existing) = self.dashboards.iter_mut().find(|d| d.id == dashboard_id) {
+            *existing = dashboard;
         }
-    }
-
-    #[test]
-    fn test_update_panel_position_clamps_and_persists() {
-        let (mut mgr, rt) = make_manager_with_rt();
-        let profile_id = insert_profile(&rt);
-        let dash_id = mgr
-            .create_dashboard(
-                "D".to_string(),
-                None,
-                profile_id,
-                None,
-                SavedChartRefreshPolicy::Off,
-            )
-            .unwrap();
-
-        mgr.append_panels(
-            dash_id,
-            vec![DashboardPanelDraft::Chart {
-                saved_chart_id: Uuid::new_v4(),
-                layout: None,
-            }],
-        )
-        .unwrap();
-
-        // Request out-of-range values; expect clamping.
-        mgr.update_panel_position(dash_id, 0, 99, 5, 0, 999)
-            .unwrap();
-        let panel = &mgr.panels_for_dashboard(dash_id)[0];
-        assert_eq!(panel.grid_column, 11);
-        assert_eq!(panel.grid_row, 5);
-        assert_eq!(panel.grid_width, 1);
-        assert_eq!(panel.grid_height, 12);
-    }
-
-    /// Design test #31: replace_panels is atomic; cache is updated only on
-    /// success.
-    ///
-    /// We trigger a FK violation by using a dashboard_id that does not match
-    /// the panel's dashboard_id in the DTO. However, SQLite FK enforcement
-    /// on `viz_dashboard_panels` only checks the `dashboard_id → viz_dashboards`
-    /// relationship. A simpler way to force failure is to use `grid_width = 0`
-    /// which violates the `CHECK (grid_width >= 1)` constraint.
-    #[test]
-    fn test_replace_panels_atomic_cache_update() {
-        let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let dashboards_repo = Arc::new(DashboardsRepository::new(Arc::clone(&conn)));
-        let panels_repo = Arc::new(DashboardPanelsRepository::new(Arc::clone(&conn)));
-        let mut manager =
-            DashboardManager::new(Arc::clone(&dashboards_repo), Arc::clone(&panels_repo));
-
-        let dashboard = sample_dashboard("test");
-        let dashboard_id = dashboard.id;
-        manager
-            .upsert_dashboard(dashboard)
-            .expect("upsert should persist the dashboard");
-
-        let chart_id1 = Uuid::new_v4();
-        let chart_id2 = Uuid::new_v4();
-
-        // Insert 2 valid panels.
-        let initial_panels = vec![
-            sample_panel(dashboard_id, chart_id1, 0),
-            sample_panel(dashboard_id, chart_id2, 1),
-        ];
-        manager
-            .replace_panels(dashboard_id, initial_panels)
-            .unwrap();
-        assert_eq!(manager.panels_for_dashboard(dashboard_id).len(), 2);
-
-        // Attempt replace with an invalid panel (grid_width = 0 → CHECK violation).
-        let bad_panel = DashboardPanel {
-            dashboard_id,
-            panel_index: 0,
-            kind: DashboardPanelKind::Chart {
-                saved_chart_id: Uuid::new_v4(),
-            },
-            title_override: None,
-            grid_row: 0,
-            grid_column: 0,
-            grid_width: 0, // violates CHECK (grid_width >= 1)
-            grid_height: 3,
-        };
-        let result = manager.replace_panels(dashboard_id, vec![bad_panel]);
-
-        // The repo write must have failed.
-        assert!(result.is_err(), "bad panel must return Err");
-
-        // The in-memory cache must still have the original 2 panels.
-        assert_eq!(
-            manager.panels_for_dashboard(dashboard_id).len(),
-            2,
-            "cache must not be updated on failure"
-        );
+        self.panels.insert(dashboard_id, panels);
+        Ok(())
     }
 }

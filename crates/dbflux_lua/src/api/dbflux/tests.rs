@@ -299,6 +299,23 @@ fn env_get_allows_unrelated_vars() {
     assert_eq!(value.as_deref(), Some("visible"));
 }
 
+#[expect(
+    unsafe_code,
+    reason = "set_var/remove_var are unsafe since edition 2024; nextest runs each test in its own process"
+)]
+#[test]
+fn secret_provider_token_is_hidden_from_env_get() {
+    unsafe { std::env::set_var("DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN", "should-be-blocked") };
+    let lua = make_env_lua();
+    let value: Option<String> = lua
+        .load("return dbflux.env.get('DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN')")
+        .eval()
+        .unwrap();
+    unsafe { std::env::remove_var("DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN") };
+
+    assert_eq!(value, None);
+}
+
 // =========================================================================
 // Child environment of dbflux.process.run
 // =========================================================================
@@ -377,6 +394,7 @@ fn process_run_child_does_not_see_parent_secrets() {
             "AWS_SECRET_ACCESS_KEY",
             "SSH_AUTH_SOCK",
             "DBFLUX_IPC_TOKEN",
+            "DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN",
             "DBFLUX_LUA_CANARY",
             "LC_DBFLUX_TOKEN",
             "LC_MEASUREMENT",
@@ -386,6 +404,7 @@ fn process_run_child_does_not_see_parent_secrets() {
         ("AWS_SECRET_ACCESS_KEY", "lua-canary-aws"),
         ("SSH_AUTH_SOCK", "/tmp/lua-canary.sock"),
         ("DBFLUX_IPC_TOKEN", "lua-canary-ipc"),
+        ("DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN", "lua-canary-secret"),
         ("DBFLUX_LUA_CANARY", "lua-canary"),
         ("LC_DBFLUX_TOKEN", "lua-canary-lc"),
         ("LC_MEASUREMENT", "C"),
@@ -398,6 +417,7 @@ fn process_run_child_does_not_see_parent_secrets() {
         "AWS_SECRET_ACCESS_KEY",
         "SSH_AUTH_SOCK",
         "DBFLUX_IPC_TOKEN",
+        "DBFLUX_SECRET_PROVIDER_RPC_AUTH_TOKEN",
         "DBFLUX_LUA_CANARY",
         "LC_DBFLUX_TOKEN",
     ] {
@@ -585,6 +605,10 @@ fn resolve_program_in_path_cases() {
         let result = resolve_program_in_path("definitely-not-here-xyz");
         assert!(result.is_none(), "absent program must return None");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&empty);
     }
 
@@ -611,6 +635,10 @@ fn resolve_program_in_path_cases() {
                 "exec binary must be found"
             );
 
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -628,6 +656,10 @@ fn resolve_program_in_path_cases() {
             let result = resolve_program_in_path("fakeprog");
             assert!(result.is_none(), "non-executable file must not be returned");
 
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

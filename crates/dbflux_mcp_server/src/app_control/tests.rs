@@ -380,3 +380,115 @@ async fn a_reply_read_once_the_deadline_is_spent_is_not_visible() {
         "a reply read at the deadline is not in time"
     );
 }
+
+fn daemon_state() -> crate::state::ServerState {
+    let mut state = crate::governance::tests::create_test_state();
+    state.egress = dbflux_core::EgressMode::Daemon(None);
+    state
+}
+
+#[tokio::test]
+async fn a_daemon_state_has_no_app_control_client_to_reach_a_gui() {
+    let daemon = daemon_state();
+    let client = AppControlClient::for_state(&daemon);
+    assert!(
+        !client.can_reach_gui(),
+        "a daemon has no GUI, so its client has no transport (C6)"
+    );
+    // The token file and the socket are never consulted: even where a GUI
+    // answers on its socket and the token file exists, the request
+    // returns before either is touched.
+    assert!(client.request(ping(), 1).await.is_none());
+
+    let reporter = crate::execution::report::McpExecutionReporter::with_client(
+        std::sync::Arc::new(AppControlClient::for_state(&daemon)),
+    );
+    assert!(!reporter.can_reach_gui());
+
+    #[cfg(feature = "telemetry")]
+    {
+        let usage = crate::telemetry_usage::McpToolUsageClient::new(&daemon);
+        assert!(!usage.can_reach_gui());
+        assert!(usage.begin().await.is_none());
+    }
+}
+
+#[test]
+fn a_desktop_state_keeps_its_app_control_client() {
+    let state = crate::governance::tests::create_test_state();
+    assert!(AppControlClient::for_state(&state).can_reach_gui());
+}
+
+/// Sends one request to a real socket whose server must belong to `owner`,
+/// answering it when it arrives. Returns the reply and the request's token.
+#[cfg(unix)]
+async fn request_to_socket(
+    label: &str,
+    owner: dbflux_ipc::ServerOwner,
+) -> (Option<IpcResponse>, Vec<u8>) {
+    use interprocess::local_socket::ListenerOptions;
+    use interprocess::local_socket::tokio::prelude::*;
+
+    dbflux_ipc::socket::isolate_ipc_dir_for_tests().expect("private test ipc dir");
+    let socket = dbflux_ipc::rpc_driver_socket(&format!(
+        "dbflux-mcp-owner-{label}-{}.sock",
+        std::process::id()
+    ))
+    .expect("socket");
+    let listener = ListenerOptions::new()
+        .name(socket.name().expect("socket name"))
+        .create_tokio()
+        .expect("bind test listener");
+
+    let server = async {
+        let mut stream = listener.accept().await.expect("accept");
+        let mut received = vec![0u8; 4];
+        if stream.read_exact(&mut received).await.is_err() {
+            return Vec::new();
+        }
+        let length = u32::from_le_bytes(received[..4].try_into().expect("length prefix"));
+        received.resize(4 + length as usize, 0);
+        stream.read_exact(&mut received[4..]).await.expect("frame");
+
+        let request: AppControlRequest = recv_app_control_msg(&mut received.as_slice())
+            .await
+            .expect("decode request");
+        let reply = AppControlResponse::ok(
+            request.request_id,
+            IpcResponse::Pong {
+                version: "fixture".into(),
+            },
+        );
+        send_app_control_msg(&mut stream, &reply)
+            .await
+            .expect("write reply");
+        received
+    };
+    let client = request_within(
+        async { Ok(TOKEN.into()) },
+        socket.connect_async_owned_by(owner),
+        ping(),
+        1,
+    );
+
+    let (reply, received) = tokio::join!(client, server);
+    (reply, received)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gui_owned_by_this_user_is_answered() {
+    let (reply, received) = request_to_socket("same", dbflux_ipc::ServerOwner::CURRENT_USER).await;
+    assert!(matches!(reply, Some(IpcResponse::Pong { .. })));
+    assert!(!received.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gui_owned_by_another_user_receives_nothing() {
+    let another_user =
+        dbflux_ipc::ServerOwner::uid(dbflux_ipc::daemon_socket::current_uid().wrapping_add(1));
+    let (reply, received) = request_to_socket("other", another_user).await;
+    assert!(reply.is_none());
+    assert!(received.is_empty(), "{} bytes written", received.len());
+}

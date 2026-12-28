@@ -9,6 +9,7 @@ use interprocess::local_socket::Stream as IpcStream;
 
 use crate::auth::{SECRET_PROVIDER_RPC_AUTH_TOKEN_ENV, process_auth_token};
 use crate::auth_provider_client::IpcServiceLaunchConfig;
+use crate::peer_owner::ServerOwner;
 use crate::socket::{pass_ipc_dir_to, secret_provider_socket};
 
 const UNMANAGED_STARTUP_WAIT: Duration = Duration::from_millis(2_000);
@@ -88,9 +89,9 @@ pub(super) fn validate_socket_id(socket_id: &str) -> Result<(), DbError> {
 }
 
 #[allow(clippy::result_large_err)]
-pub(super) fn connect(socket_id: &str) -> Result<IpcStream, DbError> {
+pub(super) fn connect(socket_id: &str, owner: ServerOwner) -> Result<IpcStream, DbError> {
     secret_provider_socket(socket_id)
-        .and_then(|socket| socket.connect())
+        .and_then(|socket| socket.connect_owned_by(owner))
         .map_err(|error| DbError::connection_failed(error.to_string()))
 }
 

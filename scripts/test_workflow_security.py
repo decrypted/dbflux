@@ -41,7 +41,17 @@ UPSTREAM_ONLY = {
 }
 # Run only on upstream's main/dev events, publish nothing and skip cleanly without upstream's
 # secrets; GitHub keeps tests/style disabled in the fork.
-UPSTREAM_HARMLESS = {"installer.yml", "tests.yml", "style.yml"}
+# signing-check carries its own repository guard next to an event condition.
+UPSTREAM_HARMLESS = {
+    "installer.yml",
+    "tests.yml",
+    "style.yml",
+    "codeql.yml",
+    "headless-packaging.yml",
+    "signing-check.yml",
+}
+# Reusable, and called only by UPSTREAM_ONLY workflows (the headless server binaries).
+UPSTREAM_REUSABLE = {"build-server.yml"}
 FORK_REACHABLE = FORK | REUSABLE
 
 KEY_NAMES = re.compile(r"\bGPG_(?:PRIVATE_KEY|PASSPHRASE)\b")
@@ -142,7 +152,7 @@ def build_calls(workflow):
 class WorkflowInventoryTests(unittest.TestCase):
     def test_every_workflow_is_classified(self):
         present = {path.name for path in WORKFLOWS.iterdir() if path.suffix in (".yml", ".yaml")}
-        known = FORK | REUSABLE | UPSTREAM_ONLY | UPSTREAM_HARMLESS
+        known = FORK | REUSABLE | UPSTREAM_ONLY | UPSTREAM_HARMLESS | UPSTREAM_REUSABLE
         self.assertEqual(
             present - known, set(),
             "New workflow file(s): add a repository guard if they publish or need upstream secrets, "
@@ -221,11 +231,16 @@ class SigningKeyTests(unittest.TestCase):
         self.assertIs(sign_input["default"], True, "upstream's callers keep signing in the build")
         for secret in ("GPG_PRIVATE_KEY", "GPG_PASSPHRASE"):
             self.assertIs(spec["secrets"][secret]["required"], False)
+        self.assertEqual(build["jobs"]["sign"].get("if"), "inputs.sign_in_build")
         for job_name, job in build["jobs"].items():
+            if job_name == "sign":
+                self.assertFalse(any("cargo" in script(step) for step in steps(job)))
+                continue
+            with self.subTest(job=job_name):
+                self.assertFalse(holds_key(job), "a job that compiles never sees the key")
             for step in steps(job):
-                if mentions(step, KEY_NAMES) or "import-gpg" in action(step) or SIGNING_COMMAND.search(script(step)):
-                    with self.subTest(job=job_name, step=step.get("name")):
-                        self.assertEqual(step.get("if"), "inputs.sign_in_build")
+                with self.subTest(job=job_name, step=step.get("name")):
+                    self.assertIsNone(SIGNING_COMMAND.search(script(step)))
         for caller in ("release.yml", "nightly.yml"):
             for job in build_calls(load(caller)).values():
                 self.assertNotIn("sign_in_build", job.get("with", {}), caller)
@@ -245,6 +260,12 @@ class GuardTests(unittest.TestCase):
     def test_upstream_only_workflows_never_run_in_the_fork(self):
         for name in UPSTREAM_ONLY:
             self.assert_guarded(name, UPSTREAM_GUARD)
+
+    def test_upstream_reusable_workflows_are_called_only_by_guarded_ones(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            called = {str(job.get("uses", "")).rsplit("/", 1)[-1] for job in load(path.name)["jobs"].values()}
+            if called & UPSTREAM_REUSABLE:
+                self.assertIn(path.name, UPSTREAM_ONLY)
 
     def test_fork_workflows_never_run_upstream(self):
         for name in FORK:

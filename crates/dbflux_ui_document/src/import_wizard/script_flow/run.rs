@@ -38,6 +38,9 @@ struct RunPlan {
     snippet: Arc<std::sync::Mutex<String>>,
     audit: AuditTarget,
     facts: RunFacts,
+    /// The classes of the script's statements, which the environment rule
+    /// decides on.
+    script_classes: Vec<(dbflux_core::ExecutionClassification, usize)>,
 }
 
 impl ImportWizard {
@@ -60,6 +63,26 @@ impl ImportWizard {
             cx.notify();
             return;
         };
+
+        let classes: Vec<_> = plan
+            .script_classes
+            .iter()
+            .map(|(class, _)| *class)
+            .collect();
+        let allowed = self.profile_id.is_none_or(|profile_id| {
+            crate::data_grid_panel::environment_write::environment_allows_classes(
+                &self.app_state,
+                profile_id,
+                &classes,
+                &plan.facts.file_name,
+                cx,
+            )
+        });
+        if !allowed {
+            self.return_to_configure();
+            cx.notify();
+            return;
+        }
 
         let (task_id, cancel_token) = self.begin_script_task(cx);
         self.step = WizardStep::Running;
@@ -87,6 +110,7 @@ impl ImportWizard {
                 statements: flow.summary.statement_count,
                 destructive_statements: flow.summary.destructive_count,
             },
+            script_classes: flow.summary.by_classification.clone(),
             script: Arc::clone(&flow.script),
             transaction_offered: rules.transactions_supported && rules.self_managed.is_none(),
             snippet: Arc::clone(&flow.snippet),
@@ -184,6 +208,7 @@ impl ImportWizard {
                 transaction_offered,
                 snippet,
                 audit,
+                script_classes: _,
                 facts,
             } = plan;
 
@@ -202,11 +227,12 @@ impl ImportWizard {
                 })
                 .await;
 
-            let (result, cleanup_error) = match session_run {
+            let (result, cleanup_error, gaps) = match session_run {
                 SessionRun::Ran {
                     result,
                     cleanup_error,
-                } => (result, cleanup_error),
+                    gaps,
+                } => (result, cleanup_error, gaps),
                 SessionRun::OpenFailed(error) => {
                     let resolution = resolve_session_open_failure(&error);
                     let events = session_open_failure_events(&audit, &facts, &error, now_millis());
@@ -221,6 +247,7 @@ impl ImportWizard {
             if let Some(error) = cleanup_error {
                 cx.update(|cx| report_session_cleanup_failure(&error, cx));
             }
+            crate::result_warnings::report_audit_gaps_async(&gaps, cx);
 
             let events = run_events(&audit, &facts, &result, now_millis());
             let implicit_commit_line = result
@@ -310,6 +337,9 @@ pub(in crate::import_wizard) enum SessionRun {
         result: Result<ScriptReport, ScriptError>,
         /// The session could not be released cleanly after the run.
         cleanup_error: Option<Box<DbError>>,
+        /// What the machine ran the script's statements without an audit row
+        /// for: each distinct gap once.
+        gaps: Vec<dbflux_core::AuditGap>,
     },
     /// No session could be opened, so nothing ran.
     OpenFailed(Box<DbError>),
@@ -341,11 +371,13 @@ pub(in crate::import_wizard) fn run_in_session(
     let result = run_script(scoped.as_ref(), script, options, on_progress, cancel);
 
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    let gaps = scoped.take_gaps();
     let cleanup_error = scope.finish(Ok(())).err().map(Box::new);
 
     SessionRun::Ran {
         result,
         cleanup_error,
+        gaps,
     }
 }
 

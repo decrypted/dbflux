@@ -90,6 +90,15 @@ Linux 107 字节，macOS 103 字节。
 主机正常退出时会删除其 Socket 文件。崩溃的主机遗留的同一用户的 Socket 文件会在下次绑定时被替换；
 正在使用的 Socket 或非 Socket 文件永远不会被删除。
 
+### 谁可以拥有服务 Socket
+
+Socket 名称是可预测的，并且在 Linux 上没有文件权限，因此其他本地用户可能抢先绑定。在 Linux 和 macOS 上，DBFlux 在写入任何内容（包括认证令牌）之前，会向内核查询在该 Socket 上监听的进程属于哪个用户。如果不是运行 DBFlux 的用户，或者无法查明，DBFlux 会报错并关闭连接。这适用于驱动、认证提供者、密钥提供者和 app-control 连接。
+
+- 外部启动的服务须以与 DBFlux 相同的用户运行。以 `root` 或服务账户运行的服务会被拒绝。
+- 由系统服务管理器进行 Socket 激活的 Socket 归 `root` 所有，会被拒绝；请使用用户单元。
+- 在 Linux 上，如果从 DBFlux 的 PID 命名空间看不到服务进程（例如 DBFlux 在容器中运行而服务不在其中），或者服务的用户在 DBFlux 的用户命名空间中没有映射，则无法识别该服务，会被拒绝。
+- 不检查 Windows 命名管道。
+
 ## 运行时配置
 
 主存储位置：`~/.local/share/dbflux/dbflux.db`（`cfg_services`、`cfg_service_args`、`cfg_service_env`）
@@ -345,6 +354,8 @@ DBFlux 中显示的连接表单由 `Hello` 返回的 `form_definition` 构建而
 - 连接或保存时，DBFlux 通过 `OpenSession` 配置文件 JSON 中的 `DbConfig::External.values` 发送收集到的值。
 
 若 `form_definition.tabs` 为空，连接表单将不显示任何驱动特有的输入项。
+
+`icon` 为 `Startup` 的分区声明其字段会在打开连接时执行或加载内容。除非用户允许，DBFlux 会从导入的连接中去掉这些字段，因此请把此类字段都放在该分区中。`AuthProfileRef` 类型的字段按同样方式处理。
 
 ## 会话生命周期
 

@@ -40,14 +40,16 @@ pub use auth::{
 pub use config::{
     AccentColor, AppConfig, AppConfigWarning, AppStyle, DangerousAction, DriverKey,
     EXTERNAL_SERVICES_CONFIG_KEY, EffectiveSettings, ExternalScriptRoot, GeneralSettings,
-    GlobalOverrides, GovernanceSettings, InterfaceSizeChange, LoadedAppConfig, MountedScriptRoot,
-    PolicyRoleConfig, RefreshPolicy, RefreshPolicySetting, RpcServiceKind, ScriptEntry,
-    ScriptRootAvailability, ScriptsDirectory, ScriptsScan, ScriptsScanRequest, ScrollbarVisibility,
-    ServiceConfig, ServiceRpcApiContract, StartupFocus, ThemeSetting, ToolPolicyConfig,
-    TrustedClientConfig, all_script_extensions, driver_maps_differ, filter_entries,
-    hook_script_path, is_openable_script, migrate_app_config, script_content_sha256,
+    GlobalOverrides, GovernanceSettings, InterfaceSizeChange, KeyHintOrderSetting,
+    KeyHintScopeSetting, KeyHintStyleSetting, LoadedAppConfig, MountedScriptRoot, PolicyRoleConfig,
+    RefreshPolicy, RefreshPolicySetting, RpcServiceKind, ScriptEntry, ScriptRootAvailability,
+    ScriptsDirectory, ScriptsScan, ScriptsScanRequest, ScrollbarVisibility, ServiceConfig,
+    ServiceRpcApiContract, StartupFocus, ThemeSetting, ToolPolicyConfig, TrustedClientConfig,
+    all_script_extensions, driver_maps_differ, filter_entries, hook_script_path,
+    is_openable_script, migrate_app_config, script_content_sha256,
 };
 
+pub use connection::daemon_egress;
 pub use connection::manager::FencedTableDetailsFailure;
 #[allow(deprecated)]
 pub use connection::{
@@ -57,31 +59,47 @@ pub use connection::{
     ConnectionMcpPolicyBinding, ConnectionProfile, ConnectionResolutionError, ConnectionTree,
     ConnectionTreeManager, ConnectionTreeNode, ConnectionTreeNodeKind, DatabaseConnection,
     DatabaseRefreshGuard, DbConfig, DbKind, DefaultMutationPolicyResolver, DetachedProcessHandle,
-    DetachedProcessReceiver, DetachedProcessSender, ExecutionContext, ExecutionSourceContext,
-    FencedTableDetailsParams, FetchCollectionChildrenParams, FetchCollectionChildrenResult,
-    FetchDatabaseListParams, FetchDatabaseSchemaParams, FetchDatabaseSchemaResult,
-    FetchExplicitDatabaseSchemaParams, FetchSchemaColumnsParams, FetchSchemaColumnsResult,
-    FetchSchemaForeignKeysParams, FetchSchemaForeignKeysResult, FetchSchemaIndexesParams,
-    FetchSchemaIndexesResult, FetchSchemaRoutinesParams, FetchSchemaRoutinesResult,
-    FetchSchemaTypesParams, FetchSchemaTypesResult, FetchTableDetailsParams,
-    FetchTableDetailsResult, FetchedDatabaseList, FetchedExplicitDatabaseSchema,
-    FetchedTableDetails, GuardedDatabaseConnectionInstall, GuardedInstalledDatabaseConnection,
-    HookContext, HookExecution, HookExecutionContext, HookExecutionMode, HookExecutor,
-    HookFailureMode, HookKind, HookPhase, HookPhaseOutcome, HookResult, HookRunner, Identifiable,
-    InfluxVersion, InstallDatabaseConnectionOutcome, ItemManager, LuaCapabilities,
-    MetricQuerySeries, MutationPolicy, NavigatorView, OffRuntimeDrop, OutputEvent, OutputReceiver,
-    OutputSender, OutputStreamKind, OwnedCacheEntry, PrepareConnectError, ProcessContainment,
-    ProcessExecutionError, ProcessExecutor, ProfileManager, ProfilePolicyResolver, ProxyAuth,
-    ProxyKind, ProxyManager, ProxyProfile, ReadOnlyReason, RedisKeyCache, RedisKeyCacheEntry,
-    RefreshViewsParams, RefreshedViews, ResolvedProxy, SchemaCacheKey, ScriptLanguage,
-    ScriptSource, SshAuthMethod, SshTunnelConfig, SshTunnelManager, SshTunnelProfile, SslInfo,
-    SslMode, StaleFetchReason, StaleInstallReason, SwitchDatabaseParams, SwitchDatabaseResult,
-    SwitchRegionParams, SwitchRegionResult, TableDetailsPrepareError, TestConnectionResult,
-    TreeLoadResult, TreeStore, WritePrivilege, compose_mutation_policy, detached_process_channel,
+    DetachedProcessReceiver, DetachedProcessSender, EnvironmentAudit, EnvironmentCatalog,
+    EnvironmentDecision, EnvironmentDefinition, EnvironmentRef, EnvironmentRefusal,
+    EnvironmentRule, EnvironmentTaggedSink, EnvironmentTone, ExecutionContext,
+    ExecutionSourceContext, FencedTableDetailsParams, FetchCollectionChildrenParams,
+    FetchCollectionChildrenResult, FetchDatabaseListParams, FetchDatabaseSchemaParams,
+    FetchDatabaseSchemaResult, FetchExplicitDatabaseSchemaParams, FetchSchemaColumnsParams,
+    FetchSchemaColumnsResult, FetchSchemaForeignKeysParams, FetchSchemaForeignKeysResult,
+    FetchSchemaIndexesParams, FetchSchemaIndexesResult, FetchSchemaRoutinesParams,
+    FetchSchemaRoutinesResult, FetchSchemaTypesParams, FetchSchemaTypesResult,
+    FetchTableDetailsParams, FetchTableDetailsResult, FetchedDatabaseList,
+    FetchedExplicitDatabaseSchema, FetchedTableDetails, GuardedDatabaseConnectionInstall,
+    GuardedInstalledDatabaseConnection, HookContext, HookExecution, HookExecutionContext,
+    HookExecutionMode, HookExecutor, HookFailureMode, HookKind, HookPhase, HookPhaseOutcome,
+    HookResult, HookRunner, Identifiable, InfluxVersion, InstallDatabaseConnectionOutcome,
+    ItemManager, LuaCapabilities, MetricQuerySeries, MutationPolicy, NavigatorView, OffRuntimeDrop,
+    OutputEvent, OutputReceiver, OutputSender, OutputStreamKind, OwnedCacheEntry,
+    PrepareConnectError, ProcessContainment, ProcessExecutionError, ProcessExecutor,
+    ProfileManager, ProfilePolicyResolver, ProxyAuth, ProxyKind, ProxyManager, ProxyProfile,
+    ReadOnlyReason, RedisKeyCache, RedisKeyCacheEntry, RefreshViewsParams, RefreshedViews,
+    ResolvedProxy, SchemaCacheKey, ScriptLanguage, ScriptSource, SshAuthMethod, SshTunnelConfig,
+    SshTunnelManager, SshTunnelProfile, SslInfo, SslMode, StaleFetchReason, StaleInstallReason,
+    SwitchDatabaseParams, SwitchDatabaseResult, SwitchRegionParams, SwitchRegionResult,
+    TableDetailsPrepareError, TestConnectionResult, TreeLoadResult, TreeSnapshotSink, TreeStore,
+    WritePrivilege, compose_mutation_policy, decide_environment_rule, detached_process_channel,
     execute_streaming_process, host_matches_no_proxy, output_channel, ssl_mode_from_id,
-    ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert, ssl_mode_requires_root_cert,
+    ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert,
+    ssl_mode_id_verifies_server_identity, ssl_mode_requires_root_cert,
+};
+pub use connection::{ConnectionOrigin, ConnectionRuntime, GeneratedPassword};
+
+pub use connection::{
+    CheckOutcome, CheckResult, CheckSummary, DiagnosticGroup, DiagnosticProbe, DiagnosticReport,
+    DiagnosticStep, DiagnosticVerdict, EnglishReportText, OutcomeCounts, PrivilegeObservation,
+    ReportLabel, ReportText, SuggestedFix, TlsObservation, redact_text as redact_diagnostic_text,
 };
 
+pub use connection::carried_files::{CarriedFileKind, MAX_CARRIED_FILE_BYTES};
+pub use connection::{
+    DaemonEgressMode, EgressFailure, EgressMode, EgressPlan, EgressTransport, ProvidedStream,
+    StreamDialer, TransportKind, TransportRoute, own_listening_tcp_sockets,
+};
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
 
 pub use connection::{
@@ -146,6 +164,7 @@ pub use core::{
     WaitingWork, WorkGate, WorkLane, WorkLimits, WorkPermit, WorkPriority, WorkRefusal,
     WorkRequest, WorkTicket,
 };
+pub use core::{is_windows_device, safe_file_name, safe_launch_file_name};
 
 pub use data::{AggregatePipelineError, CollectionAggregateRequest, parse_aggregate_pipeline};
 pub use data::{
@@ -191,12 +210,12 @@ pub use driver::{
     DriverLimits, DriverMetadata, DriverMetadataBuilder, EditorLanguageProfile,
     ExecutionClassification, ExportFieldHint, FieldEquals, FieldExportTransform, FormFieldDef,
     FormFieldKind, FormSection, FormSectionIcon, FormTab, FormValues, Icon, IsolationLevel,
-    MutationCapabilities, NativeConsoleProfile, OperationClassifier, OrderByMode, PaginationStyle,
-    QueryCapabilities, QueryLanguage, RefreshTrigger, SelectOption, SqlSplitOptions, SslCertFields,
-    SslModeKind, SslModeOption, SyntaxInfo, TransactionCapabilities, TransferFamily,
-    TransportWarning, WhereOperator, field, field_file_path, field_password, field_required,
-    field_use_uri, ssh_tab, transfer_compatible, when_checked, when_field_equals, when_unchecked,
-    with_default, with_help,
+    LocalAccess, MutationCapabilities, NativeConsoleProfile, OperationClassifier, OrderByMode,
+    PaginationStyle, QueryCapabilities, QueryLanguage, RefreshTrigger, SelectOption,
+    SqlSplitOptions, SslCertFields, SslModeKind, SslModeOption, SyntaxInfo,
+    TransactionCapabilities, TransferFamily, TransportWarning, WhereOperator, field,
+    field_file_path, field_password, field_required, field_use_uri, is_network_share_path, ssh_tab,
+    transfer_compatible, when_checked, when_field_equals, when_unchecked, with_default, with_help,
 };
 pub use driver::{
     default_ssl_mode, find_ssl_mode, is_loopback_host, transport_warning,
@@ -208,11 +227,11 @@ pub use facade::{DangerousQuerySuppressions, SessionFacade};
 pub use query::types::ReadOnlyEnforcement;
 
 pub use query::{
-    ActiveQuery, AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin,
-    Assignment, AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
-    CollectionBrowseRequest, CollectionCountEstimate, CollectionCountRequest, CollectionRef,
-    CollectionTemplateRequest, ColumnKind, ColumnMeta, ColumnOrigin, ColumnRef, Comparator,
-    CountSpec, CreateTableSpec, DangerousQueryKind, DescribeRequest, Diagnostic,
+    AUDIT_GAP_METADATA_KEY, ActiveQuery, AggFn, AggregateFunction, AggregateRequest, AggregateSpec,
+    AliasOrigin, Assignment, AssignmentValue, AuditGap, BoolOp, ClassifiedMutation, CodeAction,
+    CodeActionEdit, CollectionBrowseRequest, CollectionCountEstimate, CollectionCountRequest,
+    CollectionRef, CollectionTemplateRequest, ColumnKind, ColumnMeta, ColumnOrigin, ColumnRef,
+    Comparator, CountSpec, CreateTableSpec, DangerousQueryKind, DescribeRequest, Diagnostic,
     DiagnosticSeverity, EditableBinding, EditorDiagnostic, ExplainFormat, ExplainRequest,
     FilterNode, GeneratedMutation, GeneratedQuery, GeneratorError, GroupByEntry, JoinFilterNode,
     JoinKind, JoinOn, JoinPredicate, JoinStep, LanguageService, LiteralValue, MutationCategory,
@@ -296,40 +315,45 @@ pub fn build_count_of_grouped_query(
 
 pub use schema::node_id as schema_node_id;
 pub use schema::{
-    CollectionChildInfo, CollectionChildrenCache, CollectionChildrenPage,
-    CollectionChildrenRequest, CollectionIndexInfo, CollectionInfo, CollectionPresentation,
-    ColumnDiff, ColumnInfo, ColumnSnapshot, ConstraintInfo, ConstraintKind, ContainerInfo,
-    CreationBlocker, CustomTypeInfo, CustomTypeKind, DataStructure, DatabaseInfo, DatabaseLayout,
-    DbSchemaInfo, DocumentSchema, FieldInfo, ForeignKeyBuilder, ForeignKeyInfo, IdentitySpec,
-    IndexBuilder, IndexData, IndexDirection, IndexInfo, IndexSnapshot, KeyInfo, KeySpaceInfo,
-    KeyValueSchema, MeasurementInfo, MetadataCompleteness, MissingCreationMetadata,
-    NEAREST_DISTANCE_COLUMN, NearestNeighborRequest, ObjectFacet, ObjectFolder, OrderResult,
-    ParseSchemaNodeIdError, PrimaryKeyCheck, PrimaryKeySpec, QueryTableRef, RelationKind,
-    RelationRef, RelationalSchema, RetentionPolicyInfo, RiskedChange, RoutineInfo, RoutineKind,
-    SchemaChange, SchemaColumnInfo, SchemaFingerprint, SchemaForeignKeyBuilder,
-    SchemaForeignKeyInfo, SchemaIndexBuilder, SchemaIndexInfo, SchemaNodeId, SchemaNodeKind,
-    SchemaSnapshot, SchemaSnapshotRecord, SnapshotDepth, TableAlterNormalizationError, TableChange,
+    ApplyOrderError, ApplyPhase, ApplyPlan, ApplyStep, CheckSnapshot, CollectionChildInfo,
+    CollectionChildrenCache, CollectionChildrenPage, CollectionChildrenRequest,
+    CollectionIndexInfo, CollectionInfo, CollectionPresentation, ColumnDiff, ColumnInfo,
+    ColumnRenameError, ColumnRenames, ColumnSnapshot, ConstraintInfo, ConstraintKind,
+    ContainerInfo, CreationBlocker, CustomTypeInfo, CustomTypeKind, DataStructure, DatabaseInfo,
+    DatabaseLayout, DbSchemaInfo, DocumentSchema, FieldInfo, ForeignKeyBuilder, ForeignKeyInfo,
+    ForeignKeySnapshot, IdentitySpec, IndexBuilder, IndexData, IndexDirection, IndexInfo,
+    IndexSnapshot, KeyInfo, KeySpaceInfo, KeyValueSchema, MeasurementInfo, MetadataCompleteness,
+    MissingCreationMetadata, NEAREST_DISTANCE_COLUMN, NearestNeighborRequest, ObjectFacet,
+    ObjectFolder, OrderResult, ParseSchemaNodeIdError, PrimaryKeyCheck, PrimaryKeySpec,
+    QueryTableRef, RelationKind, RelationRef, RelationalSchema, RetentionPolicyInfo, ReviewRow,
+    RiskedChange, RoutineInfo, RoutineKind, SchemaChange, SchemaColumnInfo, SchemaFingerprint,
+    SchemaForeignKeyBuilder, SchemaForeignKeyInfo, SchemaIndexBuilder, SchemaIndexInfo,
+    SchemaNodeId, SchemaNodeKind, SchemaRenames, SchemaSnapshot, SchemaSnapshotRecord,
+    SnapshotDepth, StepPart, StepSource, TableAlterNormalizationError, TableChange,
     TableCreationMetadata, TableInfo, TableStorageHint, TimeSeriesFacet, TimeSeriesFieldInfo,
-    TimeSeriesSchema, VectorDistance, VectorFacet, ViewInfo, category_collection_facets,
-    check_primary_key, classify_table_added, classify_table_removed, diff_schema, diff_table_info,
-    extract_referenced_tables, normalize_selected_table_alter, topological_order,
+    TimeSeriesSchema, UniqueSnapshot, VectorDistance, VectorFacet, ViewInfo,
+    category_collection_facets, check_primary_key, classify_table_added, classify_table_removed,
+    diff_schema, diff_schema_with_renames, diff_table_info, diff_table_info_with_renames,
+    extract_referenced_tables, normalize_selected_table_alter, plan_apply_order, topological_order,
 };
 
 pub use sql::{
-    AddColumnRequest, AddEnumValueRequest, AddForeignKeyRequest, AlterColumnRequest,
-    CodeGenCapabilities, CodeGenerator, CreateIndexRequest, CreateTypeRequest, DdlRejection,
-    DefaultSpec, DefaultSqlDialect, DropColumnRequest, DropForeignKeyRequest, DropIndexRequest,
-    DropTypeRequest, MutationTargetAlias, NoOpCodeGenerator, OwnedDefaultSpec, PlaceholderStyle,
-    PreparedTableAlter, ReindexRequest, SqlDialect, SqlGenerationOptions, SqlGenerationRequest,
-    SqlOperation, SqlQueryBuilder, SqlValueMode, TableAlterExpectedColumn, TableAlterOperation,
+    AddCheckRequest, AddColumnRequest, AddEnumValueRequest, AddForeignKeyRequest,
+    AddPrimaryKeyRequest, AddUniqueRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator,
+    CreateIndexRequest, CreateTypeRequest, DdlRejection, DefaultSpec, DefaultSqlDialect,
+    DropColumnRequest, DropForeignKeyRequest, DropIndexRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest, DropTypeRequest, MutationTargetAlias, NoOpCodeGenerator,
+    OwnedDefaultSpec, PlaceholderStyle, PreparedTableAlter, ReindexRequest, RenameColumnRequest,
+    SchemaEditUnavailable, SqlDialect, SqlGenerationOptions, SqlGenerationRequest, SqlOperation,
+    SqlQueryBuilder, SqlValueMode, TableAlterExpectedColumn, TableAlterOperation,
     TableAlterOutcome, TableAlterPlanner, TableAlterPreview, TableAlterRequest, TableAlterRoute,
     TransactionControl, TypeAttributeDefinition, TypeDefinition, TypeFamily,
     classify_sql_transaction_control, generate_create_table, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_sql,
     generate_truncate, generate_update_template, is_numeric_literal,
-    quote_double_quoted_identifier, quote_postgres_string_literal, type_family,
-    validate_check_condition, validate_column_type, validate_ddl_fragment,
-    validate_dialect_column_type,
+    quote_double_quoted_identifier, quote_postgres_string_literal, schema_edit_access, type_family,
+    validate_check_condition, validate_column_type, validate_constraint_columns,
+    validate_ddl_fragment, validate_dialect_column_type, validated_referential_action,
 };
 
 pub use pipeline::{
@@ -339,7 +363,7 @@ pub use pipeline::{
 pub use values::{
     CachedValue, CompositeValueResolver, DynParameterProvider, DynSecretProvider, FieldValue,
     ParameterProvider, ProviderError, ResolveContext, ResolvedValue, SecretProvider, ValueCache,
-    ValueCacheKey, ValueOrigin, ValueRef,
+    ValueCacheKey, ValueOrigin, ValueRef, expand_home_path,
 };
 
 pub use chrono;

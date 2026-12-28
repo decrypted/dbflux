@@ -41,7 +41,7 @@ struct RecordRow {
 }
 
 fn resolve_record_row(edit_buffer: &EditBuffer, visual_ix: usize) -> RecordRow {
-    let source = edit_buffer.compute_visual_order().get(visual_ix).copied();
+    let source = edit_buffer.visual_row_source(visual_ix);
     let state = match source {
         Some(VisualRowSource::Base(base_idx)) => edit_buffer.row_state(base_idx).clone(),
         Some(VisualRowSource::Insert(_)) => dbflux_core::RowState::PendingInsert,
@@ -204,6 +204,10 @@ fn render_record_header(visual_ix: usize, row_count: usize, cx: &App) -> AnyElem
 }
 
 /// Render the visible slice of fields for the record's uniform list.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn render_fields(
     state_entity: &Entity<DataTableState>,
     state: &DataTableState,

@@ -1,6 +1,10 @@
 //! Save and rename keep what hangs off a chart, and the panels that show it.
 
-use super::*;
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use super::manager::{manager_for_profile, sample_chart, sample_metric_chart, stored_context};
+use crate::saved_chart_manager::*;
+use dbflux_storage::test_support;
 
 /// Save and rename build the row from the cached chart, so what a chart can hold
 /// has to survive that trip, for every kind of source. Each table has to hold rows
@@ -16,24 +20,16 @@ fn test_save_and_rename_keep_every_child_table_of_each_source() {
         "viz_saved_chart_context_targets",
     ];
 
-    let rt = temp_storage();
-    let conn = rt
-        .viz_connection()
-        .expect("viz connection should open in test");
-    let profile_id = Uuid::new_v4();
-    insert_test_profile(&conn, profile_id);
-    let repo = Arc::new(SavedChartsRepository::new(Arc::clone(&conn)));
+    let (rt, repo, profile_id) = manager_for_profile();
 
     let counts = |chart_id: Uuid| -> [i64; 6] {
-        let locked = conn.lock().expect("lock connection");
         TABLES.map(|table| {
-            locked
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE chart_id = ?1"),
-                    [chart_id.to_string()],
-                    |row| row.get(0),
-                )
-                .expect("count")
+            test_support::query_i64(
+                &rt,
+                &format!("SELECT COUNT(*) FROM {table} WHERE chart_id = ?1"),
+                &[chart_id.to_string().into()],
+            )
+            .expect("count")
         })
     };
 
@@ -86,15 +82,15 @@ fn test_save_and_rename_keep_every_child_table_of_each_source() {
 #[test]
 fn test_save_and_rename_keep_the_panels_that_show_the_chart() {
     use crate::dashboard_manager::{DashboardManager, DashboardPanelDraft};
-    use dbflux_storage::repositories::viz_dashboard_panels::DashboardPanelsRepository;
-    use dbflux_storage::repositories::viz_dashboards::DashboardsRepository;
 
     let (rt, repo, profile_id) = manager_for_profile();
-    let conn = rt.viz_connection().expect("viz connection");
     let dashboards = || {
+        let repositories = rt
+            .shared_repositories()
+            .expect("shared repositories should open in test");
         DashboardManager::new(
-            Arc::new(DashboardsRepository::new(Arc::clone(&conn))),
-            Arc::new(DashboardPanelsRepository::new(Arc::clone(&conn))),
+            Arc::new(repositories.dashboards),
+            Arc::new(repositories.dashboard_panels),
         )
     };
 

@@ -739,6 +739,7 @@ fn removing_a_moved_panel_removes_its_own_slot(cx: &mut TestAppContext) {
     let (_host, dashboard, window) = moved_panels_dashboard(cx);
 
     window.update(|_, cx| dashboard.update(cx, |dashboard, cx| dashboard.remove_panel(0, cx)));
+    window.run_until_parked();
 
     let left: Vec<PanelGridPos> = window.update(|_, cx| {
         dashboard

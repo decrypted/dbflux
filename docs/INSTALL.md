@@ -12,6 +12,18 @@ curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/0xErwin1/dbflux/main/scripts/install.sh | bash -s -- --prefix ~/.local
 ```
 
+The tarball binary loads a few system libraries at startup: `libxcb`, `libxkbcommon`,
+`libxkbcommon-x11` and `libdbus-1`. Most desktops already have them; a minimal install
+may not. The installer checks the installed binary and prints the command that adds any
+that are missing, for example on Ubuntu or Debian:
+
+```bash
+sudo apt install libxcb1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3
+```
+
+The `.deb` and `.rpm` packages declare these libraries as dependencies, so the package
+manager installs them for you.
+
 ### AppImage (portable)
 
 ```bash
@@ -39,7 +51,7 @@ Download the `.deb` package from [Releases](https://github.com/0xErwin1/dbflux/r
 ```bash
 # Replace amd64 with arm64 for ARM
 wget https://github.com/0xErwin1/dbflux/releases/latest/download/dbflux-linux-amd64.deb
-sudo dpkg -i dbflux-linux-amd64.deb
+sudo apt install ./dbflux-linux-amd64.deb
 ```
 
 ### Fedora / RHEL / CentOS
@@ -199,7 +211,7 @@ git clone https://github.com/0xErwin1/dbflux.git
 cd dbflux
 
 # Recommended: build with the full default feature set
-cargo build --release --features sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,lua,aws,mcp
+cargo build --release --features sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,presto,lua,aws,mcp
 
 # Minimal build (relational drivers only, no AI/MCP, no Lua)
 cargo build --release --no-default-features --features sqlite,postgres,mysql

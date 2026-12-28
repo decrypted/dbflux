@@ -27,6 +27,56 @@ pub struct ServerNotice {
     pub message: String,
 }
 
+/// `metadata_extra` key holding an [`AuditGap`]: the machine that ran the
+/// action said it could not write its audit row. It is a typed note, not a
+/// server notice, so the driver carries no wording and the UI localizes it.
+pub const AUDIT_GAP_METADATA_KEY: &str = "audit_gap";
+
+/// A machine ran an action and could not write its audit row, so the action is
+/// not in that machine's audit log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditGap {
+    /// The machine that ran the action.
+    pub machine: String,
+    /// What the machine said, as printable text.
+    pub detail: String,
+}
+
+/// Replaces the gap in `metadata`; `None` removes the entry and an emptied map.
+pub(crate) fn encode_audit_gap(
+    metadata: &mut Option<HashMap<String, serde_json::Value>>,
+    gap: Option<AuditGap>,
+) {
+    let Some(gap) = gap else {
+        if let Some(entries) = metadata.as_mut() {
+            entries.remove(AUDIT_GAP_METADATA_KEY);
+            if entries.is_empty() {
+                *metadata = None;
+            }
+        }
+        return;
+    };
+
+    match serde_json::to_value(gap) {
+        Ok(value) => {
+            metadata
+                .get_or_insert_with(HashMap::new)
+                .insert(AUDIT_GAP_METADATA_KEY.to_string(), value);
+        }
+        Err(error) => log::warn!("Failed to encode an audit gap: {error}"),
+    }
+}
+
+/// Reads the gap in `metadata`; a malformed entry reads as none.
+pub(crate) fn read_audit_gap(
+    metadata: &Option<HashMap<String, serde_json::Value>>,
+) -> Option<AuditGap> {
+    metadata
+        .as_ref()
+        .and_then(|entries| entries.get(AUDIT_GAP_METADATA_KEY))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
 pub(crate) fn encode_unsupported_types(
     metadata: &mut Option<HashMap<String, serde_json::Value>>,
     type_names: impl IntoIterator<Item = String>,
@@ -49,6 +99,52 @@ pub(crate) fn encode_unsupported_types(
                 .collect(),
         ),
     );
+}
+
+/// Replaces the notices in `metadata`; an empty input removes the entry and
+/// an emptied map, and other entries stay.
+pub(crate) fn encode_server_notices(
+    metadata: &mut Option<HashMap<String, serde_json::Value>>,
+    notices: impl IntoIterator<Item = ServerNotice>,
+) {
+    let notices: Vec<ServerNotice> = notices.into_iter().collect();
+
+    if notices.is_empty() {
+        if let Some(entries) = metadata.as_mut() {
+            entries.remove(SERVER_NOTICES_METADATA_KEY);
+            if entries.is_empty() {
+                *metadata = None;
+            }
+        }
+        return;
+    }
+
+    match serde_json::to_value(notices) {
+        Ok(value) => {
+            metadata
+                .get_or_insert_with(HashMap::new)
+                .insert(SERVER_NOTICES_METADATA_KEY.to_string(), value);
+        }
+        Err(error) => log::warn!("Failed to encode server notices: {error}"),
+    }
+}
+
+/// Removes the notices from `metadata` and returns them. A malformed entry is
+/// removed and reads as none.
+pub(crate) fn take_server_notices(
+    metadata: &mut Option<HashMap<String, serde_json::Value>>,
+) -> Vec<ServerNotice> {
+    let value = metadata
+        .as_mut()
+        .and_then(|entries| entries.remove(SERVER_NOTICES_METADATA_KEY));
+
+    if metadata.as_ref().is_some_and(HashMap::is_empty) {
+        *metadata = None;
+    }
+
+    value
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
 }
 
 pub(crate) fn take_unsupported_types(
@@ -131,6 +227,20 @@ impl ReadOnlyEnforcement {
     pub fn is_required(self) -> bool {
         matches!(self, Self::Required)
     }
+
+    /// Refuses the enforcement for a driver that cannot provide it, for a call
+    /// that runs raw SQL outside a [`QueryRequest`] (a browse, a count or an
+    /// explain). Call it before anything runs, so the refusal has no side
+    /// effects.
+    pub fn refuse_unsupported(self, driver: &str) -> Result<(), crate::DbError> {
+        if self.is_required() {
+            return Err(crate::DbError::NotSupported(format!(
+                "{driver}: database-enforced read-only execution is unsupported; the request was rejected before execution"
+            )));
+        }
+
+        Ok(())
+    }
 }
 
 /// Parameters for executing a SQL query.
@@ -163,9 +273,11 @@ pub struct QueryRequest {
 
     /// Deadline for the statement.
     ///
-    /// No built-in driver can currently enforce one, so every driver refuses a
-    /// request that sets it with [`DbError::NotSupported`](crate::DbError::NotSupported)
-    /// before executing anything, and so do external RPC drivers.
+    /// Trino and Presto enforce it through the `query_max_run_time` session
+    /// property.
+    /// Every other driver refuses a request that sets it with
+    /// [`DbError::NotSupported`](crate::DbError::NotSupported) before executing
+    /// anything, and so do external RPC drivers.
     pub statement_timeout: Option<Duration>,
 
     /// Target database for query execution (MySQL/MariaDB).
@@ -241,13 +353,7 @@ impl QueryRequest {
     /// that cannot provide it. Call it before anything runs, so the refusal
     /// has no side effects.
     pub fn refuse_read_only_enforcement(&self, driver: &str) -> Result<(), crate::DbError> {
-        if self.read_only.is_required() {
-            return Err(crate::DbError::NotSupported(format!(
-                "{driver}: database-enforced read-only execution is unsupported; the request was rejected before execution"
-            )));
-        }
-
-        Ok(())
+        self.read_only.refuse_unsupported(driver)
     }
 
     /// Refuses a request that requires read-only enforcement when its source
@@ -542,26 +648,18 @@ impl QueryResult {
     /// Replaces the server notices attached to this result. An empty input
     /// removes the entry; unrelated `metadata_extra` entries are preserved.
     pub fn set_server_notices(&mut self, notices: impl IntoIterator<Item = ServerNotice>) {
-        let notices: Vec<ServerNotice> = notices.into_iter().collect();
+        encode_server_notices(&mut self.metadata_extra, notices);
+    }
 
-        if notices.is_empty() {
-            if let Some(metadata) = self.metadata_extra.as_mut() {
-                metadata.remove(SERVER_NOTICES_METADATA_KEY);
-                if metadata.is_empty() {
-                    self.metadata_extra = None;
-                }
-            }
-            return;
-        }
+    /// Replaces the audit gap of this result: the machine that ran the
+    /// statement could not write its audit row. `None` removes it.
+    pub fn set_audit_gap(&mut self, gap: Option<AuditGap>) {
+        encode_audit_gap(&mut self.metadata_extra, gap);
+    }
 
-        match serde_json::to_value(notices) {
-            Ok(value) => {
-                self.metadata_extra
-                    .get_or_insert_with(HashMap::new)
-                    .insert(SERVER_NOTICES_METADATA_KEY.to_string(), value);
-            }
-            Err(error) => log::warn!("Failed to encode server notices: {error}"),
-        }
+    /// The audit gap, without consuming it. A malformed entry reads as none.
+    pub fn audit_gap(&self) -> Option<AuditGap> {
+        read_audit_gap(&self.metadata_extra)
     }
 
     /// Reads the server notices without consuming them. A missing or
@@ -580,6 +678,17 @@ impl QueryResult {
 
     pub fn column_count(&self) -> usize {
         self.columns.len()
+    }
+
+    /// Whether this result came from a statement that returned no rows to
+    /// read.
+    ///
+    /// `UPDATE`, `DELETE`, `COMMIT` and DDL arrive as a table-shaped set with
+    /// no columns and carry [`QueryResult::affected_rows`] instead of rows. A
+    /// `SELECT` that matched nothing still has its columns, so it is a result
+    /// set and never a statement result.
+    pub fn is_statement_without_result_set(&self) -> bool {
+        self.shape == QueryResultShape::Table && self.columns.is_empty()
     }
 
     /// Returns the number of result sets in this query result, counting the
@@ -662,6 +771,22 @@ mod tests {
     use crate::QueryLanguage;
 
     #[test]
+    fn a_driver_that_cannot_enforce_read_only_refuses_only_a_required_enforcement() {
+        let refusal = ReadOnlyEnforcement::Required
+            .refuse_unsupported("Turso")
+            .expect_err("a required enforcement is refused");
+        let message = refusal.to_string();
+        assert!(message.contains("Turso"), "{message}");
+        assert!(message.contains("rejected before execution"), "{message}");
+
+        assert!(
+            ReadOnlyEnforcement::None
+                .refuse_unsupported("Turso")
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn resolved_window_serde_roundtrip() {
         let window = ResolvedWindow {
             start_ms: 1_000_000,
@@ -676,6 +801,33 @@ mod tests {
         assert_eq!(deserialized.start_ms, 1_000_000);
         assert_eq!(deserialized.end_ms, 2_000_000);
         assert_eq!(deserialized.language, QueryLanguage::Flux);
+    }
+
+    #[test]
+    fn a_result_without_columns_is_a_statement_result() {
+        let statement =
+            QueryResult::table(Vec::new(), Vec::new(), Some(1), std::time::Duration::ZERO);
+        assert!(
+            statement.is_statement_without_result_set(),
+            "an UPDATE arrives as a table with no columns"
+        );
+
+        let empty_select = QueryResult::table(
+            vec![ColumnMeta {
+                name: "id".to_string(),
+                type_name: "integer".to_string(),
+                kind: ColumnKind::Unknown,
+                nullable: false,
+                is_primary_key: true,
+            }],
+            Vec::new(),
+            None,
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            !empty_select.is_statement_without_result_set(),
+            "a SELECT that matched nothing still returned a result set"
+        );
     }
 
     #[test]
@@ -769,6 +921,40 @@ mod tests {
             .map(|r| r.columns[0].name.clone())
             .collect();
         assert_eq!(labels, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn an_audit_gap_round_trips_without_touching_the_server_notices() {
+        let mut result = QueryResult::empty();
+        result.set_server_notices([ServerNotice {
+            severity: "NOTICE".to_string(),
+            message: "hello".to_string(),
+        }]);
+        let gap = AuditGap {
+            machine: "vps".to_string(),
+            detail: "not written".to_string(),
+        };
+
+        result.set_audit_gap(Some(gap.clone()));
+
+        assert_eq!(result.audit_gap(), Some(gap.clone()));
+        assert_eq!(result.audit_gap(), Some(gap));
+        assert_eq!(result.server_notices().len(), 1);
+
+        result.set_audit_gap(None);
+        assert_eq!(result.audit_gap(), None);
+        assert_eq!(result.server_notices().len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_audit_gap_reads_as_none() {
+        let mut result = QueryResult::empty();
+        result.metadata_extra = Some(HashMap::from([(
+            AUDIT_GAP_METADATA_KEY.to_string(),
+            serde_json::json!("nope"),
+        )]));
+
+        assert_eq!(result.audit_gap(), None);
     }
 
     #[test]

@@ -856,6 +856,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn export_with_format(
         &mut self,
         format: ExportFormat,
@@ -1336,6 +1340,10 @@ impl DataGridPanel {
             .footer(footer)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_context_menu_action(
         &mut self,
         action: ContextMenuAction,
@@ -2356,6 +2364,10 @@ impl DataGridPanel {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_document_preview_save(
         &mut self,
         doc_index: usize,
@@ -2426,6 +2438,17 @@ impl DataGridPanel {
             let insert = DocumentInsert::one(collection.name.clone(), doc_map.into())
                 .with_database(collection.database.clone());
 
+            if !self.environment_allows_grid_write(
+                *profile_id,
+                dbflux_core::ExecutionClassification::Write,
+                "insert_document",
+                &collection.name,
+                &insert,
+                cx,
+            ) {
+                return;
+            }
+
             let entity = cx.entity().clone();
             let task = self.spawn_grid_call(
                 self.interactive_work(*profile_id)
@@ -2443,7 +2466,7 @@ impl DataGridPanel {
                             Ok(mut crud_result) => {
                                 crate::result_warnings::handoff_crud_returning_result(
                                     &mut crud_result,
-                                    |warning| dbflux_ui_base::user_error::report_error(warning, cx),
+                                    |warning| warning.report(cx),
                                 );
                                 panel.pending.toast = Some(PendingToast {
                                     message: dbflux_i18n::t!(
@@ -2566,6 +2589,17 @@ impl DataGridPanel {
         let update = DocumentUpdate::new(collection.name.clone(), filter, update_doc)
             .with_database(collection.database.clone());
 
+        if !self.environment_allows_grid_write(
+            *profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "update_document",
+            &collection.name,
+            &update,
+            cx,
+        ) {
+            return;
+        }
+
         let entity = cx.entity().clone();
         let task = self.spawn_grid_call(
             QueryWork::interactive(*profile_id).described(format!("Update {}", collection.name)),
@@ -2582,7 +2616,7 @@ impl DataGridPanel {
                         Ok(mut crud_result) => {
                             crate::result_warnings::handoff_crud_returning_result(
                                 &mut crud_result,
-                                |warning| dbflux_ui_base::user_error::report_error(warning, cx),
+                                |warning| warning.report(cx),
                             );
                             panel.pending.toast = Some(PendingToast {
                                 message: dbflux_i18n::t!(
@@ -2725,6 +2759,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn handle_duplicate_row(
         &mut self,
         visual_row: usize,
@@ -3496,6 +3534,10 @@ impl DataGridPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_sql_mutation(
         &self,
         visual_row: usize,

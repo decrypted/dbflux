@@ -26,6 +26,10 @@ impl CommandDispatcher for Workspace {
 impl Workspace {
     /// The whole dispatch path: `Some(handled)` when a branch or a domain
     /// claims `cmd`, `None` when nothing routes it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn route_command(
         &mut self,
         cmd: Command,
@@ -82,18 +86,6 @@ impl Workspace {
                 cx,
             )
         {
-            return Some(true);
-        }
-
-        // Escape cancels the host key prompt. Enter is swallowed and never
-        // trusts: the prompt opens while the user may still be pressing keys
-        // meant for something else. Trust is its focused button or Alt+T.
-        if matches!(cmd, Command::Execute | Command::Cancel)
-            && self.modal_host_key.read(cx).is_visible()
-        {
-            if cmd == Command::Cancel {
-                self.modal_host_key.update(cx, |modal, cx| modal.cancel(cx));
-            }
             return Some(true);
         }
 

@@ -196,11 +196,11 @@ jobs:
       # in the same shard across runs.
       - name: Run deterministic workspace tests
         if: matrix.shard != 'doctests'
-        run: cargo nextest run --workspace --locked --no-fail-fast --partition "hash:${{ matrix.shard }}" --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,turso,duckdb,aws"
+        run: cargo nextest run --workspace --locked --no-fail-fast --partition "hash:${{ matrix.shard }}" --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,presto,turso,duckdb,aws"
 
       - name: Run doctests
         if: matrix.shard == 'doctests'
-        run: cargo test --doc --workspace --locked --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,turso,duckdb,aws"
+        run: cargo test --doc --workspace --locked --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,presto,turso,duckdb,aws"
 
   # Aggregate gate, like driver-live-integration-result below: "Deterministic
   # Tests" is a required status check, and the matrix above reports one
@@ -260,6 +260,8 @@ jobs:
           - group: analytics-cloud
             images: >-
               mirror.gcr.io/clickhouse/clickhouse-server:25.8.30.16
+              mirror.gcr.io/trinodb/trino:484
+              mirror.gcr.io/prestodb/presto:0.300
               mirror.gcr.io/amazon/dynamodb-local:latest
               mirror.gcr.io/library/influxdb:2.7
               mirror.gcr.io/library/influxdb:1.8
@@ -363,9 +365,45 @@ jobs:
         if: matrix.group == 'postgres'
         run: cargo test -p dbflux_driver_postgres --locked --test relational_filter_live -- --ignored
 
+      - name: Run PostgreSQL selected schema live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_driver_postgres --locked --test selected_schema_live -- --ignored
+
+      - name: Run PostgreSQL provided-stream live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_driver_postgres --locked --test provided_stream_live -- --ignored
+
+      # A real squid with `https_port` in front of a TLS PostgreSQL: verified
+      # TLS to the proxy and to the database inside the tunnel, and a cancel.
+      # The squid image is pulled by the test itself: the pre-pull list only
+      # holds images that dbflux_test_support starts.
+      - name: Run HTTPS proxy live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_proxy --locked --test https_proxy_live -- --ignored
+
+      # Redshift has no emulator, so this suite runs the same wire protocol
+      # against the PostgreSQL 16 image started with TLS.
+      - name: Run Redshift provided-stream live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_driver_redshift --locked --test provided_stream_live -- --ignored
+
+      # The SSH dialer tests start a throwaway sshd on a loopback port as the
+      # runner's own user, so they need the OpenSSH server binary and
+      # ssh-keygen but no service and no root configuration.
+      - name: Run SSH stream dialer integration tests
+        if: matrix.group == 'postgres'
+        run: |
+          sudo apt-get install -y openssh-server
+          cargo test -p dbflux_ssh --locked --lib dial:: -- --ignored
+          cargo test -p dbflux_server --locked --lib daemon::transport:: -- --ignored
+
       - name: Run MySQL live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
         run: cargo test -p dbflux_driver_mysql --locked --test live_integration -- --ignored
+
+      - name: Run MySQL provided-stream live integration tests
+        if: matrix.group == 'mysql-mongodb-redis'
+        run: cargo test -p dbflux_driver_mysql --locked --test provided_stream_live -- --ignored
 
       - name: Run MySQL query safety cancellation regression
         if: matrix.group == 'mysql-mongodb-redis'
@@ -378,6 +416,12 @@ jobs:
       - name: Run Redis live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
         run: cargo test -p dbflux_driver_redis --locked --test live_integration -- --ignored
+
+      # The server is the redis:7 image already in this group's list, started
+      # with a TLS port only; the suite also needs the openssl command.
+      - name: Run Redis provided-stream live integration tests
+        if: matrix.group == 'mysql-mongodb-redis'
+        run: cargo test -p dbflux_driver_redis --locked --test provided_stream_live -- --ignored
 
       # The all-in-one cluster image publishes fixed host ports (7000-7005),
       # so this suite runs single-threaded to avoid two test binaries racing
@@ -394,13 +438,25 @@ jobs:
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_dynamodb --locked --test live_integration -- --ignored
 
+      - name: DynamoDB provided-stream live integration
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_dynamodb --locked --test provided_stream_live -- --ignored --test-threads=1
+
       - name: Run S3 live integration tests
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_s3 --locked --test live_integration -- --ignored
 
+      - name: Run S3 provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_s3 --locked --test provided_stream_live -- --ignored --test-threads=1
+
       - name: Run AWS Secrets Manager and Parameter Store live integration tests
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_aws_secrets --locked --test live_integration -- --ignored
+
+      - name: Run AWS Secrets provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_aws_secrets --locked --test provided_stream_live -- --ignored --test-threads=1
 
       - name: Run SQLite live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
@@ -412,6 +468,10 @@ jobs:
       - name: Run MSSQL live integration tests
         if: matrix.group == 'mssql'
         run: cargo test -p dbflux_driver_mssql --locked --test live_integration -- --ignored --test-threads=1
+
+      - name: Run MSSQL provided-stream live integration tests
+        if: matrix.group == 'mssql'
+        run: cargo test -p dbflux_driver_mssql --locked --test provided_stream_live -- --ignored
 
       - name: Run MSSQL query safety collector regression
         if: matrix.group == 'mssql'
@@ -433,9 +493,37 @@ jobs:
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_clickhouse --locked --test live_integration -- --ignored --test-threads=1
 
+      - name: Run Trino live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_trino --locked --test live_integration -- --ignored --test-threads=1
+
+      - name: Run Presto live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_presto --locked --test live_integration -- --ignored --test-threads=1
+
+      - name: Run InfluxDB provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_influxdb --locked --test provided_stream_live -- --ignored --test-threads=1
+
+      - name: Run ClickHouse provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_clickhouse --locked --test provided_stream_live -- --ignored --test-threads=1
+
+      - name: Run Trino provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_trino --locked --test provided_stream_live -- --ignored --test-threads=1
+
+      - name: Run Presto provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_presto --locked --test provided_stream_live -- --ignored --test-threads=1
+
       - name: Run TursoDB live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
         run: cargo test -p dbflux_driver_turso --locked --test live_integration -- --ignored --test-threads=1
+
+      - name: Run TursoDB provided-stream live integration tests
+        if: matrix.group == 'mysql-mongodb-redis'
+        run: cargo test -p dbflux_driver_turso --locked --test provided_stream_live -- --ignored --test-threads=1
 
       # Each test spins up its own LocalStack container (~1.3 GB image), so
       # this suite runs single-threaded like the MSSQL/InfluxDB/ClickHouse
@@ -443,6 +531,10 @@ jobs:
       - name: Run CloudWatch live integration tests
         if: matrix.group == 'analytics-cloud'
         run: cargo test -p dbflux_driver_cloudwatch --locked --test live_integration -- --ignored --test-threads=1
+
+      - name: Run CloudWatch provided-stream live integration tests
+        if: matrix.group == 'analytics-cloud'
+        run: cargo test -p dbflux_driver_cloudwatch --locked --test provided_stream_live -- --ignored --test-threads=1
 
       # Redshift has no Docker-based emulator; these tests hit a real Amazon
       # Redshift cluster and only run when the DBFLUX_TEST_REDSHIFT_* secrets

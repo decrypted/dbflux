@@ -5,6 +5,7 @@
 
 pub mod app_meta;
 pub mod audit;
+pub mod audit_chain;
 pub mod audit_settings;
 pub mod saved_filters;
 pub mod traits;
@@ -30,15 +31,18 @@ pub mod connection_profiles;
 pub mod driver_overrides;
 pub mod driver_setting_values;
 pub mod driver_settings;
+pub mod environments;
 pub mod general_settings;
 pub mod governance_settings;
 pub mod hook_commands;
 pub mod hook_definitions;
 pub mod hook_environment;
 pub mod keybinding_overrides;
+pub mod linked_machines;
 pub mod proxy_auth;
 pub mod proxy_profiles;
 pub mod script_roots;
+pub mod server_identity;
 pub mod service_args;
 pub mod service_env;
 pub mod services;
@@ -87,6 +91,8 @@ pub(crate) fn readable_row<T>(table: &'static str) -> impl FnMut(rusqlite::Resul
 
 #[cfg(test)]
 mod tests {
+    mod governance_binding_repos;
+    mod round_trips;
     use super::saved_filters::{SavedFilterDto, SavedFiltersRepository};
     use crate::migrations::MigrationRegistry;
     use crate::sqlite::open_database;

@@ -37,6 +37,11 @@ a tu primera query; si no, elige la página de lo que estás haciendo.
   lectura, como un archivo xlsx nuevo.
 - [Gráficos](CHARTS.md) y [Dashboards](DASHBOARDS.md) — graficar resultados y
   construir dashboards.
+- [Máquinas enlazadas](../HEADLESS_SERVER.md#linking-a-machine-from-the-desktop) —
+  servidores headless en la barra lateral: enlazar uno, comparar la huella de su
+  clave de host, qué significa cada estado, consultar y explorar las conexiones
+  de la máquina (todos los drivers que tenga), la confirmación escrita de las
+  escrituras y desenlazarla (página en inglés).
 - [Referencia de teclado](KEYBOARD.md) — todos los atajos por defecto, incluido
   el modo Vim.
 - [Settings](SETTINGS.md) — cada sección de Settings y los connection hooks.

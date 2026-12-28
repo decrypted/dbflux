@@ -1161,7 +1161,6 @@ impl Fixture<'_> {
     /// Saves `chart` under a name through the same path as the Save prompt and
     /// returns the record storage now holds.
     fn save(&mut self, chart: &Entity<ChartDocument>, name: &str) -> SavedChart {
-        let chart = chart.clone();
         let app_state = self.app_state.clone();
         let name = name.to_string();
         let profile_id = self.profile_id;
@@ -1178,7 +1177,18 @@ impl Fixture<'_> {
                     state.add_profile_in_folder(profile, None);
                 }
             });
-            chart.update(cx, |chart, cx| chart.save_as(name.clone(), cx));
+        });
+        self.window.run_until_parked();
+
+        let chart = chart.clone();
+        let chart_name = name.clone();
+        self.window.update(|_, cx| {
+            chart.update(cx, |chart, cx| chart.save_as(chart_name, cx));
+        });
+        self.window.run_until_parked();
+
+        let app_state = self.app_state.clone();
+        self.window.update(|_, cx| {
             app_state
                 .read(cx)
                 .saved_charts
@@ -3054,16 +3064,22 @@ fn a_failed_save_leaves_the_chart_on_what_it_ran(cx: &mut TestAppContext) {
     });
     console.window.run_until_parked();
 
-    let toast = console
+    let toasts = console
         .window
-        .update(|_, cx| chart.read(cx).pending_toast_for_test())
-        .expect("a toast");
+        .update(|_, cx| cx.global::<ToastGlobal>().host.read(cx).toast_titles());
+    let save_failed = dbflux_i18n::t!("document.chart.toast.save_failed", error = "");
     assert!(
-        toast.starts_with(&dbflux_i18n::t!(
-            "document.chart.toast.save_failed",
-            error = ""
-        )),
-        "{toast}"
+        toasts
+            .iter()
+            .any(|toast| toast.starts_with(save_failed.trim_end())),
+        "{toasts:?}"
+    );
+    assert_eq!(
+        console
+            .window
+            .update(|_, cx| chart.read(cx).pending_toast_for_test()),
+        None,
+        "nothing says it was saved"
     );
     assert_eq!(*changes.borrow(), 0);
 
@@ -4513,7 +4529,14 @@ fn a_replaced_run_leaves_the_newer_one_spinning(cx: &mut TestAppContext) {
     console.window.update(|_, cx| {
         cx.subscribe(&chart, move |chart, event: &DocumentEvent, cx| {
             if matches!(event, DocumentEvent::ExecutionFinished) {
-                let running = app_state.read(cx).running_tasks().len();
+                // The replaced run stays listed as cancelling until its worker
+                // confirms, and the tab does not spin for it.
+                let running = app_state
+                    .read(cx)
+                    .running_tasks()
+                    .iter()
+                    .filter(|task| task.status == dbflux_core::TaskStatus::Running)
+                    .count();
                 sink.borrow_mut().push((chart.read(cx).state(), running));
             }
         })
@@ -5235,6 +5258,8 @@ fn configure_on_a_panel_does_not_make_it_follow_itself(cx: &mut TestAppContext) 
             assert!(!panel.follow_saved_chart(cx), "nothing to follow");
         });
     });
+    // The write runs off the foreground, and the mark follows it.
+    console.window.run_until_parked();
     // The mark Configure itself asks for, and any change event after it.
     console.apply_marked_run(&panel);
     let runs_after_configure = console.executed().len();

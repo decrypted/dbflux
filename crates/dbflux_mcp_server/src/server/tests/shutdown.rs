@@ -95,6 +95,18 @@ async fn cache_observed(state: &ServerState, key: String, connection: ObservedCo
         Arc::new(CachedConnection::new(Arc::new(connection), None)),
     );
 }
+/// Waits, bounded, until `counter` reaches `expected`: the event a worker-thread
+/// callback produces, instead of a guess at how long it takes.
+async fn wait_for_calls(counter: &AtomicUsize, expected: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while counter.load(Ordering::SeqCst) < expected {
+        assert!(
+            Instant::now() < deadline,
+            "{what} was not shut down within 20s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 fn blocking_profile(trace: &std::path::Path, id: u128) -> ConnectionProfile {
     let mut profile = ConnectionProfile::new("blocking", DbConfig::default_postgres());
     profile.id = uuid::Uuid::from_u128(id);
@@ -433,6 +445,73 @@ fn register_seam_sleeper(
     shared
 }
 
+/// The forced teardown reports a cleanup failure it could not fix, but not the
+/// deadline notices that are the point of its zero bound: an operator must see
+/// what was left behind, and must not be told the teardown failed when it
+/// worked.
+#[tokio::test]
+async fn the_forced_teardown_reports_a_cleanup_failure_but_not_a_deadline_notice() {
+    let profile = ConnectionProfile::new("forced-report", DbConfig::default_postgres());
+    let state = test_state_with_driver(
+        "postgres",
+        Arc::new(FakeDriver::new(DbKind::Postgres)),
+        profile.clone(),
+    );
+    let connection_id = profile.id.to_string();
+    let directory = tempfile::tempdir().expect("tempdir");
+    let trace = directory.path().join("short-lived-child.log");
+
+    // A detached handle whose child was reaped outside `std`: the handle's
+    // `Child` still believes the process is unwaited, so terminating it fails —
+    // its `wait` gets `ECHILD` — which is a real cleanup failure no retry fixes.
+    // The pid cannot be recycled into the handle's own `kill` in between: the
+    // kernel allocates pids sequentially, so a just-freed number is not handed
+    // out again until the whole space wraps, far beyond this test's window.
+    let child = std::process::Command::new(std::env::current_exe().expect("test executable path"))
+        .args(["mcp_hook_child", "--nocapture"])
+        .env("DBFLUX_MCP_HOOK_TEST_TRACE", &trace)
+        .env("DBFLUX_MCP_HOOK_TEST_PHASE", "gone")
+        .env("DBFLUX_MCP_HOOK_TEST_SLEEP_MS", "0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the short-lived child");
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: `waitpid` reaps the test's own child outside `std`, so the \
+                  handle's later `wait` fails with `ECHILD` — the cleanup failure \
+                  this test needs"
+    )]
+    let reaped = unsafe {
+        let mut status: libc::c_int = 0;
+        libc::waitpid(child.id() as libc::pid_t, std::ptr::addr_of_mut!(status), 0)
+    };
+    assert_eq!(
+        reaped as u32,
+        child.id(),
+        "reap the short-lived child outside std"
+    );
+    let handle =
+        DetachedProcessHandle::new(child, "already reaped".to_string(), None, None, None, None);
+    state.detached_processes.register(
+        &connection_id,
+        vec![Arc::new(SharedDetachedProcess::new(handle))],
+    );
+
+    let reported = DbFluxServer::force_shutdown_client(state).await;
+
+    let error = reported.expect_err("a cleanup failure must not be reported as success");
+    assert!(
+        error.contains("Failed to terminate detached MCP hook"),
+        "the failure names what could not be terminated: {error}"
+    );
+    assert!(
+        !error.contains("shutdown drain exceeded"),
+        "a zero-bound deadline notice is the forced teardown working, not a \
+         failure: {error}"
+    );
+}
+
 // S1: the deadline expiry branch and the hook-free cleanup each run one
 // termination pass over the same detached handles, and only each handle's
 // final outcome may surface — once per handle, with distinct handles kept
@@ -536,9 +615,13 @@ async fn first_profile_factory_survives_hook_timeout() {
     .await;
     let result =
         DbFluxServer::disconnect_all_with_timeout(state.clone(), Duration::from_secs(1)).await;
-    // Wait for the cancelled hook's blocking task as well, so a delayed
-    // callback cannot hide a call.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait until the cancelled hook's process has ended, so a delayed callback
+    // cannot hide a call.
+    wait_for_hook_processes_to_stop(&trace).await;
+    // After the deadline the factories are shut down on worker threads nobody
+    // awaits, so the hook process ending says nothing about their callbacks.
+    wait_for_calls(&first_calls, 1, "the first profile's factory").await;
+    wait_for_calls(&later_calls, 1, "the later profile's factory").await;
     assert_eq!(
         std::fs::read_to_string(trace).expect("hook started"),
         "pre_disconnect\n"

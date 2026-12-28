@@ -20,8 +20,12 @@ use dbflux_storage::repositories::connection_profile_hooks::ConnectionProfileHoo
 use dbflux_storage::repositories::connection_profile_settings::ConnectionProfileSettingDto;
 use dbflux_storage::repositories::connection_profile_value_refs::ConnectionProfileValueRefDto;
 use dbflux_storage::repositories::connection_profiles::ConnectionProfileDto;
-use dbflux_storage::repositories::driver_overrides::DriverOverridesDto;
-use dbflux_storage::repositories::driver_setting_values::DriverSettingValueDto;
+use dbflux_storage::repositories::driver_overrides::{
+    DriverOverridesDto, DriverOverridesRepository,
+};
+use dbflux_storage::repositories::driver_setting_values::{
+    DriverSettingValueDto, DriverSettingValuesRepository,
+};
 use dbflux_storage::repositories::general_settings::{
     GeneralSettingsDto, GeneralSettingsRepository,
 };
@@ -44,15 +48,15 @@ pub fn save_general_settings_at(
     db_path: &std::path::Path,
     settings: &GeneralSettings,
 ) -> Result<(), dbflux_storage::error::StorageError> {
-    let connection = dbflux_storage::sqlite::open_database(db_path)?;
-    // The repository takes the shared connection type; this one never leaves
-    // the thread that opened it.
-    #[allow(clippy::arc_with_non_send_sync)]
-    let repo = GeneralSettingsRepository::new(std::sync::Arc::new(connection));
+    let repo = GeneralSettingsRepository::open_at(db_path)?;
 
     save_general_settings_to(&repo, settings)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn save_general_settings_to(
     repo: &GeneralSettingsRepository,
     settings: &GeneralSettings,
@@ -142,7 +146,6 @@ fn save_general_settings_to(
         grid_copy_column_names: i32::from(settings.grid_copy_column_names),
         grid_header_click_sorts: i32::from(settings.grid_header_click_sorts),
         grid_copy_protect_formulas: i32::from(settings.grid_copy_protect_formulas),
-        ssh_accept_new_host_keys: i32::from(settings.ssh_accept_new_host_keys),
         max_concurrent_queries: settings.max_concurrent_queries as i64,
         max_queued_queries: settings.max_queued_queries as i64,
         grid_filter_autoquote: i32::from(settings.grid_filter_autoquote),
@@ -152,6 +155,12 @@ fn save_general_settings_to(
         accent_dark: settings.accent_dark.map(dbflux_core::AccentColor::to_hex),
         accent_light: settings.accent_light.map(dbflux_core::AccentColor::to_hex),
         mcp_approval_notifications: i32::from(settings.mcp_approval_notifications),
+        reduce_motion: i32::from(settings.reduce_motion),
+        key_hints_enabled: i32::from(settings.key_hints_enabled),
+        key_hints_style: key_hints_style_to_storage(settings.key_hints_style).to_string(),
+        key_hints_delay_ms: i64::from(settings.key_hints_delay_ms),
+        key_hints_order: key_hints_order_to_storage(settings.key_hints_order).to_string(),
+        key_hints_scope: key_hints_scope_to_storage(settings.key_hints_scope).to_string(),
         updated_at: String::new(),
     };
     repo.upsert(&dto)?;
@@ -164,9 +173,49 @@ pub fn save_driver_settings(
     overrides: &HashMap<DriverKey, GlobalOverrides>,
     settings: &HashMap<DriverKey, FormValues>,
 ) -> Result<(), dbflux_storage::error::StorageError> {
-    let overrides_repo = runtime.driver_overrides();
-    let values_repo = runtime.driver_setting_values();
+    save_driver_settings_to(
+        &runtime.driver_overrides(),
+        &runtime.driver_setting_values(),
+        overrides,
+        settings,
+    )
+}
 
+/// Saves the driver overrides and setting values through a connection of
+/// their own to the database at `db_path`. The repository connection of a
+/// [`StorageRuntime`] cannot leave the thread that owns it, so a write made on
+/// a background thread opens its own.
+pub fn save_driver_settings_at(
+    db_path: &std::path::Path,
+    overrides: &HashMap<DriverKey, GlobalOverrides>,
+    settings: &HashMap<DriverKey, FormValues>,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let (overrides_repo, values_repo) =
+        DriverOverridesRepository::open_with_setting_values_at(db_path)?;
+
+    save_driver_settings_to(&overrides_repo, &values_repo, overrides, settings)
+}
+
+/// Reads the stored rows, then upserts and deletes against them, all in one
+/// transaction: a failure part-way stores none of it, so setting values never
+/// outlive the overrides row they reference. Both repositories must share one
+/// connection.
+fn save_driver_settings_to(
+    overrides_repo: &DriverOverridesRepository,
+    values_repo: &DriverSettingValuesRepository,
+    overrides: &HashMap<DriverKey, GlobalOverrides>,
+    settings: &HashMap<DriverKey, FormValues>,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    overrides_repo
+        .in_transaction(|| write_driver_settings(overrides_repo, values_repo, overrides, settings))
+}
+
+fn write_driver_settings(
+    overrides_repo: &DriverOverridesRepository,
+    values_repo: &DriverSettingValuesRepository,
+    overrides: &HashMap<DriverKey, GlobalOverrides>,
+    settings: &HashMap<DriverKey, FormValues>,
+) -> Result<(), dbflux_storage::error::StorageError> {
     let existing_overrides = overrides_repo.all().unwrap_or_default();
     let existing_overrides_keys: std::collections::HashSet<_> = existing_overrides
         .iter()
@@ -192,10 +241,21 @@ pub fn save_driver_settings(
                 updated_at: String::new(),
             };
             overrides_repo.upsert(&dto)?;
-        } else {
-            if existing_overrides_keys.contains(key) {
-                overrides_repo.delete(key)?;
-            }
+        } else if settings.contains_key(key) {
+            // Setting values reference their driver's overrides row, so a
+            // driver with settings and no overrides still needs an all-`None`
+            // row. `load_driver_maps` drops it as empty on the way back.
+            overrides_repo.upsert(&DriverOverridesDto {
+                driver_key: key.clone(),
+                refresh_policy: None,
+                refresh_interval_secs: None,
+                confirm_dangerous: None,
+                requires_where: None,
+                requires_preview: None,
+                updated_at: String::new(),
+            })?;
+        } else if existing_overrides_keys.contains(key) {
+            overrides_repo.delete(key)?;
         }
 
         if let Some(sv) = settings.get(key) {
@@ -375,6 +435,9 @@ pub fn save_services(
     Ok(())
 }
 
+/// Upserts every profile in `profiles`, one at a time and each in its own
+/// transaction, stopping at the first failure. It never deletes a profile that
+/// is missing from the list; see [`delete_profile`].
 pub fn save_profiles(
     runtime: &StorageRuntime,
     profiles: &[ConnectionProfile],
@@ -382,144 +445,215 @@ pub fn save_profiles(
     let repo = runtime.connection_profiles();
 
     for profile in profiles {
-        let (access_kind_str, access_provider_str, ssh_tunnel_profile_id_str) =
-            access_kind_columns(&profile.access_kind);
+        save_profile_to(&repo, profile)?;
+    }
 
-        let dto = ConnectionProfileDto {
-            id: profile.id.to_string(),
-            name: profile.name.clone(),
-            driver_id: Some(profile.driver_id()),
-            description: None,
-            favorite: false,
-            color: None,
-            icon: None,
-            save_password: profile.save_password,
-            kind: Some(db_kind_to_str(profile.kind())),
-            access_kind: access_kind_str,
-            access_provider: access_provider_str,
-            auth_profile_id: profile.auth_profile_id.map(|u| u.to_string()),
-            proxy_profile_id: profile.proxy_profile_id.map(|u| u.to_string()),
-            ssh_tunnel_profile_id: ssh_tunnel_profile_id_str,
-            created_at: String::new(),
-            updated_at: String::new(),
-            environment: profile
-                .environment
-                .map(|environment| environment.as_str().to_string()),
-            navigator_view: profile.navigator_view.as_str().to_string(),
-            show_all_databases: profile.show_all_databases,
-            read_only: profile.read_only_flag,
-            connect_on_startup: profile.connect_on_startup,
-        };
+    Ok(())
+}
 
-        repo.upsert(&dto)?;
+/// Upserts one connection profile with every child row in one transaction:
+/// the profile is stored whole or, when any statement fails, not touched.
+/// Never deletes another profile.
+pub fn save_profile(
+    runtime: &StorageRuntime,
+    profile: &ConnectionProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    save_profile_to(&runtime.connection_profiles(), profile)
+}
 
-        let profile_id = &profile.id.to_string();
+/// [`save_profile`] through a connection of its own to the database at
+/// `db_path`: the repository connection of a [`StorageRuntime`] cannot leave
+/// the thread that owns it, so a write made on a background thread opens its
+/// own. Every repository used comes from that one connection.
+pub fn save_profile_at(
+    db_path: &std::path::Path,
+    profile: &ConnectionProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
+            db_path,
+        )?;
 
-        // DbConfig → connection_driver_configs (native columns)
-        let driver_configs_repo = repo.driver_configs();
-        driver_configs_repo.delete_for_profile(profile_id)?;
-        let driver_dto =
-            ConnectionDriverConfigDto::from_db_config(profile_id.to_string(), &profile.config);
-        driver_configs_repo.upsert(&driver_dto)?;
+    save_profile_to(&repo, profile)
+}
 
-        // settings_overrides → connection_profile_settings with "overrides." prefix
-        let settings_repo = repo.settings();
-        settings_repo.delete_by_key_prefix(profile_id, "overrides.")?;
-        if let Some(ref ov) = profile.settings_overrides {
-            save_global_overrides(&settings_repo, profile_id, ov)?;
+/// Deletes the connection profile row `id`. Its child rows go by cascade,
+/// saved charts and folder items that belong to it with them, and other rows
+/// that point at it are set to null.
+pub fn delete_profile(
+    runtime: &StorageRuntime,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    runtime.connection_profiles().delete(&id.to_string())
+}
+
+/// [`delete_profile`] through a connection of its own to `db_path`.
+pub fn delete_profile_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
+        db_path,
+    )?
+    .delete(&id.to_string())
+}
+
+fn save_profile_to(
+    repo: &dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository,
+    profile: &ConnectionProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    repo.in_transaction(|| write_profile_rows(repo, profile))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
+fn write_profile_rows(
+    repo: &dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository,
+    profile: &ConnectionProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let (access_kind_str, access_provider_str, ssh_tunnel_profile_id_str) =
+        access_kind_columns(&profile.access_kind);
+
+    let dto = ConnectionProfileDto {
+        id: profile.id.to_string(),
+        name: profile.name.clone(),
+        driver_id: Some(profile.driver_id()),
+        description: None,
+        favorite: false,
+        color: None,
+        icon: None,
+        save_password: profile.save_password,
+        kind: Some(db_kind_to_str(profile.kind())),
+        access_kind: access_kind_str,
+        access_provider: access_provider_str,
+        auth_profile_id: profile.auth_profile_id.map(|u| u.to_string()),
+        proxy_profile_id: profile.proxy_profile_id.map(|u| u.to_string()),
+        ssh_tunnel_profile_id: ssh_tunnel_profile_id_str,
+        created_at: String::new(),
+        updated_at: String::new(),
+        environment: profile
+            .environment
+            .map(|environment| environment.as_str().to_string()),
+        navigator_view: profile.navigator_view.as_str().to_string(),
+        show_all_databases: profile.show_all_databases,
+        read_only: profile.read_only_flag,
+        custom_environment_id: profile.custom_environment_id.map(|id| id.to_string()),
+        environment_rule_override: profile
+            .environment_rule_override
+            .map(|rule| rule.as_str().to_string()),
+        connect_on_startup: profile.connect_on_startup,
+    };
+
+    repo.upsert(&dto)?;
+
+    let profile_id = &profile.id.to_string();
+
+    // DbConfig → connection_driver_configs (native columns)
+    let driver_configs_repo = repo.driver_configs();
+    driver_configs_repo.delete_for_profile(profile_id)?;
+    let driver_dto =
+        ConnectionDriverConfigDto::from_db_config(profile_id.to_string(), &profile.config);
+    driver_configs_repo.upsert(&driver_dto)?;
+
+    // settings_overrides → connection_profile_settings with "overrides." prefix
+    let settings_repo = repo.settings();
+    settings_repo.delete_by_key_prefix(profile_id, "overrides.")?;
+    if let Some(ref ov) = profile.settings_overrides {
+        save_global_overrides(&settings_repo, profile_id, ov)?;
+    }
+
+    // connection_settings → connection_profile_settings with "conn." prefix
+    settings_repo.delete_by_key_prefix(profile_id, "conn.")?;
+    if let Some(ref cs) = profile.connection_settings {
+        for (k, v) in cs {
+            let setting_dto = dbflux_storage::repositories::connection_profile_settings::ConnectionProfileSettingDto::new(
+                profile_id.clone(),
+                format!("conn.{}", k),
+                Some(v.clone()),
+            );
+            settings_repo.upsert(&setting_dto)?;
         }
+    }
 
-        // connection_settings → connection_profile_settings with "conn." prefix
-        settings_repo.delete_by_key_prefix(profile_id, "conn.")?;
-        if let Some(ref cs) = profile.connection_settings {
-            for (k, v) in cs {
-                let setting_dto = dbflux_storage::repositories::connection_profile_settings::ConnectionProfileSettingDto::new(
-                    profile_id.clone(),
-                    format!("conn.{}", k),
-                    Some(v.clone()),
+    // hooks → connection_profile_hooks (normalized)
+    let hooks_repo = repo.hooks();
+    let hook_args_repo = repo.hook_args();
+    let hook_envs_repo = repo.hook_envs();
+    hooks_repo.delete_for_profile(profile_id)?;
+    if let Some(ref hooks) = profile.hooks {
+        save_connection_hooks(
+            &hooks_repo,
+            &hook_args_repo,
+            &hook_envs_repo,
+            profile_id,
+            hooks,
+        )?;
+    }
+
+    // hook_bindings → connection_profile_hook_bindings (proper rows)
+    let bindings_repo = repo.hook_bindings();
+    bindings_repo.delete_for_profile(profile_id)?;
+    if let Some(ref bindings) = profile.hook_bindings {
+        save_hook_bindings(&bindings_repo, profile_id, bindings)?;
+    }
+
+    // value_refs → connection_profile_value_refs
+    let value_refs_repo = repo.value_refs();
+    value_refs_repo.delete_for_profile(profile_id)?;
+    for (key, value_ref) in &profile.value_refs {
+        let dto = value_ref_to_dto(profile_id, key, value_ref);
+        value_refs_repo.insert(&dto)?;
+    }
+
+    // driver_params → connection_profile_driver_params (ordered rows)
+    repo.driver_params()
+        .replace_for_profile(profile_id, &profile.driver_params)?;
+
+    // access_kind params → connection_profile_access_params
+    let access_params_repo = repo.access_params();
+    access_params_repo.delete_for_profile(profile_id)?;
+    if let Some(AccessKind::Managed { ref params, .. }) = profile.access_kind {
+        access_params_repo.upsert_batch(profile_id, params)?;
+    }
+
+    // mcp_governance → governance table + binding tables
+    let gov_repo = repo.governance();
+    let gov_bindings_repo = repo.governance_bindings();
+    gov_repo.delete_for_profile(profile_id)?;
+    gov_bindings_repo.delete_for_profile(profile_id)?;
+    if let Some(ref gov) = profile.mcp_governance {
+        let enabled_dto =
+            dbflux_storage::repositories::connection_profile_governance::ConnectionProfileGovernanceDto::new(
+                profile_id.clone(),
+                "enabled".to_string(),
+                Some(gov.enabled.to_string()),
+            );
+        gov_repo.upsert(&enabled_dto)?;
+
+        let gov_binding_roles_repo = repo.governance_binding_roles();
+        let gov_binding_policies_repo = repo.governance_binding_policies();
+        for (i, binding) in gov.policy_bindings.iter().enumerate() {
+            let b_dto = ConnectionProfileGovernanceBindingDto::new(
+                profile_id.clone(),
+                binding.actor_id.clone(),
+                i as i32,
+            );
+            gov_bindings_repo.insert(&b_dto)?;
+            for role_id in &binding.role_ids {
+                let r_dto = ConnectionProfileGovernanceBindingRoleDto::new(
+                    b_dto.id.clone(),
+                    role_id.clone(),
                 );
-                settings_repo.upsert(&setting_dto)?;
+                gov_binding_roles_repo.insert(&r_dto)?;
             }
-        }
-
-        // hooks → connection_profile_hooks (normalized)
-        let hooks_repo = repo.hooks();
-        let hook_args_repo = repo.hook_args();
-        let hook_envs_repo = repo.hook_envs();
-        hooks_repo.delete_for_profile(profile_id)?;
-        if let Some(ref hooks) = profile.hooks {
-            save_connection_hooks(
-                &hooks_repo,
-                &hook_args_repo,
-                &hook_envs_repo,
-                profile_id,
-                hooks,
-            )?;
-        }
-
-        // hook_bindings → connection_profile_hook_bindings (proper rows)
-        let bindings_repo = repo.hook_bindings();
-        bindings_repo.delete_for_profile(profile_id)?;
-        if let Some(ref bindings) = profile.hook_bindings {
-            save_hook_bindings(&bindings_repo, profile_id, bindings)?;
-        }
-
-        // value_refs → connection_profile_value_refs
-        let value_refs_repo = repo.value_refs();
-        value_refs_repo.delete_for_profile(profile_id)?;
-        for (key, value_ref) in &profile.value_refs {
-            let dto = value_ref_to_dto(profile_id, key, value_ref);
-            value_refs_repo.insert(&dto)?;
-        }
-
-        // driver_params → connection_profile_driver_params (ordered rows)
-        repo.driver_params()
-            .replace_for_profile(profile_id, &profile.driver_params)?;
-
-        // access_kind params → connection_profile_access_params
-        let access_params_repo = repo.access_params();
-        access_params_repo.delete_for_profile(profile_id)?;
-        if let Some(AccessKind::Managed { ref params, .. }) = profile.access_kind {
-            access_params_repo.upsert_batch(profile_id, params)?;
-        }
-
-        // mcp_governance → governance table + binding tables
-        let gov_repo = repo.governance();
-        let gov_bindings_repo = repo.governance_bindings();
-        gov_repo.delete_for_profile(profile_id)?;
-        gov_bindings_repo.delete_for_profile(profile_id)?;
-        if let Some(ref gov) = profile.mcp_governance {
-            let enabled_dto =
-                dbflux_storage::repositories::connection_profile_governance::ConnectionProfileGovernanceDto::new(
-                    profile_id.clone(),
-                    "enabled".to_string(),
-                    Some(gov.enabled.to_string()),
+            for policy_id in &binding.policy_ids {
+                let p_dto = ConnectionProfileGovernanceBindingPolicyDto::new(
+                    b_dto.id.clone(),
+                    policy_id.clone(),
                 );
-            gov_repo.upsert(&enabled_dto)?;
-
-            let gov_binding_roles_repo = repo.governance_binding_roles();
-            let gov_binding_policies_repo = repo.governance_binding_policies();
-            for (i, binding) in gov.policy_bindings.iter().enumerate() {
-                let b_dto = ConnectionProfileGovernanceBindingDto::new(
-                    profile_id.clone(),
-                    binding.actor_id.clone(),
-                    i as i32,
-                );
-                gov_bindings_repo.insert(&b_dto)?;
-                for role_id in &binding.role_ids {
-                    let r_dto = ConnectionProfileGovernanceBindingRoleDto::new(
-                        b_dto.id.clone(),
-                        role_id.clone(),
-                    );
-                    gov_binding_roles_repo.insert(&r_dto)?;
-                }
-                for policy_id in &binding.policy_ids {
-                    let p_dto = ConnectionProfileGovernanceBindingPolicyDto::new(
-                        b_dto.id.clone(),
-                        policy_id.clone(),
-                    );
-                    gov_binding_policies_repo.insert(&p_dto)?;
-                }
+                gov_binding_policies_repo.insert(&p_dto)?;
             }
         }
     }
@@ -542,6 +676,8 @@ fn db_kind_to_str(kind: DbKind) -> String {
         DbKind::Redshift => "Redshift",
         DbKind::S3 => "S3",
         DbKind::ClickHouse => "ClickHouse",
+        DbKind::Trino => "Trino",
+        DbKind::Presto => "Presto",
         DbKind::Turso => "Turso",
         DbKind::DuckDB => "DuckDB",
         DbKind::AwsSecrets => "AwsSecrets",
@@ -564,6 +700,8 @@ fn str_to_db_kind(s: &str) -> Option<DbKind> {
         "Redshift" => Some(DbKind::Redshift),
         "S3" => Some(DbKind::S3),
         "ClickHouse" => Some(DbKind::ClickHouse),
+        "Trino" => Some(DbKind::Trino),
+        "Presto" => Some(DbKind::Presto),
         "Turso" => Some(DbKind::Turso),
         "DuckDB" => Some(DbKind::DuckDB),
         "AwsSecrets" => Some(DbKind::AwsSecrets),
@@ -585,6 +723,8 @@ fn default_db_config_for_kind(kind: DbKind) -> dbflux_core::DbConfig {
         DbKind::Redshift => dbflux_core::DbConfig::default_redshift(),
         DbKind::S3 => dbflux_core::DbConfig::default_s3(),
         DbKind::ClickHouse => dbflux_core::DbConfig::default_clickhouse(),
+        DbKind::Trino => dbflux_core::DbConfig::default_trino(),
+        DbKind::Presto => dbflux_core::DbConfig::default_presto(),
         DbKind::Turso => dbflux_core::DbConfig::default_turso(),
         DbKind::DuckDB => dbflux_core::DbConfig::default_duckdb(),
         DbKind::AwsSecrets => dbflux_core::DbConfig::default_aws_secrets(),
@@ -883,6 +1023,51 @@ fn value_ref_to_dto(
     }
 }
 
+/// What the database stores of an auth profile: the row, its plain fields,
+/// and the names of its secret fields. The secret values themselves are never
+/// part of it: they live in the OS keyring, and this value crosses threads and
+/// is printed in audit and debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthProfileRow {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub provider_id: String,
+    pub enabled: bool,
+    pub fields: std::collections::HashMap<String, String>,
+    pub secret_field_names: std::collections::BTreeSet<String>,
+}
+
+impl From<&dbflux_core::AuthProfile> for AuthProfileRow {
+    fn from(profile: &dbflux_core::AuthProfile) -> Self {
+        Self {
+            id: profile.id,
+            name: profile.name.clone(),
+            provider_id: profile.provider_id.clone(),
+            enabled: profile.enabled,
+            fields: profile.fields.clone(),
+            secret_field_names: profile.secret_fields.keys().cloned().collect(),
+        }
+    }
+}
+
+/// Field values may hold legacy plaintext secrets, so only names are printed.
+impl std::fmt::Debug for AuthProfileRow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut field_names: Vec<&String> = self.fields.keys().collect();
+        field_names.sort();
+
+        formatter
+            .debug_struct("AuthProfileRow")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("provider_id", &self.provider_id)
+            .field("enabled", &self.enabled)
+            .field("field_names", &field_names)
+            .field("secret_field_names", &self.secret_field_names)
+            .finish()
+    }
+}
+
 pub fn save_auth_profiles(
     runtime: &StorageRuntime,
     profiles: &[dbflux_core::AuthProfile],
@@ -891,45 +1076,13 @@ pub fn save_auth_profiles(
 
     // Propagate read errors from the repository.
     let existing_rows = repo.all()?;
-    let existing_ids: std::collections::HashSet<_> =
-        existing_rows.iter().map(|d| d.id.clone()).collect();
 
     // Build the full set of IDs present in the desired state.
     let desired_ids: std::collections::HashSet<_> =
         profiles.iter().map(|p| p.id.to_string()).collect();
 
     for profile in profiles {
-        let dto = dbflux_storage::repositories::auth_profiles::AuthProfileDto {
-            id: profile.id.to_string(),
-            name: profile.name.clone(),
-            provider_id: profile.provider_id.clone(),
-            enabled: profile.enabled,
-            created_at: String::new(),
-            updated_at: String::new(),
-            dangling_origin: None,
-        };
-
-        // Secret-kind fields are persisted as keyring-reference markers only;
-        // the values themselves are written to the keyring by the caller
-        // (AppState), never to SQLite. `fields` already excludes them.
-        let secret_refs: std::collections::HashMap<String, String> = profile
-            .secret_fields
-            .keys()
-            .map(|key| {
-                (
-                    key.clone(),
-                    dbflux_core::auth_field_secret_ref(&profile.id, key),
-                )
-            })
-            .collect();
-
-        if existing_ids.contains(&dto.id) {
-            repo.update(&dto)?;
-        } else {
-            repo.insert(&dto)?;
-        }
-
-        repo.set_fields_and_secrets(&dto.id, &profile.fields, &secret_refs)?;
+        save_auth_profile_to(&repo, &AuthProfileRow::from(profile))?;
     }
 
     // Delete profiles that are in DB but not in the desired state. Rows with an
@@ -947,6 +1100,77 @@ pub fn save_auth_profiles(
     Ok(())
 }
 
+/// Upserts one auth profile with its field rows in one transaction. Never
+/// deletes anything.
+pub fn save_auth_profile(
+    runtime: &StorageRuntime,
+    profile: &AuthProfileRow,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    save_auth_profile_to(&runtime.auth_profiles(), profile)
+}
+
+/// [`save_auth_profile`] through a connection of its own to the database at
+/// `db_path`: the repository connection of a [`StorageRuntime`] cannot leave
+/// the thread that owns it, so a write made on a background thread opens its
+/// own.
+pub fn save_auth_profile_at(
+    db_path: &std::path::Path,
+    profile: &AuthProfileRow,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::auth_profiles::AuthProfileRepository::open_at(db_path)?;
+
+    save_auth_profile_to(&repo, profile)
+}
+
+/// Deletes the auth profile row `id` and, by cascade, its field rows.
+pub fn delete_auth_profile(
+    runtime: &StorageRuntime,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    runtime.auth_profiles().delete(&id.to_string())
+}
+
+/// [`delete_auth_profile`] through a connection of its own to `db_path`.
+pub fn delete_auth_profile_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    dbflux_storage::repositories::auth_profiles::AuthProfileRepository::open_at(db_path)?
+        .delete(&id.to_string())
+}
+
+fn save_auth_profile_to(
+    repo: &dbflux_storage::repositories::auth_profiles::AuthProfileRepository,
+    profile: &AuthProfileRow,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let dto = dbflux_storage::repositories::auth_profiles::AuthProfileDto {
+        id: profile.id.to_string(),
+        name: profile.name.clone(),
+        provider_id: profile.provider_id.clone(),
+        enabled: profile.enabled,
+        created_at: String::new(),
+        updated_at: String::new(),
+        dangling_origin: None,
+    };
+
+    // Secret-kind fields are persisted as keyring-reference markers only;
+    // the values themselves are written to the keyring by the caller
+    // (AppState), never to SQLite. `fields` already excludes them.
+    let secret_refs: std::collections::HashMap<String, String> = profile
+        .secret_field_names
+        .iter()
+        .map(|key| {
+            (
+                key.clone(),
+                dbflux_core::auth_field_secret_ref(&profile.id, key),
+            )
+        })
+        .collect();
+
+    repo.save_with_fields(&dto, &profile.fields, &secret_refs)
+}
+
 pub fn save_proxy_profiles(
     runtime: &StorageRuntime,
     profiles: &[ProxyProfile],
@@ -954,46 +1178,112 @@ pub fn save_proxy_profiles(
     let repo = runtime.proxy_profiles();
 
     for profile in profiles {
-        let kind_str = match profile.kind {
-            dbflux_core::ProxyKind::Http => "Http",
-            dbflux_core::ProxyKind::Https => "Https",
-            dbflux_core::ProxyKind::Socks5 => "Socks5",
-        };
-
-        let dto = dbflux_storage::repositories::proxy_profiles::ProxyProfileDto {
-            id: profile.id.to_string(),
-            name: profile.name.clone(),
-            kind: kind_str.to_string(),
-            host: profile.host.clone(),
-            port: profile.port as i32,
-            auth_kind: match &profile.auth {
-                dbflux_core::ProxyAuth::None => "none".to_string(),
-                dbflux_core::ProxyAuth::Basic { .. } => "basic".to_string(),
-            },
-            no_proxy: profile.no_proxy.clone(),
-            enabled: profile.enabled,
-            save_secret: profile.save_secret,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-
-        // Convert ProxyAuth to ProxyAuthDto for child table
-        let auth_dto = match &profile.auth {
-            dbflux_core::ProxyAuth::Basic { username } => {
-                Some(dbflux_storage::repositories::proxy_auth::ProxyAuthDto {
-                    proxy_profile_id: profile.id.to_string(),
-                    username: Some(username.clone()),
-                    domain: None,
-                    password_secret_ref: None,
-                })
-            }
-            dbflux_core::ProxyAuth::None => None,
-        };
-
-        repo.upsert(&dto, auth_dto.as_ref())?;
+        save_proxy_profile_to(&repo, profile)?;
     }
 
     Ok(())
+}
+
+/// Upserts one proxy profile with its auth row. Never deletes anything.
+pub fn save_proxy_profile(
+    runtime: &StorageRuntime,
+    profile: &ProxyProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    save_proxy_profile_to(&runtime.proxy_profiles(), profile)
+}
+
+/// [`save_proxy_profile`] through a connection of its own to the database at
+/// `db_path`: the repository connection of a [`StorageRuntime`] cannot leave
+/// the thread that owns it, so a write made on a background thread opens its
+/// own.
+pub fn save_proxy_profile_at(
+    db_path: &std::path::Path,
+    profile: &ProxyProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?;
+
+    save_proxy_profile_to(&repo, profile)
+}
+
+/// Deletes the proxy profile row `id` and, by cascade, its auth row.
+pub fn delete_proxy_profile(
+    runtime: &StorageRuntime,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    runtime.proxy_profiles().delete(&id.to_string())
+}
+
+/// [`delete_proxy_profile`] through a connection of its own to `db_path`.
+pub fn delete_proxy_profile_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?
+        .delete(&id.to_string())
+}
+
+/// The proxy profile `id` from the database at `db_path`, read through a
+/// connection of its own, or `None` when no such row exists.
+///
+/// A caller that needs one proxy (a daemon planning a hop on every connect)
+/// does not load every profile, tunnel, hook and setting to find it.
+pub fn load_proxy_profile_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<Option<ProxyProfile>, dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?;
+    match repo.get(&id.to_string())? {
+        Some(dto) => proxy_from_dto(dto, &repo.auth_repo()),
+        None => Ok(None),
+    }
+}
+
+/// The repository upsert writes the profile row and its auth row in one
+/// transaction.
+fn save_proxy_profile_to(
+    repo: &dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository,
+    profile: &ProxyProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let kind_str = match profile.kind {
+        dbflux_core::ProxyKind::Http => "Http",
+        dbflux_core::ProxyKind::Https => "Https",
+        dbflux_core::ProxyKind::Socks5 => "Socks5",
+    };
+
+    let dto = dbflux_storage::repositories::proxy_profiles::ProxyProfileDto {
+        id: profile.id.to_string(),
+        name: profile.name.clone(),
+        kind: kind_str.to_string(),
+        host: profile.host.clone(),
+        port: profile.port as i32,
+        auth_kind: match &profile.auth {
+            dbflux_core::ProxyAuth::None => "none".to_string(),
+            dbflux_core::ProxyAuth::Basic { .. } => "basic".to_string(),
+        },
+        no_proxy: profile.no_proxy.clone(),
+        enabled: profile.enabled,
+        save_secret: profile.save_secret,
+        ca_certificate_path: profile.ca_certificate_path.clone(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Convert ProxyAuth to ProxyAuthDto for child table
+    let auth_dto = match &profile.auth {
+        dbflux_core::ProxyAuth::Basic { username } => {
+            Some(dbflux_storage::repositories::proxy_auth::ProxyAuthDto {
+                proxy_profile_id: profile.id.to_string(),
+                username: Some(username.clone()),
+                domain: None,
+                password_secret_ref: None,
+            })
+        }
+        dbflux_core::ProxyAuth::None => None,
+    };
+
+    repo.upsert(&dto, auth_dto.as_ref())
 }
 
 pub fn save_ssh_tunnels(
@@ -1003,51 +1293,99 @@ pub fn save_ssh_tunnels(
     let repo = runtime.ssh_tunnels();
 
     for tunnel in tunnels {
-        let auth_method_str = match &tunnel.config.auth_method {
-            dbflux_core::SshAuthMethod::PrivateKey { .. } => "key",
-            dbflux_core::SshAuthMethod::Password => "password",
-        };
-
-        let dto = dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileDto {
-            id: tunnel.id.to_string(),
-            name: tunnel.name.clone(),
-            host: tunnel.config.host.clone(),
-            port: tunnel.config.port as i32,
-            user: tunnel.config.user.clone(),
-            auth_method: auth_method_str.to_string(),
-            key_path: None,
-            passphrase_secret_ref: None,
-            password_secret_ref: None,
-            save_secret: tunnel.save_secret,
-            ssh_config_host: tunnel.config.ssh_config_host.clone(),
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-
-        // Convert SshAuthMethod to SshTunnelAuthDto for child table
-        let auth_dto = match &tunnel.config.auth_method {
-            dbflux_core::SshAuthMethod::PrivateKey { key_path } => Some(
-                dbflux_storage::repositories::ssh_tunnel_auth::SshTunnelAuthDto {
-                    ssh_tunnel_profile_id: tunnel.id.to_string(),
-                    key_path: key_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    password_secret_ref: None,
-                    passphrase_secret_ref: None,
-                },
-            ),
-            dbflux_core::SshAuthMethod::Password => Some(
-                dbflux_storage::repositories::ssh_tunnel_auth::SshTunnelAuthDto {
-                    ssh_tunnel_profile_id: tunnel.id.to_string(),
-                    key_path: None,
-                    password_secret_ref: Some("dbflux:secret:ssh:password:placeholder".to_string()),
-                    passphrase_secret_ref: None,
-                },
-            ),
-        };
-
-        repo.upsert(&dto, auth_dto.as_ref())?;
+        save_ssh_tunnel_to(&repo, tunnel)?;
     }
 
     Ok(())
+}
+
+/// Upserts one SSH tunnel profile with its auth row. Never deletes anything.
+pub fn save_ssh_tunnel(
+    runtime: &StorageRuntime,
+    tunnel: &SshTunnelProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    save_ssh_tunnel_to(&runtime.ssh_tunnels(), tunnel)
+}
+
+/// [`save_ssh_tunnel`] through a connection of its own to the database at
+/// `db_path`, for a background thread.
+pub fn save_ssh_tunnel_at(
+    db_path: &std::path::Path,
+    tunnel: &SshTunnelProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository::open_at(
+            db_path,
+        )?;
+
+    save_ssh_tunnel_to(&repo, tunnel)
+}
+
+/// Deletes the SSH tunnel profile row `id` and, by cascade, its auth row.
+pub fn delete_ssh_tunnel(
+    runtime: &StorageRuntime,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    runtime.ssh_tunnels().delete(&id.to_string())
+}
+
+/// [`delete_ssh_tunnel`] through a connection of its own to `db_path`.
+pub fn delete_ssh_tunnel_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository::open_at(db_path)?
+        .delete(&id.to_string())
+}
+
+/// The repository upsert writes the profile row and its auth row in one
+/// transaction.
+fn save_ssh_tunnel_to(
+    repo: &dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository,
+    tunnel: &SshTunnelProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let auth_method_str = match &tunnel.config.auth_method {
+        dbflux_core::SshAuthMethod::PrivateKey { .. } => "key",
+        dbflux_core::SshAuthMethod::Password => "password",
+    };
+
+    let dto = dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileDto {
+        id: tunnel.id.to_string(),
+        name: tunnel.name.clone(),
+        host: tunnel.config.host.clone(),
+        port: tunnel.config.port as i32,
+        user: tunnel.config.user.clone(),
+        auth_method: auth_method_str.to_string(),
+        key_path: None,
+        passphrase_secret_ref: None,
+        password_secret_ref: None,
+        save_secret: tunnel.save_secret,
+        ssh_config_host: tunnel.config.ssh_config_host.clone(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Convert SshAuthMethod to SshTunnelAuthDto for child table
+    let auth_dto = match &tunnel.config.auth_method {
+        dbflux_core::SshAuthMethod::PrivateKey { key_path } => Some(
+            dbflux_storage::repositories::ssh_tunnel_auth::SshTunnelAuthDto {
+                ssh_tunnel_profile_id: tunnel.id.to_string(),
+                key_path: key_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                password_secret_ref: None,
+                passphrase_secret_ref: None,
+            },
+        ),
+        dbflux_core::SshAuthMethod::Password => Some(
+            dbflux_storage::repositories::ssh_tunnel_auth::SshTunnelAuthDto {
+                ssh_tunnel_profile_id: tunnel.id.to_string(),
+                key_path: None,
+                password_secret_ref: Some("dbflux:secret:ssh:password:placeholder".to_string()),
+                passphrase_secret_ref: None,
+            },
+        ),
+    };
+
+    repo.upsert(&dto, auth_dto.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,7 +1556,6 @@ fn load_general_settings(
         grid_copy_column_names: dto.grid_copy_column_names != 0,
         grid_header_click_sorts: dto.grid_header_click_sorts != 0,
         grid_copy_protect_formulas: dto.grid_copy_protect_formulas != 0,
-        ssh_accept_new_host_keys: dto.ssh_accept_new_host_keys != 0,
         max_concurrent_queries: positive_count(dto.max_concurrent_queries, 8),
         max_queued_queries: positive_count(dto.max_queued_queries, 50),
         grid_filter_autoquote: dto.grid_filter_autoquote != 0,
@@ -1226,6 +1563,15 @@ fn load_general_settings(
         accent_dark: accent_from_storage(dto.accent_dark.as_deref()),
         accent_light: accent_from_storage(dto.accent_light.as_deref()),
         mcp_approval_notifications: dto.mcp_approval_notifications != 0,
+        reduce_motion: dto.reduce_motion != 0,
+        key_hints_enabled: dto.key_hints_enabled != 0,
+        key_hints_style: key_hints_style_from_storage(&dto.key_hints_style),
+        key_hints_delay_ms: GeneralSettings::clamp_key_hints_delay_ms(
+            u32::try_from(dto.key_hints_delay_ms)
+                .unwrap_or(GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS),
+        ),
+        key_hints_order: key_hints_order_from_storage(&dto.key_hints_order),
+        key_hints_scope: key_hints_scope_from_storage(&dto.key_hints_scope),
     }
 }
 
@@ -1306,6 +1652,59 @@ fn scrollbar_visibility_from_storage(visibility: &str) -> dbflux_core::Scrollbar
         "on_hover" => dbflux_core::ScrollbarVisibility::OnHover,
         "always" => dbflux_core::ScrollbarVisibility::Always,
         _ => dbflux_core::ScrollbarVisibility::WhileScrolling,
+    }
+}
+
+fn key_hints_style_to_storage(style: dbflux_core::KeyHintStyleSetting) -> &'static str {
+    match style {
+        dbflux_core::KeyHintStyleSetting::Island => "island",
+        dbflux_core::KeyHintStyleSetting::Bar => "bar",
+        dbflux_core::KeyHintStyleSetting::Corner => "corner",
+    }
+}
+
+/// Maps a storage `key_hints_style` string to `KeyHintStyleSetting`.
+///
+/// Unknown values fall back to `Island`, the default style.
+fn key_hints_style_from_storage(style: &str) -> dbflux_core::KeyHintStyleSetting {
+    match style {
+        "bar" => dbflux_core::KeyHintStyleSetting::Bar,
+        "corner" => dbflux_core::KeyHintStyleSetting::Corner,
+        _ => dbflux_core::KeyHintStyleSetting::Island,
+    }
+}
+
+fn key_hints_order_to_storage(order: dbflux_core::KeyHintOrderSetting) -> &'static str {
+    match order {
+        dbflux_core::KeyHintOrderSetting::Keymap => "keymap",
+        dbflux_core::KeyHintOrderSetting::Alphabetical => "alphabetical",
+    }
+}
+
+/// Maps a storage `key_hints_order` string to `KeyHintOrderSetting`.
+///
+/// Unknown values fall back to `Keymap`, the default order.
+fn key_hints_order_from_storage(order: &str) -> dbflux_core::KeyHintOrderSetting {
+    match order {
+        "alphabetical" => dbflux_core::KeyHintOrderSetting::Alphabetical,
+        _ => dbflux_core::KeyHintOrderSetting::Keymap,
+    }
+}
+
+fn key_hints_scope_to_storage(scope: dbflux_core::KeyHintScopeSetting) -> &'static str {
+    match scope {
+        dbflux_core::KeyHintScopeSetting::LeaderOnly => "leader_only",
+        dbflux_core::KeyHintScopeSetting::AnyPending => "any_pending",
+    }
+}
+
+/// Maps a storage `key_hints_scope` string to `KeyHintScopeSetting`.
+///
+/// Unknown values fall back to `LeaderOnly`, the default scope.
+fn key_hints_scope_from_storage(scope: &str) -> dbflux_core::KeyHintScopeSetting {
+    match scope {
+        "any_pending" => dbflux_core::KeyHintScopeSetting::AnyPending,
+        _ => dbflux_core::KeyHintScopeSetting::LeaderOnly,
     }
 }
 
@@ -1799,6 +2198,7 @@ fn load_profile(
         kind: dto.kind.as_ref().and_then(|k| str_to_db_kind(k)),
         driver_id: dto.driver_id,
         config,
+        runtime: Default::default(),
         save_password: dto.save_password,
         settings_overrides,
         connection_settings,
@@ -1820,11 +2220,39 @@ fn load_profile(
             .environment
             .as_deref()
             .and_then(dbflux_core::ConnectionEnvironment::from_id),
+        custom_environment_id: dto.custom_environment_id.as_deref().and_then(|id| {
+            uuid::Uuid::parse_str(id)
+                .inspect_err(|error| {
+                    log::warn!("Ignoring invalid custom environment id {id:?}: {error}")
+                })
+                .ok()
+        }),
+        environment_rule_override: dto
+            .environment_rule_override
+            .as_deref()
+            .map(dbflux_core::EnvironmentRule::from_stored),
         navigator_view: dbflux_core::NavigatorView::from_storage_str(&dto.navigator_view),
         show_all_databases: dto.show_all_databases,
         connect_on_startup: dto.connect_on_startup,
         driver_params,
     }))
+}
+
+/// Loads every environment with its tone and safety rule.
+///
+/// Rows that cannot be read as an environment (an unknown built-in id or an
+/// invalid UUID) are skipped with a warning; the built-in environments are
+/// always present, with no rule unless one is stored.
+pub fn load_environment_catalog(
+    runtime: &StorageRuntime,
+) -> Result<dbflux_core::EnvironmentCatalog, dbflux_storage::error::StorageError> {
+    let mut catalog = dbflux_core::EnvironmentCatalog::default();
+
+    for dto in runtime.environments().list()? {
+        catalog.apply_stored(&dto.id, dto.name, &dto.tone, &dto.rule, dto.built_in);
+    }
+
+    Ok(catalog)
 }
 
 fn value_ref_from_dto(
@@ -2022,48 +2450,58 @@ fn load_proxy_profiles(
     let mut proxies = Vec::new();
 
     for dto in repo.all()? {
-        let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
-            continue;
-        };
-        let auth = match dto.auth_kind.as_str() {
-            // A proxy left out of the list would make every connection that
-            // references it dial direct, so a failed read stops the load.
-            "basic" => match auth_repo.get(&dto.id)? {
-                Some(auth_dto) => dbflux_core::ProxyAuth::Basic {
-                    username: auth_dto.username.unwrap_or_default(),
-                },
-                None => dbflux_core::ProxyAuth::None,
-            },
-            _ => dbflux_core::ProxyAuth::None,
-        };
-        let kind = match dto.kind.to_lowercase().as_str() {
-            "http" => dbflux_core::ProxyKind::Http,
-            "https" => dbflux_core::ProxyKind::Https,
-            "socks5" | "socks" => dbflux_core::ProxyKind::Socks5,
-            _ => dbflux_core::ProxyKind::Http,
-        };
-        proxies.push(ProxyProfile {
-            id,
-            name: dto.name,
-            kind,
-            host: dto.host,
-            port: dto.port as u16,
-            auth,
-            no_proxy: dto.no_proxy,
-            enabled: dto.enabled,
-            save_secret: dto.save_secret,
-        });
+        proxies.extend(proxy_from_dto(dto, auth_repo)?);
     }
 
     Ok(proxies)
+}
+
+/// One stored proxy row as a profile; a row whose id is not a UUID is skipped.
+fn proxy_from_dto(
+    dto: dbflux_storage::repositories::proxy_profiles::ProxyProfileDto,
+    auth_repo: &dbflux_storage::repositories::proxy_auth::ProxyAuthRepository,
+) -> Result<Option<ProxyProfile>, dbflux_storage::error::StorageError> {
+    let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
+        return Ok(None);
+    };
+    let auth = match dto.auth_kind.as_str() {
+        // A proxy left out of the list would make every connection that
+        // references it dial direct, so a failed read stops the load.
+        "basic" => match auth_repo.get(&dto.id)? {
+            Some(auth_dto) => dbflux_core::ProxyAuth::Basic {
+                username: auth_dto.username.unwrap_or_default(),
+            },
+            None => dbflux_core::ProxyAuth::None,
+        },
+        _ => dbflux_core::ProxyAuth::None,
+    };
+    let kind = match dto.kind.to_lowercase().as_str() {
+        "http" => dbflux_core::ProxyKind::Http,
+        "https" => dbflux_core::ProxyKind::Https,
+        "socks5" | "socks" => dbflux_core::ProxyKind::Socks5,
+        _ => dbflux_core::ProxyKind::Http,
+    };
+    Ok(Some(ProxyProfile {
+        id,
+        name: dto.name,
+        kind,
+        host: dto.host,
+        port: dto.port as u16,
+        auth,
+        no_proxy: dto.no_proxy,
+        enabled: dto.enabled,
+        save_secret: dto.save_secret,
+        ca_certificate_path: dto.ca_certificate_path,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         HookDefinitionSave, db_kind_to_str, default_db_config_for_kind,
-        general_settings_theme_to_storage, load_config, save_hook_definitions, save_profiles,
-        save_services, save_ssh_tunnels, str_to_db_kind, theme_setting_from_storage,
+        general_settings_theme_to_storage, load_config, load_environment_catalog,
+        save_hook_definitions, save_profiles, save_services, save_ssh_tunnels, str_to_db_kind,
+        theme_setting_from_storage,
     };
     use dbflux_core::{
         AccessKind, ConnectionHook, ConnectionHookBindings, ConnectionHooks, ConnectionProfile,
@@ -2073,6 +2511,7 @@ mod tests {
     };
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_storage::repositories::general_settings::GeneralSettingsDto;
+    use dbflux_storage::test_support;
     use uuid::Uuid;
 
     fn command_hook(command: &str) -> ConnectionHook {
@@ -2552,6 +2991,84 @@ mod tests {
     }
 
     #[test]
+    fn profile_custom_environment_and_override_round_trip_and_default_to_none() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+
+        let custom = uuid::Uuid::new_v4();
+        let mut assigned = ConnectionProfile::new("assigned", DbConfig::default_postgres());
+        assigned.custom_environment_id = Some(custom);
+        assigned.environment_rule_override = Some(dbflux_core::EnvironmentRule::TypedConfirmation);
+        let unset = ConnectionProfile::new("unset", DbConfig::default_postgres());
+
+        save_profiles(&runtime, &[assigned.clone(), unset.clone()])
+            .expect("save profiles with environment assignment");
+
+        let loaded = load_config(&runtime).expect("load configuration").profiles;
+        let find = |id| {
+            loaded
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .expect("reloaded profile")
+        };
+
+        assert_eq!(find(assigned.id).custom_environment_id, Some(custom));
+        assert_eq!(
+            find(assigned.id).environment_rule_override,
+            Some(dbflux_core::EnvironmentRule::TypedConfirmation)
+        );
+        assert_eq!(find(unset.id).custom_environment_id, None);
+        assert_eq!(find(unset.id).environment_rule_override, None);
+    }
+
+    #[test]
+    fn environment_catalog_loads_built_in_rules_and_custom_environments() {
+        use dbflux_core::{EnvironmentRef, EnvironmentRule, EnvironmentTone};
+        use dbflux_storage::repositories::environments::EnvironmentDto;
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let fresh = load_environment_catalog(&runtime).expect("load fresh catalog");
+        assert_eq!(fresh, dbflux_core::EnvironmentCatalog::default());
+
+        let repository = runtime.environments();
+        repository
+            .upsert(&EnvironmentDto {
+                id: "production".to_string(),
+                name: None,
+                tone: "danger".to_string(),
+                rule: "block_destructive".to_string(),
+                built_in: true,
+            })
+            .expect("set production rule");
+        let custom = uuid::Uuid::new_v4();
+        repository
+            .upsert(&EnvironmentDto {
+                id: custom.to_string(),
+                name: Some("QA".to_string()),
+                tone: "success".to_string(),
+                rule: "require_approval".to_string(),
+                built_in: false,
+            })
+            .expect("add custom environment");
+
+        let catalog = load_environment_catalog(&runtime).expect("load catalog");
+        assert_eq!(
+            catalog.rule_for(EnvironmentRef::BuiltIn(
+                dbflux_core::ConnectionEnvironment::Production
+            )),
+            EnvironmentRule::BlockDestructive
+        );
+        assert_eq!(
+            catalog.definition(EnvironmentRef::Custom(custom)).cloned(),
+            Some(dbflux_core::EnvironmentDefinition {
+                reference: EnvironmentRef::Custom(custom),
+                name: Some("QA".to_string()),
+                tone: EnvironmentTone::Success,
+                rule: EnvironmentRule::RequireApproval,
+            })
+        );
+    }
+
+    #[test]
     fn profile_sidebar_options_round_trip_and_default_to_advanced_with_all_databases() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
 
@@ -2692,13 +3209,12 @@ mod tests {
             .insert("user".to_string(), dbflux_core::ValueRef::env("DB_USER"));
         save_profiles(&runtime, std::slice::from_ref(&profile)).expect("save sourced profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        let updated = conn
-            .execute(
-                "UPDATE cfg_connection_profile_value_refs SET env_key = NULL WHERE profile_id = ?1 AND ref_key = 'password'",
-                [profile.id.to_string()],
-            )
-            .expect("corrupt the dotenv row");
+        let updated = test_support::execute(
+            &runtime,
+            "UPDATE cfg_connection_profile_value_refs SET env_key = NULL WHERE profile_id = ?1 AND ref_key = 'password'",
+            &[profile.id.to_string().into()],
+        )
+        .expect("corrupt the dotenv row");
         assert_eq!(updated, 1);
 
         let loaded = load_config(&runtime).expect("load configuration").profiles;
@@ -2861,6 +3377,38 @@ mod tests {
     }
 
     #[test]
+    fn trino_kind_and_default_config_use_canonical_storage_name() {
+        assert_eq!(db_kind_to_str(DbKind::Trino), "Trino");
+        assert_eq!(str_to_db_kind("Trino"), Some(DbKind::Trino));
+        assert!(matches!(
+            default_db_config_for_kind(DbKind::Trino),
+            DbConfig::Trino {
+                ref url,
+                ref user,
+                catalog: None,
+                schema: None,
+                request_timeout_seconds: None,
+            } if url == "http://localhost:8080" && user == "dbflux"
+        ));
+    }
+
+    #[test]
+    fn presto_kind_and_default_config_use_canonical_storage_name() {
+        assert_eq!(db_kind_to_str(DbKind::Presto), "Presto");
+        assert_eq!(str_to_db_kind("Presto"), Some(DbKind::Presto));
+        assert!(matches!(
+            default_db_config_for_kind(DbKind::Presto),
+            DbConfig::Presto {
+                ref url,
+                ref user,
+                catalog: None,
+                schema: None,
+                request_timeout_seconds: None,
+            } if url == "http://localhost:8080" && user == "dbflux"
+        ));
+    }
+
+    #[test]
     fn theme_setting_storage_round_trip_supports_system_dark_and_light() {
         assert_eq!(
             general_settings_theme_to_storage(ThemeSetting::System),
@@ -2926,7 +3474,6 @@ mod tests {
             grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             max_concurrent_queries: 3,
             max_queued_queries: 12,
             grid_filter_autoquote: 0,
@@ -2935,6 +3482,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -3040,7 +3593,6 @@ mod tests {
             grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_filter_autoquote: 0,
@@ -3049,6 +3601,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
         runtime
@@ -3280,6 +3838,141 @@ mod tests {
         super::save_general_settings(&runtime, &loaded.general_settings).expect("save");
         let dto = runtime.general_settings().get().expect("dto").expect("row");
         assert_eq!(dto.mcp_approval_notifications, 0);
+    }
+
+    #[test]
+    fn reduce_motion_defaults_off_and_round_trips_through_save_and_load() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let loaded = load_config(&runtime).expect("load default configuration");
+        assert!(!loaded.general_settings.reduce_motion);
+
+        let mut settings = loaded.general_settings;
+        settings.reduce_motion = true;
+        settings.mcp_approval_notifications = false;
+        super::save_general_settings(&runtime, &settings).expect("save");
+
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.reduce_motion, 1);
+        assert_eq!(dto.mcp_approval_notifications, 0);
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        assert!(reloaded.general_settings.reduce_motion);
+        assert!(!reloaded.general_settings.mcp_approval_notifications);
+
+        settings.reduce_motion = false;
+        super::save_general_settings(&runtime, &settings).expect("save off");
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.reduce_motion, 0);
+    }
+
+    #[test]
+    fn key_hints_round_trip_with_non_default_values_in_every_column() {
+        use dbflux_core::{KeyHintOrderSetting, KeyHintScopeSetting, KeyHintStyleSetting};
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let loaded = load_config(&runtime).expect("load default configuration");
+        assert!(loaded.general_settings.key_hints_enabled);
+        assert_eq!(
+            loaded.general_settings.key_hints_style,
+            KeyHintStyleSetting::Island
+        );
+        assert_eq!(loaded.general_settings.key_hints_delay_ms, 200);
+        assert_eq!(
+            loaded.general_settings.key_hints_order,
+            KeyHintOrderSetting::Keymap
+        );
+        assert_eq!(
+            loaded.general_settings.key_hints_scope,
+            KeyHintScopeSetting::LeaderOnly
+        );
+
+        let mut settings = loaded.general_settings;
+        settings.key_hints_enabled = false;
+        settings.key_hints_style = KeyHintStyleSetting::Corner;
+        settings.key_hints_delay_ms = 1500;
+        settings.key_hints_order = KeyHintOrderSetting::Alphabetical;
+        settings.key_hints_scope = KeyHintScopeSetting::AnyPending;
+        settings.reduce_motion = true;
+        settings.mcp_approval_notifications = false;
+        super::save_general_settings(&runtime, &settings).expect("save");
+
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.key_hints_enabled, 0);
+        assert_eq!(dto.key_hints_style, "corner");
+        assert_eq!(dto.key_hints_delay_ms, 1500);
+        assert_eq!(dto.key_hints_order, "alphabetical");
+        assert_eq!(dto.key_hints_scope, "any_pending");
+        assert_eq!(dto.reduce_motion, 1, "reduce_motion keeps its own column");
+        assert_eq!(
+            dto.mcp_approval_notifications, 0,
+            "mcp_approval_notifications keeps its own column"
+        );
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        assert!(!reloaded.general_settings.key_hints_enabled);
+        assert_eq!(
+            reloaded.general_settings.key_hints_style,
+            KeyHintStyleSetting::Corner
+        );
+        assert_eq!(reloaded.general_settings.key_hints_delay_ms, 1500);
+        assert_eq!(
+            reloaded.general_settings.key_hints_order,
+            KeyHintOrderSetting::Alphabetical
+        );
+        assert_eq!(
+            reloaded.general_settings.key_hints_scope,
+            KeyHintScopeSetting::AnyPending
+        );
+        assert!(reloaded.general_settings.reduce_motion);
+        assert!(!reloaded.general_settings.mcp_approval_notifications);
+    }
+
+    #[test]
+    fn key_hints_delay_clamps_to_the_supported_range_on_load() {
+        use dbflux_core::KeyHintStyleSetting;
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let settings = dbflux_core::GeneralSettings {
+            key_hints_style: KeyHintStyleSetting::Bar,
+            ..dbflux_core::GeneralSettings::default()
+        };
+        super::save_general_settings(&runtime, &settings).expect("save a valid row");
+
+        runtime
+            .general_settings()
+            .upsert(&GeneralSettingsDto {
+                key_hints_delay_ms: 9999,
+                ..runtime
+                    .general_settings()
+                    .get()
+                    .expect("read dto")
+                    .expect("general settings row")
+            })
+            .expect("store a too-large delay");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+        assert_eq!(
+            loaded.general_settings.key_hints_delay_ms,
+            dbflux_core::GeneralSettings::MAX_KEY_HINTS_DELAY_MS
+        );
+
+        runtime
+            .general_settings()
+            .upsert(&GeneralSettingsDto {
+                key_hints_delay_ms: -5,
+                ..runtime
+                    .general_settings()
+                    .get()
+                    .expect("read dto")
+                    .expect("general settings row")
+            })
+            .expect("store a negative delay");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+        assert_eq!(
+            loaded.general_settings.key_hints_delay_ms,
+            dbflux_core::GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS
+        );
     }
 
     #[test]
@@ -3552,7 +4245,6 @@ mod tests {
             grid_copy_column_names: 0,
             grid_header_click_sorts: 0,
             grid_copy_protect_formulas: 0,
-            ssh_accept_new_host_keys: 0,
             max_concurrent_queries: 8,
             max_queued_queries: 50,
             grid_filter_autoquote: 0,
@@ -3561,6 +4253,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
         runtime
@@ -3593,9 +4291,11 @@ mod tests {
         super::save_auth_profiles(&runtime, std::slice::from_ref(&auth_profile))
             .expect("save auth profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields")
-            .expect("break the fields table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields",
+        )
+        .expect("break the fields table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!(
@@ -3628,9 +4328,11 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_services RENAME TO broken_services")
-            .expect("break the services table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_services RENAME TO broken_services",
+        )
+        .expect("break the services table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!("an unreadable service list must fail the load"),
@@ -3647,9 +4349,11 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_service_args RENAME TO broken_args")
-            .expect("break the service args table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_service_args RENAME TO broken_args",
+        )
+        .expect("break the service args table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!("a service whose args cannot be read must fail the load"),
@@ -3663,8 +4367,7 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_service_env RENAME TO broken_env")
+        test_support::execute_batch(&runtime, "ALTER TABLE cfg_service_env RENAME TO broken_env")
             .expect("break the service env table");
 
         let error = match load_config(&runtime) {
@@ -3692,15 +4395,18 @@ mod tests {
     #[test]
     fn auth_row_with_invalid_id_is_skipped_even_when_its_fields_cannot_be_read() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
              VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
-            [],
+            &[],
         )
         .expect("insert invalid-id row");
-        conn.execute_batch("ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields")
-            .expect("break the fields table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields",
+        )
+        .expect("break the fields table");
 
         let loaded = load_config(&runtime).expect("an invalid-id row must be skipped");
 
@@ -3710,24 +4416,23 @@ mod tests {
     #[test]
     fn saving_auth_profiles_keeps_the_rows_skipped_on_load() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
              VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
-            [],
+            &[],
         )
         .expect("insert invalid-id row");
 
         let loaded = load_config(&runtime).expect("load configuration");
         super::save_auth_profiles(&runtime, &loaded.auth_profiles).expect("save auth profiles");
 
-        let remaining: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count rows");
+        let remaining = test_support::query_i64(
+            &runtime,
+            "SELECT COUNT(*) FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
+            &[],
+        )
+        .expect("count rows");
         assert_eq!(remaining, 1, "the skipped row must survive the save");
     }
 
@@ -3745,6 +4450,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
         let with_auth = proxy(
             "with auth",
@@ -3756,9 +4462,11 @@ mod tests {
         super::save_proxy_profiles(&runtime, &[with_auth, without_auth])
             .expect("save proxy profiles");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_proxy_auth RENAME TO broken_proxy_auth")
-            .expect("break the proxy auth table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_proxy_auth RENAME TO broken_proxy_auth",
+        )
+        .expect("break the proxy auth table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!(
@@ -3781,12 +4489,17 @@ mod tests {
         });
         save_profiles(&runtime, std::slice::from_ref(&profile)).expect("save profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_connection_profile_hooks RENAME TO broken_hooks")
-            .expect("break the hooks table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_connection_profile_hooks RENAME TO broken_hooks",
+        )
+        .expect("break the hooks table");
         let loaded = load_config(&runtime).expect("load configuration");
-        conn.execute_batch("ALTER TABLE broken_hooks RENAME TO cfg_connection_profile_hooks")
-            .expect("restore the hooks table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE broken_hooks RENAME TO cfg_connection_profile_hooks",
+        )
+        .expect("restore the hooks table");
 
         // The next edit saves whatever was loaded.
         save_profiles(&runtime, &loaded.profiles).expect("save loaded profiles");
@@ -3882,16 +4595,11 @@ mod tests {
     #[test]
     fn load_config_defaults_legacy_service_rows_to_driver_kind() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms) VALUES (?1, ?2, ?3, ?4)",
-            [
-                "legacy-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-            ],
+            dbflux_storage::sql_values!["legacy-socket", "1", "dbflux-driver-host", "5000"],
         )
             .expect("insert legacy service row");
 
@@ -3978,17 +4686,11 @@ mod tests {
     #[test]
     fn load_config_defaults_unknown_service_kind_to_driver() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind) VALUES (?1, ?2, ?3, ?4, ?5)",
-            [
-                "unknown-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-                "mystery_kind",
-            ],
+            dbflux_storage::sql_values!["unknown-socket", "1", "dbflux-driver-host", "5000", "mystery_kind"],
         )
         .expect("insert unknown-kind service row");
 
@@ -4001,17 +4703,11 @@ mod tests {
     #[test]
     fn load_config_defaults_missing_api_contract_to_driver_rpc_baseline() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind) VALUES (?1, ?2, ?3, ?4, ?5)",
-            [
-                "driver-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-                "driver",
-            ],
+            dbflux_storage::sql_values!["driver-socket", "1", "dbflux-driver-host", "5000", "driver"],
         )
         .expect("insert driver service row");
 
@@ -4027,14 +4723,14 @@ mod tests {
     #[test]
     fn load_config_ignores_out_of_range_api_contract_versions() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             &format!(
                 "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind, api_family, api_major, api_minor) VALUES ('driver-socket', 1, 'dbflux-driver-host', 5000, 'driver', 'driver_rpc', {}, -1)",
                 i64::from(u16::MAX) + 1,
             ),
-            [],
+            &[],
         )
         .expect("insert malformed api contract row");
 
@@ -4056,5 +4752,1103 @@ mod tests {
             default_db_config_for_kind(DbKind::Turso),
             DbConfig::Turso { ref url } if url.is_empty()
         ));
+    }
+
+    mod round_trips {
+        use super::command_hook;
+        use crate::config_loader::load_proxy_profile_at;
+        use crate::config_loader::{
+            AuthProfileRow, HookDefinitionSave, delete_auth_profile, delete_auth_profile_at,
+            delete_proxy_profile_at, delete_ssh_tunnel_at, load_config, save_auth_profile,
+            save_auth_profile_at, save_auth_profiles, save_driver_settings,
+            save_driver_settings_at, save_hook_definitions, save_profiles, save_proxy_profile,
+            save_proxy_profile_at, save_proxy_profiles, save_ssh_tunnel, save_ssh_tunnel_at,
+            save_ssh_tunnels,
+        };
+        use dbflux_core::{
+            AccessKind, AuthProfile, ConnectionEnvironment, ConnectionHookBindings,
+            ConnectionHooks, ConnectionMcpGovernance, ConnectionMcpPolicyBinding,
+            ConnectionProfile, DbConfig, DriverKey, FormValues, GlobalOverrides, NavigatorView,
+            ProxyAuth, ProxyKind, ProxyProfile, RefreshPolicySetting, SshAuthMethod,
+            SshTunnelConfig, SshTunnelProfile, ValueRef,
+        };
+        use dbflux_storage::bootstrap::StorageRuntime;
+        use std::collections::HashMap;
+        use uuid::Uuid;
+
+        /// Opens a second runtime on the file of `writer`, as a restart would.
+        fn fresh_reader(writer: &StorageRuntime) -> StorageRuntime {
+            StorageRuntime::for_path(writer.dbflux_db_path().to_path_buf())
+                .expect("reopen the database")
+        }
+
+        fn proxy(
+            kind: ProxyKind,
+            auth: ProxyAuth,
+            no_proxy: Option<&str>,
+            enabled: bool,
+        ) -> ProxyProfile {
+            ProxyProfile {
+                id: Uuid::new_v4(),
+                name: format!("{kind:?} proxy"),
+                kind,
+                host: "proxy.corp.example".to_string(),
+                port: 3128,
+                auth,
+                no_proxy: no_proxy.map(str::to_string),
+                enabled,
+                save_secret: true,
+                ca_certificate_path: None,
+            }
+        }
+
+        #[test]
+        fn proxy_profiles_round_trip_for_every_kind_and_auth() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let mut proxies = vec![
+                proxy(
+                    ProxyKind::Socks5,
+                    ProxyAuth::Basic {
+                        username: "svc-user".to_string(),
+                    },
+                    Some("localhost,*.internal"),
+                    false,
+                ),
+                proxy(ProxyKind::Http, ProxyAuth::None, Some("10.0.0.0/8"), true),
+                proxy(ProxyKind::Https, ProxyAuth::None, None, true),
+            ];
+            save_proxy_profiles(&writer, &proxies).expect("save proxies");
+
+            let mut loaded = load_config(&fresh_reader(&writer))
+                .expect("load configuration")
+                .proxy_profiles;
+            loaded.sort_by_key(|candidate| candidate.id);
+            proxies.sort_by_key(|candidate| candidate.id);
+            assert_eq!(loaded, proxies);
+        }
+
+        fn tunnel(
+            auth_method: SshAuthMethod,
+            ssh_config_host: Option<&str>,
+            name: &str,
+        ) -> SshTunnelProfile {
+            SshTunnelProfile {
+                id: Uuid::new_v4(),
+                name: name.to_string(),
+                config: SshTunnelConfig {
+                    host: "bastion.example.com".to_string(),
+                    port: 2222,
+                    user: "deploy".to_string(),
+                    auth_method,
+                    ssh_config_host: ssh_config_host.map(str::to_string),
+                },
+                save_secret: true,
+            }
+        }
+
+        #[test]
+        fn ssh_tunnel_profiles_round_trip_for_every_auth_method() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let mut tunnels = vec![
+                tunnel(
+                    SshAuthMethod::PrivateKey {
+                        key_path: Some("/home/user/.ssh/id_ed25519".into()),
+                    },
+                    None,
+                    "key",
+                ),
+                tunnel(
+                    SshAuthMethod::PrivateKey {
+                        key_path: Some("/keys/bastion".into()),
+                    },
+                    Some("prod-bastion"),
+                    "key with ssh config host",
+                ),
+                tunnel(
+                    SshAuthMethod::PrivateKey { key_path: None },
+                    None,
+                    "agent key",
+                ),
+                tunnel(SshAuthMethod::Password, None, "password"),
+                tunnel(
+                    SshAuthMethod::Password,
+                    Some("staging-bastion"),
+                    "password with ssh config host",
+                ),
+            ];
+            save_ssh_tunnels(&writer, &tunnels).expect("save tunnels");
+
+            let mut loaded = load_config(&fresh_reader(&writer))
+                .expect("load configuration")
+                .ssh_tunnels;
+            loaded.sort_by_key(|candidate| candidate.id);
+            tunnels.sort_by_key(|candidate| candidate.id);
+            assert_eq!(loaded, tunnels);
+        }
+
+        fn basic_proxy() -> ProxyProfile {
+            proxy(
+                ProxyKind::Socks5,
+                ProxyAuth::Basic {
+                    username: "svc-user".to_string(),
+                },
+                Some("localhost"),
+                true,
+            )
+        }
+
+        fn proxy_ids(runtime: &StorageRuntime) -> Vec<Uuid> {
+            let mut ids: Vec<Uuid> = load_config(&fresh_reader(runtime))
+                .expect("load configuration")
+                .proxy_profiles
+                .iter()
+                .map(|candidate| candidate.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        fn tunnel_ids(runtime: &StorageRuntime) -> Vec<Uuid> {
+            let mut ids: Vec<Uuid> = load_config(&fresh_reader(runtime))
+                .expect("load configuration")
+                .ssh_tunnels
+                .iter()
+                .map(|candidate| candidate.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        #[test]
+        fn the_path_taking_proxy_save_stores_what_the_runtime_taking_one_stores() {
+            let by_runtime = StorageRuntime::in_memory().expect("runtime");
+            let by_path = StorageRuntime::in_memory().expect("runtime");
+            let profile = basic_proxy();
+
+            save_proxy_profile(&by_runtime, &profile).expect("save by runtime");
+            save_proxy_profile_at(by_path.dbflux_db_path(), &profile).expect("save by path");
+
+            let from_runtime = load_config(&fresh_reader(&by_runtime)).expect("load");
+            let from_path = load_config(&fresh_reader(&by_path)).expect("load");
+            assert_eq!(from_path.proxy_profiles, vec![profile]);
+            assert_eq!(from_path.proxy_profiles, from_runtime.proxy_profiles);
+        }
+
+        #[test]
+        fn one_proxy_is_read_by_id_as_the_full_load_reads_it() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let wanted = basic_proxy();
+            let other = proxy(ProxyKind::Http, ProxyAuth::None, None, false);
+            save_proxy_profiles(&writer, &[wanted.clone(), other.clone()]).expect("seed");
+            let path = writer.dbflux_db_path();
+
+            assert_eq!(
+                load_proxy_profile_at(path, wanted.id).expect("read"),
+                Some(wanted.clone())
+            );
+            assert_eq!(
+                load_proxy_profile_at(path, other.id).expect("read"),
+                Some(other)
+            );
+            assert_eq!(
+                load_proxy_profile_at(path, Uuid::new_v4()).expect("read"),
+                None,
+                "an id with no row is absent, not an error"
+            );
+        }
+
+        /// Saving one profile writes that record only, and never deletes.
+        #[test]
+        fn saving_one_proxy_leaves_the_others_untouched() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let first = basic_proxy();
+            let second = proxy(ProxyKind::Http, ProxyAuth::None, None, true);
+            save_proxy_profiles(&writer, &[first.clone(), second.clone()]).expect("seed");
+
+            let mut renamed = first.clone();
+            renamed.name = "renamed".to_string();
+            save_proxy_profile_at(writer.dbflux_db_path(), &renamed).expect("save one");
+
+            let mut loaded = load_config(&fresh_reader(&writer))
+                .expect("load")
+                .proxy_profiles;
+            loaded.sort_by_key(|candidate| candidate.id);
+            let mut expected = vec![renamed, second];
+            expected.sort_by_key(|candidate| candidate.id);
+            assert_eq!(loaded, expected);
+        }
+
+        /// The auth row is written in the transaction of its profile: when the
+        /// auth row is refused, neither a new profile nor the edit of a stored
+        /// one is kept.
+        #[test]
+        fn a_proxy_and_its_auth_row_land_together_or_not_at_all() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let stored = basic_proxy();
+            save_proxy_profile_at(writer.dbflux_db_path(), &stored).expect("seed");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "CREATE TRIGGER refuse_proxy_auth BEFORE INSERT ON cfg_proxy_auth \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install insert trigger");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "CREATE TRIGGER refuse_proxy_auth_edit BEFORE UPDATE ON cfg_proxy_auth \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install update trigger");
+
+            let new_profile = basic_proxy();
+            assert!(save_proxy_profile_at(writer.dbflux_db_path(), &new_profile).is_err());
+            let mut edited = stored.clone();
+            edited.name = "edited".to_string();
+            assert!(save_proxy_profile_at(writer.dbflux_db_path(), &edited).is_err());
+
+            let loaded = load_config(&fresh_reader(&writer))
+                .expect("load")
+                .proxy_profiles;
+            assert_eq!(loaded, vec![stored]);
+        }
+
+        #[test]
+        fn deleting_a_proxy_by_path_removes_its_row_and_auth_row_only() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let doomed = basic_proxy();
+            let kept = basic_proxy();
+            save_proxy_profiles(&writer, &[doomed.clone(), kept.clone()]).expect("seed");
+
+            delete_proxy_profile_at(writer.dbflux_db_path(), doomed.id).expect("delete");
+
+            assert_eq!(proxy_ids(&writer), vec![kept.id]);
+            let auth = fresh_reader(&writer)
+                .proxy_profiles()
+                .get_auth(&doomed.id.to_string())
+                .expect("read auth");
+            assert!(auth.is_none(), "the auth row goes with its profile");
+        }
+
+        #[test]
+        fn the_path_taking_tunnel_save_stores_what_the_runtime_taking_one_stores() {
+            let by_runtime = StorageRuntime::in_memory().expect("runtime");
+            let by_path = StorageRuntime::in_memory().expect("runtime");
+            let profile = tunnel(
+                SshAuthMethod::PrivateKey {
+                    key_path: Some("/keys/bastion".into()),
+                },
+                Some("prod-bastion"),
+                "bastion",
+            );
+
+            save_ssh_tunnel(&by_runtime, &profile).expect("save by runtime");
+            save_ssh_tunnel_at(by_path.dbflux_db_path(), &profile).expect("save by path");
+
+            let from_runtime = load_config(&fresh_reader(&by_runtime)).expect("load");
+            let from_path = load_config(&fresh_reader(&by_path)).expect("load");
+            assert_eq!(from_path.ssh_tunnels, vec![profile]);
+            assert_eq!(from_path.ssh_tunnels, from_runtime.ssh_tunnels);
+        }
+
+        #[test]
+        fn a_tunnel_and_its_auth_row_land_together_or_not_at_all() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let stored = tunnel(SshAuthMethod::Password, None, "stored");
+            save_ssh_tunnel_at(writer.dbflux_db_path(), &stored).expect("seed");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "CREATE TRIGGER refuse_tunnel_auth BEFORE INSERT ON cfg_ssh_tunnel_auth \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install insert trigger");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "CREATE TRIGGER refuse_tunnel_auth_edit BEFORE UPDATE ON cfg_ssh_tunnel_auth \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install update trigger");
+
+            let new_profile = tunnel(SshAuthMethod::Password, None, "new");
+            assert!(save_ssh_tunnel_at(writer.dbflux_db_path(), &new_profile).is_err());
+            let mut edited = stored.clone();
+            edited.name = "edited".to_string();
+            assert!(save_ssh_tunnel_at(writer.dbflux_db_path(), &edited).is_err());
+
+            let loaded = load_config(&fresh_reader(&writer))
+                .expect("load")
+                .ssh_tunnels;
+            assert_eq!(loaded, vec![stored]);
+        }
+
+        #[test]
+        fn deleting_a_tunnel_by_path_removes_only_that_tunnel() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let doomed = tunnel(SshAuthMethod::Password, None, "doomed");
+            let kept = tunnel(SshAuthMethod::PrivateKey { key_path: None }, None, "kept");
+            save_ssh_tunnels(&writer, &[doomed.clone(), kept.clone()]).expect("seed");
+
+            delete_ssh_tunnel_at(writer.dbflux_db_path(), doomed.id).expect("delete");
+
+            assert_eq!(tunnel_ids(&writer), vec![kept.id]);
+        }
+
+        #[test]
+        fn driver_overrides_and_setting_values_round_trip() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let full_overrides = GlobalOverrides {
+                refresh_policy: Some(RefreshPolicySetting::Interval),
+                refresh_interval_secs: Some(45),
+                confirm_dangerous: Some(false),
+                requires_where: Some(true),
+                requires_preview: Some(true),
+            };
+            let manual_overrides = GlobalOverrides {
+                refresh_policy: Some(RefreshPolicySetting::Manual),
+                refresh_interval_secs: None,
+                confirm_dangerous: Some(true),
+                requires_where: Some(false),
+                requires_preview: Some(false),
+            };
+            let both = DriverKey::from("postgres");
+            let overrides_only = DriverKey::from("mysql");
+            let settings_only = DriverKey::from("redis");
+
+            let overrides: HashMap<DriverKey, GlobalOverrides> = [
+                (both.clone(), full_overrides),
+                (overrides_only, manual_overrides),
+            ]
+            .into();
+            let settings: HashMap<DriverKey, FormValues> = [
+                (
+                    both,
+                    FormValues::from([
+                        ("scan_batch_size".to_string(), "500".to_string()),
+                        ("allow_flush".to_string(), "true".to_string()),
+                    ]),
+                ),
+                (
+                    settings_only,
+                    FormValues::from([("key_separator".to_string(), ":".to_string())]),
+                ),
+            ]
+            .into();
+            save_driver_settings(&writer, &overrides, &settings).expect("save driver settings");
+
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.driver_overrides, overrides);
+            assert_eq!(loaded.driver_settings, settings);
+        }
+
+        fn sample_driver_maps() -> (
+            HashMap<DriverKey, GlobalOverrides>,
+            HashMap<DriverKey, FormValues>,
+        ) {
+            let overrides = HashMap::from([(
+                DriverKey::from("postgres"),
+                GlobalOverrides {
+                    refresh_policy: Some(RefreshPolicySetting::Interval),
+                    refresh_interval_secs: Some(45),
+                    confirm_dangerous: Some(false),
+                    requires_where: Some(true),
+                    requires_preview: None,
+                },
+            )]);
+            let settings = HashMap::from([
+                (
+                    DriverKey::from("postgres"),
+                    FormValues::from([("statement_timeout".to_string(), "15s".to_string())]),
+                ),
+                (
+                    DriverKey::from("redis"),
+                    FormValues::from([("key_separator".to_string(), ":".to_string())]),
+                ),
+            ]);
+
+            (overrides, settings)
+        }
+
+        #[test]
+        fn the_path_taking_driver_save_stores_what_the_runtime_taking_one_stores() {
+            let (overrides, settings) = sample_driver_maps();
+            let by_runtime = StorageRuntime::in_memory().expect("runtime");
+            let by_path = StorageRuntime::in_memory().expect("runtime");
+
+            save_driver_settings(&by_runtime, &overrides, &settings).expect("save by runtime");
+            save_driver_settings_at(by_path.dbflux_db_path(), &overrides, &settings)
+                .expect("save by path");
+
+            let from_runtime = load_config(&fresh_reader(&by_runtime)).expect("load");
+            let from_path = load_config(&fresh_reader(&by_path)).expect("load");
+            assert_eq!(from_path.driver_overrides, overrides);
+            assert_eq!(from_path.driver_settings, settings);
+            assert_eq!(from_path.driver_overrides, from_runtime.driver_overrides);
+            assert_eq!(from_path.driver_settings, from_runtime.driver_settings);
+        }
+
+        #[test]
+        fn the_path_taking_driver_save_removes_what_the_new_maps_drop() {
+            let (overrides, settings) = sample_driver_maps();
+            let runtime = StorageRuntime::in_memory().expect("runtime");
+            save_driver_settings_at(runtime.dbflux_db_path(), &overrides, &settings)
+                .expect("first save");
+
+            let kept = HashMap::from([(
+                DriverKey::from("redis"),
+                FormValues::from([("key_separator".to_string(), "/".to_string())]),
+            )]);
+            save_driver_settings_at(runtime.dbflux_db_path(), &HashMap::new(), &kept)
+                .expect("second save");
+
+            let loaded = load_config(&fresh_reader(&runtime)).expect("load");
+            assert!(loaded.driver_overrides.is_empty());
+            assert_eq!(loaded.driver_settings, kept);
+        }
+
+        /// The state that commit 762abb306 fixed: a driver with setting values
+        /// and no overrides still needs its overrides row.
+        #[test]
+        fn a_driver_with_values_and_no_overrides_saves_by_path() {
+            let runtime = StorageRuntime::in_memory().expect("runtime");
+            let settings = HashMap::from([(
+                DriverKey::from("redis"),
+                FormValues::from([("key_separator".to_string(), ":".to_string())]),
+            )]);
+
+            save_driver_settings_at(runtime.dbflux_db_path(), &HashMap::new(), &settings)
+                .expect("save values only");
+
+            let loaded = load_config(&fresh_reader(&runtime)).expect("load");
+            assert!(loaded.driver_overrides.is_empty());
+            assert_eq!(loaded.driver_settings, settings);
+        }
+
+        /// A failure part-way stores nothing. The refused delete of a dropped
+        /// driver is the last statement of the save, so everything before it
+        /// has already been written when it fails.
+        #[test]
+        fn a_failed_driver_save_stores_nothing() {
+            let (overrides, settings) = sample_driver_maps();
+            let runtime = StorageRuntime::in_memory().expect("runtime");
+            let old_overrides = HashMap::from([(
+                DriverKey::from("mysql"),
+                GlobalOverrides {
+                    requires_where: Some(true),
+                    ..GlobalOverrides::default()
+                },
+            )]);
+            save_driver_settings_at(runtime.dbflux_db_path(), &old_overrides, &HashMap::new())
+                .expect("seed");
+
+            dbflux_storage::test_support::execute_batch(
+                &runtime,
+                "CREATE TRIGGER refuse_mysql_delete BEFORE DELETE ON cfg_driver_overrides \
+                 WHEN OLD.driver_key = 'mysql' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install trigger");
+
+            let result = save_driver_settings_at(runtime.dbflux_db_path(), &overrides, &settings);
+            assert!(result.is_err(), "the delete of the mysql row is refused");
+
+            let loaded = load_config(&fresh_reader(&runtime)).expect("load");
+            assert_eq!(loaded.driver_overrides, old_overrides);
+            assert!(loaded.driver_settings.is_empty());
+        }
+
+        fn full_profile(
+            hook_definition_id: &str,
+            access_kind: AccessKind,
+            proxy_profile_id: Option<Uuid>,
+            auth_profile_id: Uuid,
+        ) -> ConnectionProfile {
+            let mut config = DbConfig::default_postgres();
+            if let DbConfig::Postgres {
+                host,
+                port,
+                user,
+                database,
+                ssl_mode,
+                ..
+            } = &mut config
+            {
+                *host = "db.internal.example".to_string();
+                *port = 6543;
+                *user = "analyst".to_string();
+                *database = "warehouse".to_string();
+                *ssl_mode = Some("verify-full".to_string());
+            }
+
+            let mut profile = ConnectionProfile::new("full profile", config);
+            profile.save_password = false;
+            profile.settings_overrides = Some(GlobalOverrides {
+                refresh_policy: Some(RefreshPolicySetting::Interval),
+                refresh_interval_secs: Some(30),
+                confirm_dangerous: Some(false),
+                requires_where: Some(true),
+                requires_preview: Some(true),
+            });
+            profile.connection_settings = Some(FormValues::from([(
+                "statement_timeout".to_string(),
+                "15s".to_string(),
+            )]));
+            profile.hooks = Some(ConnectionHooks {
+                post_connect: vec![command_hook("echo connected")],
+                ..ConnectionHooks::default()
+            });
+            profile.hook_bindings = Some(ConnectionHookBindings {
+                pre_disconnect: vec![hook_definition_id.to_string()],
+                ..ConnectionHookBindings::default()
+            });
+            profile.proxy_profile_id = proxy_profile_id;
+            profile.auth_profile_id = Some(auth_profile_id);
+            profile.value_refs = HashMap::from([
+                (
+                    "password".to_string(),
+                    ValueRef::secret("vault", "db/pw", Some("value".to_string())),
+                ),
+                ("host".to_string(), ValueRef::env("DB_HOST")),
+                ("user".to_string(), ValueRef::literal("analyst")),
+                (
+                    "database".to_string(),
+                    ValueRef::dotenv("/etc/db.env", "DB_NAME"),
+                ),
+                (
+                    "ssl_root_cert_path".to_string(),
+                    ValueRef::file("/etc/ca.json", Some("ca".to_string())),
+                ),
+                (
+                    "port".to_string(),
+                    ValueRef::Parameter {
+                        provider: "ssm".to_string(),
+                        name: "/db/port".to_string(),
+                        json_key: Some("port".to_string()),
+                    },
+                ),
+                (
+                    "ssl_client_cert_path".to_string(),
+                    ValueRef::Auth {
+                        field: "certificate".to_string(),
+                    },
+                ),
+            ]);
+            profile.access_kind = Some(access_kind);
+            profile.mcp_governance = Some(ConnectionMcpGovernance {
+                enabled: true,
+                policy_bindings: vec![
+                    ConnectionMcpPolicyBinding {
+                        actor_id: "claude-desktop".to_string(),
+                        role_ids: vec!["analyst".to_string(), "operator".to_string()],
+                        policy_ids: vec!["read-and-ask".to_string()],
+                    },
+                    ConnectionMcpPolicyBinding {
+                        actor_id: "ci-bot".to_string(),
+                        role_ids: vec![],
+                        policy_ids: vec!["deny-all".to_string(), "read-only".to_string()],
+                    },
+                ],
+            });
+            profile.read_only_flag = true;
+            profile.environment = Some(ConnectionEnvironment::Production);
+            profile.navigator_view = NavigatorView::Compact;
+            profile.show_all_databases = false;
+            profile
+        }
+
+        fn saved_hook_definition_id(runtime: &StorageRuntime) -> String {
+            let saved = save_hook_definitions(
+                runtime,
+                &[HookDefinitionSave {
+                    id: None,
+                    name: "notify".to_string(),
+                    hook: command_hook("echo notify"),
+                }],
+                &[],
+            )
+            .expect("save hook definition");
+            saved["notify"].id.clone().expect("generated definition id")
+        }
+
+        fn saved_auth_profile(runtime: &StorageRuntime) -> AuthProfile {
+            let auth_profile = AuthProfile {
+                id: Uuid::new_v4(),
+                name: "corp sso".to_string(),
+                provider_id: "aws-sso".to_string(),
+                fields: HashMap::from([("region".to_string(), "eu-west-1".to_string())]),
+                secret_fields: HashMap::new(),
+                enabled: false,
+                read_only: false,
+                dangling_origin: None,
+            };
+            save_auth_profiles(runtime, std::slice::from_ref(&auth_profile))
+                .expect("save auth profile");
+            auth_profile
+        }
+
+        fn auth_profile(name: &str, secret_keys: &[&str]) -> AuthProfile {
+            AuthProfile {
+                id: Uuid::new_v4(),
+                name: name.to_string(),
+                provider_id: "custom".to_string(),
+                fields: HashMap::from([("region".to_string(), "eu-west-1".to_string())]),
+                secret_fields: secret_keys
+                    .iter()
+                    .map(|key| {
+                        (
+                            key.to_string(),
+                            dbflux_core::secrecy::SecretString::from("fake-value"),
+                        )
+                    })
+                    .collect(),
+                enabled: true,
+                read_only: false,
+                dangling_origin: None,
+            }
+        }
+
+        fn stored_auth_ids(runtime: &StorageRuntime) -> Vec<Uuid> {
+            let mut ids: Vec<Uuid> = load_config(&fresh_reader(runtime))
+                .expect("load configuration")
+                .auth_profiles
+                .iter()
+                .map(|candidate| candidate.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        #[test]
+        fn the_path_taking_auth_profile_save_stores_what_the_runtime_taking_one_stores() {
+            let by_runtime = StorageRuntime::in_memory().expect("runtime");
+            let by_path = StorageRuntime::in_memory().expect("runtime");
+            let profile = auth_profile("corp", &["token"]);
+            let row = AuthProfileRow::from(&profile);
+
+            save_auth_profile(&by_runtime, &row).expect("save by runtime");
+            save_auth_profile_at(by_path.dbflux_db_path(), &row).expect("save by path");
+
+            let from_runtime = load_config(&fresh_reader(&by_runtime)).expect("load");
+            let from_path = load_config(&fresh_reader(&by_path)).expect("load");
+            assert_eq!(from_path.auth_profiles.len(), 1);
+            assert_eq!(from_path.auth_profiles[0].id, profile.id);
+            assert_eq!(from_path.auth_profiles[0].name, "corp");
+            assert_eq!(from_path.auth_profiles[0].fields, profile.fields);
+            assert_eq!(
+                from_path.auth_profiles[0].fields,
+                from_runtime.auth_profiles[0].fields
+            );
+        }
+
+        /// A secret field is stored as the keyring reference only.
+        #[test]
+        fn an_auth_profile_secret_field_is_stored_as_its_reference() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let profile = auth_profile("corp", &["token"]);
+
+            save_auth_profile_at(writer.dbflux_db_path(), &AuthProfileRow::from(&profile))
+                .expect("save");
+
+            let rows = writer
+                .auth_profiles()
+                .fields_repo()
+                .get_for_profile(&profile.id.to_string())
+                .expect("field rows");
+            let token = rows
+                .iter()
+                .find(|row| row.field_key == "token")
+                .expect("secret marker row");
+            assert_eq!(token.value_kind, "secret");
+            assert!(token.value_text.is_none());
+            assert_eq!(
+                token.value_secret_ref.as_deref(),
+                Some(dbflux_core::auth_field_secret_ref(&profile.id, "token").as_str())
+            );
+        }
+
+        /// Saving one profile writes that record only: the others stay, and a
+        /// stored row missing from the request is not deleted.
+        #[test]
+        fn saving_one_auth_profile_leaves_the_others_untouched() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let first = auth_profile("first", &[]);
+            let second = auth_profile("second", &[]);
+            save_auth_profiles(&writer, &[first.clone(), second.clone()]).expect("seed");
+
+            let mut renamed = first.clone();
+            renamed.name = "renamed".to_string();
+            save_auth_profile_at(writer.dbflux_db_path(), &AuthProfileRow::from(&renamed))
+                .expect("save one");
+
+            let loaded = load_config(&fresh_reader(&writer))
+                .expect("load")
+                .auth_profiles;
+            let names: std::collections::BTreeSet<String> = loaded
+                .iter()
+                .map(|candidate| candidate.name.clone())
+                .collect();
+            assert_eq!(
+                names,
+                std::collections::BTreeSet::from(["renamed".to_string(), "second".to_string()])
+            );
+        }
+
+        #[test]
+        fn deleting_an_auth_profile_removes_its_row_and_fields_only() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let doomed = auth_profile("doomed", &["token"]);
+            let kept = auth_profile("kept", &[]);
+            save_auth_profiles(&writer, &[doomed.clone(), kept.clone()]).expect("seed");
+
+            delete_auth_profile_at(writer.dbflux_db_path(), doomed.id).expect("delete by path");
+
+            assert_eq!(stored_auth_ids(&writer), vec![kept.id]);
+            assert!(
+                writer
+                    .auth_profiles()
+                    .fields_repo()
+                    .get_for_profile(&doomed.id.to_string())
+                    .expect("field rows")
+                    .is_empty()
+            );
+
+            delete_auth_profile(&writer, kept.id).expect("delete by runtime");
+            assert!(stored_auth_ids(&writer).is_empty());
+        }
+
+        /// Connection profiles reference auth profiles by id with no foreign
+        /// key (migration 011), so a connection profile saves whether or not
+        /// the auth profile row is stored yet, in either order.
+        #[test]
+        fn a_connection_profile_saves_with_an_auth_profile_row_that_is_not_stored() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let auth_id = Uuid::new_v4();
+            let mut profile = ConnectionProfile::new("pg", DbConfig::default_postgres());
+            profile.auth_profile_id = Some(auth_id);
+
+            save_profiles(&writer, std::slice::from_ref(&profile))
+                .expect("save the profile before its auth profile");
+            save_auth_profile_at(
+                writer.dbflux_db_path(),
+                &AuthProfileRow::from(&AuthProfile {
+                    id: auth_id,
+                    ..auth_profile("late", &[])
+                }),
+            )
+            .expect("save the auth profile afterwards");
+            delete_auth_profile_at(writer.dbflux_db_path(), auth_id).expect("delete it again");
+
+            let loaded = load_config(&fresh_reader(&writer)).expect("load");
+            assert_eq!(loaded.profiles.len(), 1);
+            assert_eq!(loaded.profiles[0].auth_profile_id, Some(auth_id));
+        }
+
+        /// The whole-collection save keeps deleting the rows missing from the
+        /// given set and keeps skipping rows with an invalid id.
+        #[test]
+        fn the_whole_collection_save_still_deletes_the_missing_rows() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let kept = auth_profile("kept", &[]);
+            let dropped = auth_profile("dropped", &[]);
+            save_auth_profiles(&writer, &[kept.clone(), dropped]).expect("seed");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
+                 VALUES ('not-a-uuid', 'invalid', 'custom', 1)",
+            )
+            .expect("insert a row with an invalid id");
+
+            save_auth_profiles(&writer, std::slice::from_ref(&kept)).expect("save");
+
+            assert_eq!(stored_auth_ids(&writer), vec![kept.id]);
+            let invalid = dbflux_storage::test_support::query_column(
+                &writer,
+                "SELECT id FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
+                &[],
+            )
+            .expect("read the invalid row");
+            assert_eq!(invalid.len(), 1, "a row with an invalid id is left alone");
+        }
+
+        #[test]
+        fn https_proxy_ca_path_round_trips_and_clears() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let mut with_ca = proxy(ProxyKind::Https, ProxyAuth::None, None, true);
+            with_ca.ca_certificate_path = Some("~/certs/corp-ca.crt".to_string());
+
+            save_proxy_profile(&writer, &with_ca).expect("save");
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.proxy_profiles, vec![with_ca.clone()]);
+
+            with_ca.ca_certificate_path = None;
+            save_proxy_profile(&writer, &with_ca).expect("save without the CA");
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.proxy_profiles, vec![with_ca]);
+        }
+
+        #[test]
+        fn connection_profile_through_a_proxy_round_trips_with_the_proxy_profile_id() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let proxy_profile = proxy(ProxyKind::Socks5, ProxyAuth::None, None, true);
+            save_proxy_profiles(&writer, std::slice::from_ref(&proxy_profile)).expect("save proxy");
+            let auth_profile = saved_auth_profile(&writer);
+            let definition_id = saved_hook_definition_id(&writer);
+
+            let profile = full_profile(
+                &definition_id,
+                AccessKind::Proxy {
+                    proxy_profile_id: proxy_profile.id,
+                },
+                Some(proxy_profile.id),
+                auth_profile.id,
+            );
+            save_profiles(&writer, std::slice::from_ref(&profile)).expect("save profile");
+
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.profiles, vec![profile]);
+            assert_eq!(loaded.proxy_profiles, vec![proxy_profile]);
+            assert_eq!(loaded.auth_profiles.len(), 1);
+            assert_eq!(loaded.auth_profiles[0].id, auth_profile.id);
+        }
+
+        #[test]
+        fn connection_profile_through_an_ssh_tunnel_round_trips_with_both_references() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let ssh_tunnel = tunnel(
+                SshAuthMethod::PrivateKey {
+                    key_path: Some("/keys/bastion".into()),
+                },
+                Some("prod-bastion"),
+                "bastion",
+            );
+            save_ssh_tunnels(&writer, std::slice::from_ref(&ssh_tunnel)).expect("save tunnel");
+            let auth_profile = saved_auth_profile(&writer);
+            let definition_id = saved_hook_definition_id(&writer);
+
+            let profile = full_profile(
+                &definition_id,
+                AccessKind::Ssh {
+                    ssh_tunnel_profile_id: ssh_tunnel.id,
+                },
+                None,
+                auth_profile.id,
+            );
+            save_profiles(&writer, std::slice::from_ref(&profile)).expect("save profile");
+
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.profiles, vec![profile]);
+            assert_eq!(loaded.ssh_tunnels, vec![ssh_tunnel]);
+            assert_eq!(loaded.auth_profiles.len(), 1);
+            assert_eq!(loaded.auth_profiles[0].id, auth_profile.id);
+        }
+
+        mod single_profile_writes {
+            use super::{fresh_reader, full_profile, saved_auth_profile, saved_hook_definition_id};
+            use crate::config_loader::{
+                delete_profile, delete_profile_at, load_config, save_profile, save_profile_at,
+                save_profiles,
+            };
+            use dbflux_core::{AccessKind, ConnectionProfile, DbConfig};
+            use dbflux_storage::bootstrap::StorageRuntime;
+            use dbflux_storage::test_support;
+            use uuid::Uuid;
+
+            /// The auth profile and hook definition the rich profiles refer
+            /// to, stored once per database.
+            struct SharedRows {
+                auth_id: Uuid,
+                definition_id: String,
+            }
+
+            fn shared_rows(writer: &StorageRuntime) -> SharedRows {
+                SharedRows {
+                    auth_id: saved_auth_profile(writer).id,
+                    definition_id: saved_hook_definition_id(writer),
+                }
+            }
+
+            fn rich_profile(shared: &SharedRows, name: &str) -> ConnectionProfile {
+                let mut profile = full_profile(
+                    &shared.definition_id,
+                    AccessKind::Direct,
+                    None,
+                    shared.auth_id,
+                );
+                profile.name = name.to_string();
+                profile.id = Uuid::new_v4();
+                profile
+            }
+
+            fn count(writer: &StorageRuntime, table: &str, profile_id: Uuid) -> i64 {
+                test_support::query_i64(
+                    writer,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE profile_id = ?1"),
+                    &[profile_id.to_string().into()],
+                )
+                .expect("count child rows")
+            }
+
+            #[test]
+            fn one_profile_is_stored_with_all_its_child_rows() {
+                let writer = StorageRuntime::in_memory().expect("runtime");
+                let shared = shared_rows(&writer);
+                let profile = rich_profile(&shared, "rich");
+
+                save_profile(&writer, &profile).expect("save one profile");
+
+                let loaded = load_config(&fresh_reader(&writer)).expect("load");
+                assert_eq!(loaded.profiles, vec![profile]);
+            }
+
+            #[test]
+            fn saving_by_path_stores_the_same_profile() {
+                let writer = StorageRuntime::in_memory().expect("runtime");
+                let shared = shared_rows(&writer);
+                let profile = rich_profile(&shared, "by path");
+
+                save_profile_at(writer.dbflux_db_path(), &profile).expect("save by path");
+
+                let loaded = load_config(&fresh_reader(&writer)).expect("load");
+                assert_eq!(loaded.profiles, vec![profile]);
+            }
+
+            #[test]
+            fn saving_one_profile_leaves_the_others_as_stored() {
+                let writer = StorageRuntime::in_memory().expect("runtime");
+                let shared = shared_rows(&writer);
+                let first = rich_profile(&shared, "first");
+                let second = rich_profile(&shared, "second");
+                save_profiles(&writer, &[first.clone(), second.clone()]).expect("seed");
+
+                // A row the save of `first` must not touch.
+                test_support::execute_batch(
+                    &writer,
+                    &format!(
+                        "UPDATE cfg_connection_profiles SET name = 'edited elsewhere' WHERE id = '{}'",
+                        second.id
+                    ),
+                )
+                .expect("edit the second row directly");
+
+                let mut renamed = first.clone();
+                renamed.name = "first, renamed".to_string();
+                save_profile(&writer, &renamed).expect("save the first");
+
+                let loaded = load_config(&fresh_reader(&writer)).expect("load");
+                let names: Vec<_> = loaded.profiles.iter().map(|p| p.name.as_str()).collect();
+                assert!(names.contains(&"first, renamed"), "{names:?}");
+                assert!(names.contains(&"edited elsewhere"), "{names:?}");
+            }
+
+            /// A profile is stored whole or not at all: a failing child table
+            /// leaves the previous version of the profile as it was.
+            #[test]
+            fn a_failure_in_a_child_table_stores_nothing_of_the_profile() {
+                let writer = StorageRuntime::in_memory().expect("runtime");
+                let shared = shared_rows(&writer);
+                let stored = rich_profile(&shared, "stored");
+                save_profile(&writer, &stored).expect("seed");
+
+                test_support::execute_batch(
+                    &writer,
+                    "CREATE TRIGGER refuse_binding BEFORE INSERT ON \
+                     cfg_connection_profile_governance_bindings \
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+                .expect("install trigger");
+
+                let mut edited = stored.clone();
+                edited.name = "edited".to_string();
+                edited.hooks = None;
+                edited.connection_settings = None;
+                let result = save_profile(&writer, &edited);
+                assert!(result.is_err(), "the governance binding insert is refused");
+
+                let loaded = load_config(&fresh_reader(&writer)).expect("load");
+                assert_eq!(loaded.profiles.len(), 1);
+                assert_eq!(loaded.profiles[0].name, "stored");
+                assert!(
+                    loaded.profiles[0].hooks.is_some()
+                        && loaded.profiles[0].connection_settings.is_some(),
+                    "rows deleted before the failing statement come back with the rollback"
+                );
+            }
+
+            #[test]
+            fn a_new_profile_whose_child_write_fails_is_not_stored_at_all() {
+                let writer = StorageRuntime::in_memory().expect("runtime");
+                let shared = shared_rows(&writer);
+                test_support::execute_batch(
+                    &writer,
+                    "CREATE TRIGGER refuse_binding BEFORE INSERT ON \
+                     cfg_connection_profile_governance_bindings \
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+                .expect("install trigger");
+                let profile = rich_profile(&shared, "never stored");
+
+                assert!(save_profile(&writer, &profile).is_err());
+
+                let rows = test_support::query_i64(
+                    &writer,
+                    "SELECT COUNT(*) FROM cfg_connection_profiles",
+                    &[],
+                )
+                .expect("count rows");
+                assert_eq!(rows, 0, "not even the profile row is left behind");
+            }
+
+            #[test]
+            fn deleting_one_profile_removes_its_row_and_children_only() {
+                let writer = StorageRuntime::in_memory().expect("runtime");
+                let shared = shared_rows(&writer);
+                let doomed = rich_profile(&shared, "doomed");
+                let kept = rich_profile(&shared, "kept");
+                save_profiles(&writer, &[doomed.clone(), kept.clone()]).expect("seed");
+                assert!(count(&writer, "cfg_connection_profile_hooks", doomed.id) > 0);
+
+                delete_profile(&writer, doomed.id).expect("delete by runtime");
+
+                let loaded = load_config(&fresh_reader(&writer)).expect("load");
+                assert_eq!(loaded.profiles, vec![kept.clone()]);
+                assert_eq!(count(&writer, "cfg_connection_profile_hooks", doomed.id), 0);
+                assert_eq!(
+                    count(&writer, "cfg_connection_profile_settings", doomed.id),
+                    0
+                );
+
+                delete_profile_at(writer.dbflux_db_path(), kept.id).expect("delete by path");
+                let loaded = load_config(&fresh_reader(&writer)).expect("load");
+                assert!(loaded.profiles.is_empty());
+            }
+
+            #[test]
+            fn deleting_a_profile_that_is_not_stored_succeeds() {
+                let writer = StorageRuntime::in_memory().expect("runtime");
+
+                delete_profile(&writer, Uuid::new_v4()).expect("nothing to delete");
+            }
+
+            /// The whole-list save keeps its contract: each profile in turn,
+            /// each atomic, stopping at the first failure.
+            #[test]
+            fn the_list_save_stops_at_the_first_failure_and_keeps_the_ones_before_it() {
+                let writer = StorageRuntime::in_memory().expect("runtime");
+                let shared = shared_rows(&writer);
+                let before = ConnectionProfile::new("before", DbConfig::default_postgres());
+                let failing = rich_profile(&shared, "failing");
+                let after = ConnectionProfile::new("after", DbConfig::default_postgres());
+                test_support::execute_batch(
+                    &writer,
+                    "CREATE TRIGGER refuse_binding BEFORE INSERT ON \
+                     cfg_connection_profile_governance_bindings \
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+                .expect("install trigger");
+
+                let result = save_profiles(&writer, &[before.clone(), failing, after]);
+                assert!(result.is_err());
+
+                let loaded = load_config(&fresh_reader(&writer)).expect("load");
+                let names: Vec<_> = loaded.profiles.iter().map(|p| p.name.as_str()).collect();
+                assert_eq!(names, ["before"]);
+            }
+        }
     }
 }

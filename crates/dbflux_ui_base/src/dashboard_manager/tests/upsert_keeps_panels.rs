@@ -2,7 +2,11 @@
 //! a fresh manager, as the next start reads them, because the cache keeps drawing panels
 //! that are gone from storage.
 
-use super::*;
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use super::manager::{insert_profile, make_manager_with_rt, manager_over};
+use crate::dashboard_manager::*;
+use dbflux_storage::bootstrap::StorageRuntime;
 
 const LAYOUT: &[(u32, u32, u32, u32)] = &[(0, 0, 6, 4), (0, 6, 6, 4), (4, 0, 12, 2)];
 
@@ -37,16 +41,8 @@ fn dashboard_with_panels() -> (DashboardManager, StorageRuntime, Uuid) {
     (manager, runtime, dashboard_id)
 }
 
-fn fresh_manager(runtime: &StorageRuntime) -> DashboardManager {
-    let conn = runtime.viz_connection().expect("viz connection");
-    DashboardManager::new(
-        Arc::new(DashboardsRepository::new(Arc::clone(&conn))),
-        Arc::new(DashboardPanelsRepository::new(conn)),
-    )
-}
-
 fn stored_layout(runtime: &StorageRuntime, dashboard_id: Uuid) -> Vec<(u32, u32, u32, u32)> {
-    fresh_manager(runtime)
+    manager_over(runtime)
         .panels_for_dashboard(dashboard_id)
         .iter()
         .map(|panel| {
@@ -70,7 +66,7 @@ fn renaming_keeps_the_panels() {
 
     assert_eq!(stored_layout(&runtime, dashboard_id), LAYOUT);
     assert_eq!(
-        fresh_manager(&runtime)
+        manager_over(&runtime)
             .dashboard_by_id(dashboard_id)
             .unwrap()
             .name,
@@ -88,7 +84,7 @@ fn setting_the_shared_time_range_keeps_the_panels() {
 
     assert_eq!(stored_layout(&runtime, dashboard_id), LAYOUT);
     assert_eq!(
-        fresh_manager(&runtime)
+        manager_over(&runtime)
             .dashboard_by_id(dashboard_id)
             .unwrap()
             .shared_time_range_preset,
@@ -107,7 +103,7 @@ fn setting_the_shared_refresh_policy_keeps_the_panels() {
 
     assert_eq!(stored_layout(&runtime, dashboard_id), LAYOUT);
     assert_eq!(
-        fresh_manager(&runtime)
+        manager_over(&runtime)
             .dashboard_by_id(dashboard_id)
             .unwrap()
             .shared_refresh_policy,
@@ -125,7 +121,7 @@ fn upserting_an_existing_dashboard_keeps_the_panels() {
 
     assert_eq!(stored_layout(&runtime, dashboard_id), LAYOUT);
     assert_eq!(
-        fresh_manager(&runtime)
+        manager_over(&runtime)
             .dashboard_by_id(dashboard_id)
             .unwrap()
             .description

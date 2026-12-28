@@ -47,6 +47,7 @@ use dbflux_core::{
 };
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::object_tree::{ObjectTreeEvent, ObjectTreeOutcome, ObjectTreeRequestKey};
+use dbflux_ui_base::saved_chart_manager::writes as saved_chart_writes;
 use dbflux_ui_base::toast::{PendingToast, Toast};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
@@ -487,6 +488,11 @@ pub struct ChartDocument {
 
     // Save flow
     saved_chart_id: Option<Uuid>,
+    /// The id of a first save still waiting for its write. A second save made
+    /// before that write lands reuses it, so it replaces the chart instead of
+    /// creating another one. `saved_chart_id` is only set once the write
+    /// succeeds, because it also marks the document as saved.
+    pending_saved_chart_id: Option<Uuid>,
     name_prompt: Option<NamePromptState>,
     pending_toast: Option<PendingToast>,
 
@@ -527,6 +533,10 @@ impl ChartDocument {
     ///
     /// `pending_run_on_first_render` is set to `true` when the query is non-empty,
     /// causing the document to auto-execute on its first render cycle.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         profile_id: Option<Uuid>,
         query: String,
@@ -673,6 +683,7 @@ impl ChartDocument {
             initial_instance_metric_id: None,
             initial_time_range_index: 3,
             saved_chart_id: None,
+            pending_saved_chart_id: None,
             name_prompt: None,
             pending_toast: None,
             focus_handle: cx.focus_handle(),
@@ -806,6 +817,10 @@ impl ChartDocument {
     /// `pending_run_on_first_render` is always `true`: the document auto-executes
     /// on first render, which seeds the initial time window from `TimeRangePanel`
     /// and fires the first data request.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new_with_source(
         profile_id: Option<Uuid>,
         title: String,
@@ -935,6 +950,7 @@ impl ChartDocument {
             initial_instance_metric_id: None,
             initial_time_range_index: 3,
             saved_chart_id: None,
+            pending_saved_chart_id: None,
             name_prompt: None,
             pending_toast: None,
             result_panel: None,
@@ -1702,6 +1718,10 @@ impl ChartDocument {
 
     /// Starts a run, whose end reports `ExecutionFinished`, and frees its slot if it
     /// `holds_slot`. False when none started.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn start_run(&mut self, holds_slot: bool, cx: &mut Context<Self>) -> bool {
         // Build the execution request through the data source seam.
         // EmptyQuery → silent early return (preserves the old inline empty-query guard).
@@ -2661,7 +2681,12 @@ impl ChartDocument {
         let of_what_runs_now = pending.ran == self.run_target();
 
         match pending.result {
-            Ok(result) => {
+            Ok(mut result) => {
+                // The samples go to a chart, which has no footer to say what
+                // the machine reported about the read.
+                crate::result_warnings::handoff_unviewed_result(&mut result, |warning| {
+                    warning.report(cx)
+                });
                 self.exec_state = ExecState::Idle;
                 self.state = DocumentState::Clean;
 
@@ -3023,7 +3048,11 @@ impl ChartDocument {
 
     /// Saves what the chart shows now under `name`, where it runs included.
     pub(crate) fn save_as(&mut self, name: String, cx: &mut Context<Self>) {
-        let id = self.saved_chart_id.unwrap_or_else(Uuid::new_v4);
+        let id = self
+            .saved_chart_id
+            .or(self.pending_saved_chart_id)
+            .unwrap_or_else(Uuid::new_v4);
+        self.pending_saved_chart_id = Some(id);
         let profile_id = self.profile_id.unwrap_or_else(Uuid::nil);
 
         // What the chart shows now: the user's picks and kind included, or a
@@ -3045,7 +3074,7 @@ impl ChartDocument {
             .app_state
             .read(cx)
             .saved_charts
-            .chart_by_id(id)
+            .latest_chart(id)
             .cloned();
 
         // Before its first result the shell has nothing to say about columns, and the
@@ -3060,6 +3089,7 @@ impl ChartDocument {
 
         let bindings = spec.binding.clone();
 
+        let stored_query = query.clone();
         let mut saved = SavedChart::new_query(name.clone(), profile_id, query, spec, bindings);
         // Preserve the ID so upsert overwrites the existing record.
         saved.id = id;
@@ -3074,24 +3104,29 @@ impl ChartDocument {
             saved.created_at = existing.created_at;
         }
 
-        if !self.write_saved_chart(saved, cx) {
-            return;
-        }
+        // Only once stored: a chart whose save failed stays on what it ran, not on
+        // what the user was told did not save. What was stored also runs, so that the
+        // chart on screen is the stored one.
+        self.write_saved_chart(
+            saved,
+            move |this, cx| {
+                // An edit typed while the write was on its way is not stored, so it
+                // stays an unsaved edit.
+                let applied = this.query_in_box(cx) == stored_query && this.apply_query_edits(cx);
+                if applied || columns_unknown {
+                    this.mark_pending_reexecute(cx);
+                }
+                this.columns_wanted_for = columns_unknown.then(|| this.run_target());
 
-        // Only now: a chart whose save failed stays on what it ran, not on what the
-        // user was told did not save. What was stored also runs, so that the chart on
-        // screen is the stored one.
-        if self.apply_query_edits(cx) || columns_unknown {
-            self.mark_pending_reexecute(cx);
-        }
-        self.columns_wanted_for = columns_unknown.then(|| self.run_target());
-
-        self.saved_chart_id = Some(id);
-        self.title = name;
-        self.pending_toast = Some(PendingToast {
-            message: dbflux_i18n::t!("document.chart.toast.chart_saved"),
-            is_error: false,
-        });
+                this.saved_chart_id = Some(id);
+                this.title = name;
+                this.pending_toast = Some(PendingToast {
+                    message: dbflux_i18n::t!("document.chart.toast.chart_saved"),
+                    is_error: false,
+                });
+            },
+            cx,
+        );
 
         cx.notify();
     }
@@ -3103,7 +3138,7 @@ impl ChartDocument {
             self.app_state
                 .read(cx)
                 .saved_charts
-                .chart_by_id(id)
+                .latest_chart(id)
                 .cloned()
         }) else {
             return;
@@ -3116,46 +3151,58 @@ impl ChartDocument {
         saved.bindings = spec.binding.clone();
         saved.chart_spec = spec;
 
-        self.write_saved_chart(saved, cx);
+        self.write_saved_chart(saved, |_, _| {}, cx);
     }
 
-    /// Every write of this chart's record from this document. Dashboard panels of it
-    /// follow from the event; this document already holds what it wrote.
-    fn write_saved_chart(&mut self, saved: SavedChart, cx: &mut Context<Self>) -> bool {
+    /// Every write of this chart's record from this document, off the foreground:
+    /// `on_stored` runs once the record is stored, and a failed write is reported.
+    /// Dashboard panels of the chart follow from the event; this document already
+    /// holds what it wrote.
+    fn write_saved_chart(
+        &mut self,
+        saved: SavedChart,
+        on_stored: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let settings = ChartSettings::stored_in(&saved);
         let id = saved.id;
         let name = saved.name.clone();
+        let document = cx.weak_entity();
+        let app_state = self.app_state.clone();
 
-        let persist_result = self.app_state.update(cx, |state, cx| {
-            let result = state.saved_charts.upsert(saved).inspect_err(|e| {
-                state.record_storage_failure(
-                    dbflux_core::observability::actions::CONFIG_UPDATE,
-                    "saved_chart",
-                    id.to_string(),
-                    format!("Failed to save chart '{name}'"),
-                    e.to_string(),
-                );
-            });
-            if result.is_ok() {
-                cx.emit(dbflux_ui_base::AppStateChanged);
-            }
-            result
-        });
-
-        match persist_result {
-            Ok(_) => {
-                self.stored_settings = settings;
-                true
-            }
-            Err(e) => {
-                self.pending_toast = Some(PendingToast {
-                    message: dbflux_i18n::t!("document.chart.toast.save_failed", error = e),
-                    is_error: true,
-                });
-                cx.notify();
-                false
-            }
-        }
+        saved_chart_writes::save_chart(
+            &self.app_state,
+            saved,
+            cx,
+            move |result, cx| match result {
+                Ok(()) => {
+                    document
+                        .update(cx, |this, cx| {
+                            this.stored_settings = settings;
+                            on_stored(this, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    app_state.update(cx, |_, cx| cx.emit(dbflux_ui_base::AppStateChanged));
+                }
+                Err(error) => {
+                    app_state.read(cx).record_storage_failure(
+                        dbflux_core::observability::actions::CONFIG_UPDATE,
+                        "saved_chart",
+                        id.to_string(),
+                        format!("Failed to save chart '{name}'"),
+                        error.to_string(),
+                    );
+                    report_error(
+                        UserFacingError::new(
+                            ErrorKind::Storage,
+                            dbflux_i18n::t!("document.chart.toast.save_failed", error = error),
+                        ),
+                        cx,
+                    );
+                }
+            },
+        );
     }
 
     /// Where the chart runs with the picker applied, which has not happened yet.
@@ -3330,11 +3377,12 @@ impl ChartDocument {
     /// Looks up the chart record by `saved_chart_id` (no-op if the document was
     /// never saved), mutates its `chart_spec` to reflect the latest in-memory
     /// shell state, and re-upserts it. Failures are routed through
-    /// `record_storage_failure` and surfaced as a toast via `pending_toast`.
+    /// `record_storage_failure` and reported through `report_error`.
     ///
-    /// Returns `true` on success, `false` if there was nothing to persist or
-    /// the upsert failed. After a successful persist the chart re-executes via
-    /// `mark_pending_reexecute` so the panel renders against the new bindings.
+    /// The write runs off the foreground. Returns `true` when a write was
+    /// requested, `false` if there was nothing to persist. After the write
+    /// succeeds the chart re-executes via `mark_pending_reexecute` so the panel
+    /// renders against the new bindings.
     pub fn persist_chart_spec_and_reexecute(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(chart_id) = self.saved_chart_id else {
             return false;
@@ -3346,7 +3394,7 @@ impl ChartDocument {
             .app_state
             .read(cx)
             .saved_charts
-            .chart_by_id(chart_id)
+            .latest_chart(chart_id)
             .cloned();
         let Some(mut saved) = existing else {
             return false;
@@ -3359,11 +3407,7 @@ impl ChartDocument {
         saved.chart_spec.binding = bindings.clone();
         saved.bindings = bindings;
 
-        if !self.write_saved_chart(saved, cx) {
-            return false;
-        }
-
-        self.mark_pending_reexecute(cx);
+        self.write_saved_chart(saved, |this, cx| this.mark_pending_reexecute(cx), cx);
         true
     }
 
@@ -5557,6 +5601,69 @@ mod tests {
         assert_eq!(finished.get(), 1, "completion is announced once");
     }
 
+    fn unaudited_samples(machine: &str) -> dbflux_core::QueryResult {
+        let mut result = dbflux_core::QueryResult::empty();
+        result.set_audit_gap(Some(dbflux_core::AuditGap {
+            machine: machine.to_string(),
+            detail: "not written".to_string(),
+        }));
+        result
+    }
+
+    #[gpui::test]
+    fn samples_a_machine_could_not_audit_tell_the_operator_because_no_footer_shows_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let doc = chart_with_running_query(cx);
+
+        let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            cx.update(|cx| {
+                let task_id = start_running_query(&doc, "chart", cx);
+                doc.update(cx, |doc, cx| {
+                    doc.apply_result(
+                        PendingResult {
+                            task_id,
+                            result: Ok(unaudited_samples("vps-agents")),
+                            ran: doc.run_target(),
+                            holds_slot: false,
+                        },
+                        cx,
+                    );
+                });
+            });
+        });
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].values().any(|value| value.contains("vps-agents")),
+            "{events:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn audited_samples_tell_the_operator_nothing(cx: &mut gpui::TestAppContext) {
+        let doc = chart_with_running_query(cx);
+
+        let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            cx.update(|cx| {
+                let task_id = start_running_query(&doc, "chart", cx);
+                doc.update(cx, |doc, cx| {
+                    doc.apply_result(
+                        PendingResult {
+                            task_id,
+                            result: Ok(dbflux_core::QueryResult::empty()),
+                            ran: doc.run_target(),
+                            holds_slot: false,
+                        },
+                        cx,
+                    );
+                });
+            });
+        });
+
+        assert!(events.is_empty(), "{events:?}");
+    }
+
     #[gpui::test]
     fn a_cancelled_chart_query_does_not_reset_a_newer_run(cx: &mut gpui::TestAppContext) {
         let doc = chart_with_running_query(cx);
@@ -5871,5 +5978,176 @@ mod tests {
         set_refresh_settings(&app_state, false, true, &mut window);
         window.update(|_, cx| document.update(cx, |doc, _| doc.state = DocumentState::Clean));
         assert!(tick_allowed(&document, &mut window));
+    }
+    // ---- saved-chart writes run off the foreground ----
+
+    /// A chart document whose name prompt is open with `name` typed in, over
+    /// an app state whose profile `profile_id` exists (the chart's foreign key).
+    fn document_with_prompt<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        name: &str,
+    ) -> (
+        gpui::Entity<AppStateEntity>,
+        Entity<ChartDocument>,
+        &'a mut gpui::VisualTestContext,
+        Uuid,
+    ) {
+        init_test_runtime(cx);
+        let profile_id = Uuid::new_v4();
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                let storage_runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
+                    .expect("isolated storage runtime");
+                dbflux_storage::test_support::insert_connection_profile(
+                    &storage_runtime,
+                    &profile_id.to_string(),
+                    "test-profile",
+                )
+                .expect("profile stored");
+                AppStateEntity::new_with_storage_runtime(storage_runtime)
+                    .expect("test storage setup")
+            })
+        });
+        cx.update(|cx| {
+            cx.set_global(dbflux_ui_base::app_state_entity::AppStateGlobal {
+                entity: app_state.clone(),
+            });
+        });
+
+        let document_holder: std::rc::Rc<std::cell::RefCell<Option<Entity<ChartDocument>>>> =
+            Default::default();
+        let (_, window) = cx.add_window_view({
+            let app_state = app_state.clone();
+            let document_holder = document_holder.clone();
+            move |window, cx| {
+                let document = cx.new(|cx| {
+                    ChartDocument::new(Some(profile_id), String::new(), app_state, window, cx)
+                });
+                document_holder.replace(Some(document.clone()));
+
+                let harness = cx.new(|_cx| ChartDocHarness {
+                    doc: Some(document),
+                });
+                gpui_component::Root::new(harness, window, cx)
+            }
+        });
+        let document = document_holder.borrow().clone().expect("document created");
+
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.open_name_prompt(window, cx);
+                let input = document.name_prompt.as_ref().expect("prompt").input.clone();
+                input.update(cx, |input, cx| input.set_value(name, window, cx));
+            });
+        });
+
+        (app_state, document, window, profile_id)
+    }
+
+    fn stored_chart_names(
+        app_state: &Entity<AppStateEntity>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Vec<String> {
+        let repo = cx.update(|_, cx| app_state.read(cx).saved_charts.repo());
+        let manager = dbflux_ui_base::SavedChartManager::new(repo);
+
+        manager
+            .all_charts()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn confirming_a_save_writes_the_chart_off_the_foreground(cx: &mut gpui::TestAppContext) {
+        let (app_state, document, window, _) = document_with_prompt(cx, " latency ");
+
+        window.update(|_, cx| document.update(cx, |document, cx| document.confirm_save(cx)));
+
+        assert!(stored_chart_names(&app_state, window).is_empty());
+        assert_eq!(
+            window.update(|_, cx| document.read(cx).saved_chart_id),
+            None,
+            "the document is named once the write landed"
+        );
+
+        window.run_until_parked();
+
+        assert_eq!(stored_chart_names(&app_state, window), ["latency"]);
+        let chart_id = window.update(|_, cx| document.read(cx).saved_chart_id);
+        assert_eq!(
+            window.update(|_, cx| app_state
+                .read(cx)
+                .saved_charts
+                .all_charts()
+                .iter()
+                .map(|c| Some(c.id))
+                .collect::<Vec<_>>()),
+            [chart_id],
+            "the cache holds the chart the document points at"
+        );
+        assert_eq!(
+            window.update(|_, cx| document.read(cx).title.clone()),
+            "latency"
+        );
+        assert_eq!(
+            window.update(|_, cx| app_state.read(cx).unread_error_count),
+            0
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_save_is_reported_and_leaves_the_document_unsaved(cx: &mut gpui::TestAppContext) {
+        let (app_state, document, window, _) = document_with_prompt(cx, "latency");
+        window.update(|_, cx| {
+            dbflux_storage::test_support::execute_batch(
+                app_state.read(cx).storage_runtime(),
+                "ALTER TABLE viz_saved_charts RENAME TO viz_saved_charts_gone",
+            )
+            .expect("break the table");
+        });
+
+        window.update(|_, cx| document.update(cx, |document, cx| document.confirm_save(cx)));
+        window.run_until_parked();
+
+        assert_eq!(
+            window.update(|_, cx| app_state.read(cx).unread_error_count),
+            1,
+            "the failure reaches the user through the error seam"
+        );
+        assert_eq!(
+            window.update(|_, cx| document.read(cx).saved_chart_id),
+            None
+        );
+        assert!(window.update(|_, cx| app_state.read(cx).saved_charts.all_charts().is_empty()));
+    }
+
+    #[gpui::test]
+    fn confirming_twice_before_the_first_write_lands_keeps_one_chart(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app_state, document, window, _) = document_with_prompt(cx, "latency");
+
+        window.update(|_, cx| document.update(cx, |document, cx| document.confirm_save(cx)));
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.open_name_prompt(window, cx);
+                let input = document
+                    .name_prompt
+                    .as_ref()
+                    .expect("the name prompt is open")
+                    .input
+                    .clone();
+                input.update(cx, |input, cx| input.set_value("latency 2", window, cx));
+                document.confirm_save(cx);
+            })
+        });
+        window.run_until_parked();
+
+        assert_eq!(stored_chart_names(&app_state, window), ["latency 2"]);
+        assert_eq!(
+            window.update(|_, cx| app_state.read(cx).saved_charts.all_charts().len()),
+            1
+        );
     }
 }

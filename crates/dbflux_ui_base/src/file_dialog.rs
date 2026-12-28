@@ -10,11 +10,10 @@
 //! Open pickers have no fallback location, so `pick_existing_file()` and
 //! `pick_existing_folder()` report the missing picker to the user instead.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use std::sync::Arc;
 
-use dbflux_core::local_files::{SafeFileName, confined_join};
 use gpui::{App, AsyncApp, Global};
 
 use crate::app_state_entity::{SaveTargetOutcome, SaveTargetProvider, SaveTargetRequest};
@@ -225,26 +224,33 @@ pub fn fallback_export_dir() -> Result<PathBuf, String> {
 
 /// Builds a non-clobbering path inside `dir` for `filename`. If the file
 /// already exists, suffixes `-2`, `-3`, ... before the extension until a free
-/// slot is found.
-///
-/// `filename` is a [`SafeFileName`] because the name is often a table or
-/// object name from the server, and this path is written without a dialog.
-pub fn unique_path_in(dir: &Path, filename: &SafeFileName) -> Result<PathBuf, String> {
-    let confined = |name: &SafeFileName| confined_join(dir, name).map_err(|e| e.to_string());
-
-    let initial = confined(filename)?;
+/// slot is found. `filename` is reduced to one file name component first, so
+/// the result is always directly inside `dir`.
+pub fn unique_path_in(dir: &std::path::Path, filename: &str) -> PathBuf {
+    let filename = dbflux_core::safe_file_name(filename, "file");
+    let filename = filename.as_str();
+    let initial = dir.join(filename);
     if !initial.exists() {
-        return Ok(initial);
+        return initial;
     }
 
-    for number in 2..u32::MAX {
-        let candidate = confined(&filename.numbered(number))?;
+    let (stem, ext) = match filename.rfind('.') {
+        Some(i) if i > 0 => (&filename[..i], Some(&filename[i + 1..])),
+        _ => (filename, None),
+    };
+
+    for n in 2..u32::MAX {
+        let candidate_name = match ext {
+            Some(ext) => format!("{}-{}.{}", stem, n, ext),
+            None => format!("{}-{}", stem, n),
+        };
+        let candidate = dir.join(candidate_name);
         if !candidate.exists() {
-            return Ok(candidate);
+            return candidate;
         }
     }
 
-    Ok(initial)
+    initial
 }
 
 /// Resolves a save destination through a per-entity test/embedding provider if
@@ -265,12 +271,9 @@ pub async fn resolve_save_target<'a>(
 
     if !is_native_file_dialog_available() {
         return match fallback_export_dir() {
-            Ok(dir) => match unique_path_in(&dir, request.suggested_name) {
-                Ok(path) => SaveTargetOutcome::Selected {
-                    path,
-                    used_fallback: true,
-                },
-                Err(err) => SaveTargetOutcome::Failed(err),
+            Ok(dir) => SaveTargetOutcome::Selected {
+                path: unique_path_in(&dir, request.suggested_name.as_str()),
+                used_fallback: true,
             },
             Err(err) => SaveTargetOutcome::Failed(err),
         };
@@ -420,7 +423,6 @@ mod tests {
         resolve_open_target_with, unique_path_in,
     };
     use crate::user_error::ErrorKind;
-    use dbflux_core::local_files::SafeFileName;
 
     #[gpui::test]
     async fn an_installed_override_answers_both_pickers_without_polling_native(
@@ -487,34 +489,6 @@ mod tests {
 
         assert_eq!(outcome, OpenTargetOutcome::Unavailable);
         assert!(!polled.get());
-    }
-
-    /// The no-dialog fallback writes straight to this path, and the name is
-    /// often a table or object name the server chose.
-    #[test]
-    fn fallback_paths_stay_inside_the_exports_dir() {
-        let dir = tempfile::tempdir().expect("temp dir");
-
-        for raw in [
-            "/etc/cron.d/x.csv",
-            "../../.bashrc",
-            "..\\..\\x.csv",
-            "CON.csv",
-        ] {
-            let path = unique_path_in(dir.path(), &SafeFileName::new(raw)).expect("path");
-
-            assert_eq!(path.parent(), Some(dir.path()), "{raw}");
-        }
-    }
-
-    #[test]
-    fn fallback_paths_never_reuse_an_existing_file() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        std::fs::write(dir.path().join("users.csv"), "keep").expect("write");
-
-        let path = unique_path_in(dir.path(), &SafeFileName::new("users.csv")).expect("path");
-
-        assert_eq!(path, dir.path().join("users-2.csv"));
     }
 
     #[cfg(target_os = "linux")]
@@ -736,5 +710,32 @@ mod tests {
         assert!(!file_error.summary.is_empty());
         assert_eq!(folder_error.kind, ErrorKind::Config);
         assert!(!folder_error.summary.is_empty());
+    }
+
+    #[test]
+    fn a_hostile_name_stays_inside_the_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        for name in ["../../x", "..\\..\\x", "/home/u/x", ".."] {
+            let path = unique_path_in(dir.path(), name);
+
+            assert_eq!(path.parent(), Some(dir.path()), "{name}");
+            let leaf = path.file_name().expect("a file name").to_string_lossy();
+            assert!(!leaf.contains(['/', '\\']), "{leaf}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_name_is_unchanged_and_numbered_when_taken() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let first = unique_path_in(dir.path(), "report (1).csv");
+        assert_eq!(first, dir.path().join("report (1).csv"));
+
+        std::fs::write(&first, "x").expect("write");
+        assert_eq!(
+            unique_path_in(dir.path(), "report (1).csv"),
+            dir.path().join("report (1)-2.csv")
+        );
     }
 }

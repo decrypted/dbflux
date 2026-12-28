@@ -30,9 +30,11 @@
 - 지표 카탈로그는 연결 사이드바 트리(Metrics > Namespace > Metric)에서 탐색할 수 있습니다. 지표 리프를 클릭하면 기본값(Average / 5분 주기 / 모든 차원에 걸친 집계)으로 미리 채워진 차트가 열리고 즉시 실행됩니다. 차트 문서의 피커 레일에서 차원, 주기, 통계를 다듬을 수 있습니다.
 - 클라이언트 식별: 모든 요청은 AWS SDK 앱 이름으로 `dbflux-<version>`을 전달하며, CloudTrail의 `userAgent` 필드에서 확인할 수 있습니다.
 - `CloudWatchLanguageService`(`language_service.rs`)는 세 가지 쿼리 표면이 모두 읽기 전용임을 정직하게 반영합니다: Logs Insights QL / PPL / OpenSearch SQL 텍스트에 SQL 위험 쿼리 휴리스틱이나 SQL 문법을 적용하는 대신, `detect_dangerous`는 항상 `None`을 반환하고 `classify_execution`은 항상 `Read`를 보고합니다(이 방언들 중 어느 것도 쿼리 형태의 변경·삭제 표면이 없으며, 로그 그룹/스트림 삭제는 쿼리가 아니라 관리 API 작업입니다).
+- 데몬 모드(`dbflux-server`): 드라이버는 `PROVIDED_STREAM`을 선언하므로 프록시가(이 드라이버는 서버에서 SSH 터널을 쓸 수 없음) 실제 서비스 호스트로 향하는 스트림을 제공하며 로컬 리스너는 열리지 않습니다. 기본값인 엄격한 egress 모드의 서버는 해당 호스트 이름에 대해 검증되는 TLS만 허용합니다. `docs/HEADLESS_SERVER.md`의 AWS drivers 절을 참고하세요.
 
 ## 제한 사항
 
+- 가져온 연결은 가져오기 미리보기에서 허용한 경우에만 명명된 프로필이나 사용자 지정 엔드포인트를 유지합니다. 해당 엔드포인트로 보내는 요청은 AWS 자격 증명으로 서명되기 때문입니다.
 - `execute`는 문장 시간 제한과 지표 쿼리의 행 제한에 대해 디스패치 전에 `NotSupported`를 반환합니다. 10,000보다 큰 Logs Insights 행 제한은 `GetQueryResults` 한 페이지 크기인 최대 10,000행만 유지합니다. 행 제한이 없는 쿼리는 최대 1000행을 반환하며 잘린 것으로 표시되지 않습니다. 기본 시간 제한이나 서버 측 작업량 보장은 없습니다.
 - `profile` 필드(AWS 이름이 지정된 프로필)는 `AuthProfileRef` 폼 필드입니다. 일반 이식성 경계(`DbDriver::export_field_hint`)는 모든 `AuthProfileRef` 필드를 `RequiredOnImport`로 매핑하므로, 필드 값은 내보낸 번들에서 생략되며 수신자는 가져오는 시점에 일치하는 인증 프로필을 제공하거나 만들어야 합니다. 드라이버별 재정의는 필요하지 않습니다.
 - 쿼리 취소는 구현되어 있지 않으며, `cancel()`은 `NotSupported`를 반환합니다.
@@ -47,3 +49,4 @@
 - 쓰기 권한 검사 없음: `Connection::probe_write_privilege`는 트레이트 기본값(`WritePrivilege::Unknown`)에 의도적으로 머물러 있습니다. 신뢰할 수 있는 검사에는 `iam:SimulatePrincipalPolicy`가 필요한데, 이는 연결하는 역할이 일반적으로 가지고 있지 않은 권한입니다.
 - 인스턴스 지표와 인스턴스 검사기 없음(`INSTANCE_METRICS`/`INSTANCE_INSPECTOR` 미선언): CloudWatch Logs 자체의 서버 측 지표는 CloudWatch Metrics에 속하므로, 드라이버별 `InstanceCatalog`는 표면을 추가하는 대신 중복하게 됩니다.
 - `QueryGenerator` 없음: `Connection::query_generator()`는 트레이트 기본값(`None`)에 머둅니다. Logs Insights QL, PPL, OpenSearch SQL은 모두 미리 볼 변경/DDL 형태가 없는 읽기 전용 쿼리 표면입니다.
+- 엄격한 egress 모드(`egress_tls = "true"`)의 헤드리스 서버에서 엔드포인트 재정의는 DNS 호스트 이름을 가진 `https://` URL이어야 합니다(IP 주소, `localhost`, 사용자 정보 불가). `AWS_ENDPOINT_URL*` 변수나 사용 중인 `~/.aws` 프로필의 `endpoint_url`/`services` 항목은 거부되고, `credential_process`도 거부되며, EC2 인스턴스 메타데이터와 ECS 컨테이너 자격 증명 엔드포인트는 평문 http이므로 사용할 수 없습니다. 사설 인증 기관은 데몬의 `egress_ca_file`이 지정한 경우에만 신뢰됩니다. 완화 모드에서는 재정의한 엔드포인트에 `http://`, IP 주소, `localhost`도 사용할 수 있지만 링크 로컬 주소는 사용할 수 없습니다. 엔드포인트 환경 변수, `~/.aws` 엔드포인트, `credential_process`는 계속 거부됩니다.

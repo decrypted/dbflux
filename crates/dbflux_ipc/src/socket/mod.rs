@@ -22,6 +22,10 @@ use interprocess::local_socket::{
     Listener, ListenerNonblockingMode, ListenerOptions, Name, Stream, prelude::*,
 };
 
+#[cfg(feature = "app-control-client")]
+use crate::peer_owner::verify_server_owner;
+use crate::peer_owner::{ServerOwner, connect_verified};
+
 /// Directory a managed host is told to bind in, so it uses the one the parent
 /// resolved even when its own environment would pick another.
 pub const IPC_DIR_ENV: &str = "DBFLUX_IPC_DIR";
@@ -153,28 +157,32 @@ impl IpcSocket {
     /// caller sends anything. Use this for every connection that carries a
     /// token or a secret.
     pub fn connect(&self) -> io::Result<Stream> {
-        self.connect_expecting_peer(own_uid())
+        self.connect_owned_by(ServerOwner::CURRENT_USER)
     }
 
-    /// [`connect`](Self::connect) with the expected server uid passed in, so a
-    /// test can simulate a server that belongs to someone else.
-    #[doc(hidden)]
-    pub fn connect_expecting_peer(&self, expected_uid: u32) -> io::Result<Stream> {
-        let stream = Stream::connect(self.name()?)?;
-        verify_peer_as(&stream, expected_uid)?;
-        Ok(stream)
+    /// [`connect`](Self::connect) with the expected server owner passed in, so
+    /// a test can simulate a server that belongs to someone else.
+    pub fn connect_owned_by(&self, owner: ServerOwner) -> io::Result<Stream> {
+        connect_verified(self.name()?, owner)
     }
 
     /// [`connect`](Self::connect) for a Tokio client.
     #[cfg(feature = "app-control-client")]
     pub async fn connect_async(&self) -> io::Result<interprocess::local_socket::tokio::Stream> {
+        self.connect_async_owned_by(ServerOwner::CURRENT_USER).await
+    }
+
+    /// [`connect_async`](Self::connect_async) with the expected server owner
+    /// passed in.
+    #[cfg(feature = "app-control-client")]
+    pub async fn connect_async_owned_by(
+        &self,
+        owner: ServerOwner,
+    ) -> io::Result<interprocess::local_socket::tokio::Stream> {
         use interprocess::local_socket::tokio::{Stream, prelude::*};
 
         let stream = Stream::connect(self.name()?).await?;
-
-        #[cfg(unix)]
-        check_peer_uid(stream.peer_creds()?.euid(), own_uid())?;
-
+        verify_server_owner(&stream, owner)?;
         Ok(stream)
     }
 

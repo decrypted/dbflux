@@ -5,28 +5,30 @@
 //! in `dbflux_storage::migrations::mod_001_initial`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use dbflux_core::observability::EventRecord;
-use dbflux_storage::migrations::aud_schema;
-use dbflux_storage::repositories::audit::AuditEventDto;
+use dbflux_storage::repositories::audit::{AuditEventDto, ChainedAuditEventDto};
 use dbflux_storage::{
     AppendAuditEventExtended, AuditAggregateParams, AuditQueryFilter as StorageAuditQueryFilter,
-    AuditRepository, error::RepositoryError,
+    AuditRepository,
+    error::{RepositoryError, StorageError},
 };
-use rusqlite::Connection;
+use dbflux_storage::{ChainHead, ChainVerification, ChainVerifyError};
 
 use crate::query::AuditQueryFilter;
 use crate::{AuditError, AuditEvent};
 
 fn to_audit_error(e: RepositoryError) -> AuditError {
-    match e {
-        RepositoryError::Sqlite { source } => AuditError::Sqlite(source),
-        RepositoryError::NotFound(msg) => AuditError::NotFound(msg),
-        RepositoryError::Validation(msg) => AuditError::Validation(msg),
-        RepositoryError::Serialization { source: _ } => {
-            AuditError::Sqlite(rusqlite::Error::InvalidQuery)
-        }
+    AuditError::from(e)
+}
+
+/// Keeps the two failure classes of opening the store apart: a database
+/// failure stays a database error, and a failure to narrow the file
+/// permissions stays an I/O error.
+fn open_error(error: StorageError) -> AuditError {
+    match error {
+        StorageError::Sqlite { source, .. } => AuditError::Sqlite(source.to_string()),
+        other => AuditError::Io(std::io::Error::other(other.to_string())),
     }
 }
 
@@ -97,35 +99,18 @@ impl SqliteAuditStore {
     pub fn new(path: impl AsRef<Path>) -> Result<Self, AuditError> {
         let path = path.as_ref().to_path_buf();
 
-        // Open the database and run migrations if needed
-        let conn = Connection::open(&path)?;
-
-        // Wait on a contended database instead of failing immediately with
-        // SQLITE_BUSY. The audit database can be opened concurrently (it shares
-        // the WAL file with StorageRuntime, and tests may race on a shared temp
-        // path), so a busy timeout serializes these openers rather than
-        // surfacing a spurious "database is locked" error.
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(AuditError::Sqlite)?;
-
-        // Enable WAL mode to be compatible with StorageRuntime's database configuration.
-        // This must be done before any other operations to ensure proper isolation.
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(AuditError::Sqlite)?;
-
-        aud_schema::create_aud_audit_events(&conn, false)?;
-
-        dbflux_storage::paths::secure_file_permissions(&path)
-            .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
-
-        dbflux_storage::paths::secure_db_sidecars(&path)
-            .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
-
-        // Wrap in Arc<Mutex<Connection>> for AuditRepository
-        let conn = Arc::new(Mutex::new(conn));
-        let repo = AuditRepository::new(conn);
+        let repo = AuditRepository::open_at(&path).map_err(open_error)?;
 
         Ok(Self { repo, path })
+    }
+
+    /// A handle to the same database whose writes retry a locked database for
+    /// `deadline` at most; see `AuditRepository::with_write_deadline`.
+    pub fn with_write_deadline(&self, deadline: std::time::Duration) -> Self {
+        Self {
+            repo: self.repo.clone().with_write_deadline(deadline),
+            path: self.path.clone(),
+        }
     }
 
     /// Returns the database path.
@@ -214,6 +199,29 @@ impl SqliteAuditStore {
         storage_filter.offset = Some(offset);
 
         self.repo.query(&storage_filter).map_err(to_audit_error)
+    }
+
+    /// Queries audit events with their hash-chain columns, newest first.
+    pub fn query_chained(
+        &self,
+        filter: &AuditQueryFilter,
+    ) -> Result<Vec<ChainedAuditEventDto>, AuditError> {
+        self.repo
+            .query_chained(&Self::to_storage_filter(filter))
+            .map_err(to_audit_error)
+    }
+
+    /// The head of the hash chain (sequence number and hash).
+    pub fn chain_head(&self) -> Result<ChainHead, AuditError> {
+        self.repo.chain_head().map_err(to_audit_error)
+    }
+
+    /// Verifies the hash chain. See [`crate::AuditService::verify_chain`].
+    pub fn verify_chain(
+        &self,
+        expected_head: Option<&ChainHead>,
+    ) -> Result<ChainVerification, ChainVerifyError> {
+        self.repo.verify_chain(expected_head)
     }
 
     /// Records an audit event using the extended schema.
@@ -355,6 +363,13 @@ impl SqliteAuditStore {
             .map_err(to_audit_error)
     }
 
+    /// Counts the events whose timestamp is before `cutoff_ms`.
+    pub fn count_older_than(&self, cutoff_ms: i64) -> Result<i64, AuditError> {
+        self.repo
+            .count_older_than(cutoff_ms)
+            .map_err(to_audit_error)
+    }
+
     /// Persists the tracing bridge capture threshold to `cfg_audit_settings`.
     ///
     /// This table lives in the same `dbflux.db` file as the audit events, so
@@ -379,6 +394,10 @@ mod tests {
             std::process::id()
         ));
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         SqliteAuditStore::new(&path).expect("should open store")

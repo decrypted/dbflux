@@ -16,10 +16,23 @@ impl<T: PaletteEntry, H: PaletteHost> Render for CommandPalette<T, H>
 where
     Self: EventEmitter<T::Selection> + EventEmitter<H::Closed>,
 {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();
         }
+
+        let shown: Vec<usize> = self
+            .filtered
+            .iter()
+            .skip(self.scroll_offset)
+            .take(VISIBLE_ITEMS)
+            .map(|filtered| filtered.index)
+            .collect();
+        self.cache_keycaps(&shown);
 
         let theme = cx.theme();
 
@@ -90,7 +103,14 @@ where
                                   with `.enumerate()` over `self.items`, so \
                                   `palette_idx` stays below `self.items.len()`"
                     )]
-                    self.render_palette_item(display_idx, &self.items[palette_idx], is_selected, cx)
+                    let item = &self.items[palette_idx];
+                    let keycaps = self
+                        .keycap_cache
+                        .get(palette_idx)
+                        .and_then(Option::as_deref)
+                        .unwrap_or_default();
+
+                    self.render_palette_item(display_idx, item, keycaps, is_selected, cx)
                         .debug_selector(move || format!("command-palette-item-{display_idx}"))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
@@ -152,6 +172,7 @@ where
             .child(
                 div()
                     .id("command-palette-container")
+                    .debug_selector(|| "command-palette-container".to_string())
                     .relative()
                     .w(PaletteMetrics::WIDTH)
                     .max_w_full()
@@ -173,16 +194,14 @@ where
                             .min_h_0()
                             .overflow_y_hidden()
                             .pb(PaletteMetrics::LIST_PADDING_BOTTOM)
-                            .on_scroll_wheel(cx.listener(
-                                |this, event: &ScrollWheelEvent, _window, cx| {
-                                    let delta = event.delta.pixel_delta(px(1.0));
-                                    if delta.y < px(0.0) {
-                                        this.scroll_down(cx);
-                                    } else if delta.y > px(0.0) {
-                                        this.scroll_up(cx);
-                                    }
-                                },
-                            ))
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                                let delta = event.delta.pixel_delta(px(1.0));
+                                if delta.y < px(0.0) {
+                                    this.scroll_down(cx);
+                                } else if delta.y > px(0.0) {
+                                    this.scroll_up(cx);
+                                }
+                            }))
                             .children(list_rows)
                             .when(self.filtered.is_empty(), |list| {
                                 list.child(
@@ -200,8 +219,10 @@ where
                                 )
                             }),
                     )
-                    .child(Self::render_footer(cx)),
+                    .child(Self::render_footer(cx))
+                    .pop_in("command-palette-container-enter"),
             )
+            .scrim_in("command-palette-overlay-enter")
             .into_any_element()
     }
 }

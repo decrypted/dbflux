@@ -1,7 +1,11 @@
 //! Removing a panel leaves the others where they are stored, on any layout. The stored
 //! rows are read back through a fresh manager, as the next start reads them.
 
-use super::*;
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use super::manager::{insert_profile, make_manager_with_rt, manager_over};
+use crate::dashboard_manager::*;
+use dbflux_storage::bootstrap::StorageRuntime;
 
 /// `(grid_row, grid_column, grid_width, grid_height)`
 type Rect = (u32, u32, u32, u32);
@@ -49,13 +53,7 @@ fn rects(mgr: &DashboardManager, dash_id: Uuid) -> Vec<Rect> {
 }
 
 fn stored_rects(rt: &StorageRuntime, dash_id: Uuid) -> Vec<Rect> {
-    let conn = rt.viz_connection().expect("viz connection");
-    let manager = DashboardManager::new(
-        Arc::new(DashboardsRepository::new(Arc::clone(&conn))),
-        Arc::new(DashboardPanelsRepository::new(conn)),
-    );
-
-    rects(&manager, dash_id)
+    rects(&manager_over(rt), dash_id)
 }
 
 fn overlap(a: Rect, b: Rect) -> bool {

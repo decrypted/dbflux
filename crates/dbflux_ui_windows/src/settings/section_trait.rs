@@ -21,6 +21,7 @@ pub enum SettingsSectionId {
     AuthProfiles,
     Services,
     Hooks,
+    Environments,
     Drivers,
     About,
 }

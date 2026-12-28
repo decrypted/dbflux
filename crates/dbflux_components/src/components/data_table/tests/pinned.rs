@@ -26,7 +26,7 @@ fn a_pinned_column_stays_at_the_left_edge_and_keeps_working(cx: &mut TestAppCont
         .debug_bounds("header-col-3")
         .expect("the pinned header is drawn");
     let scrolling_before = visual
-        .debug_bounds("header-col-4")
+        .debug_bounds("header-col-1")
         .expect("a scrolling header is drawn");
 
     // Scroll sideways by 120 px.
@@ -44,7 +44,7 @@ fn a_pinned_column_stays_at_the_left_edge_and_keeps_working(cx: &mut TestAppCont
         .debug_bounds("header-col-3")
         .expect("the pinned header is still drawn");
     let scrolling_after = visual
-        .debug_bounds("header-col-4")
+        .debug_bounds("header-col-1")
         .expect("the scrolling header is still drawn");
     let origin = visual
         .debug_bounds("table-header")
@@ -313,4 +313,78 @@ fn pinned_columns_never_cover_the_whole_grid(cx: &mut TestAppContext) {
         second_before.map(|left| left - px(100.0)),
         "`a`, past the cap, scrolls"
     );
+}
+
+/// Only the columns in view are built, yet a pinned one stays drawn, with
+/// its cells, once the grid has scrolled far past the place it holds.
+#[gpui::test]
+fn a_pinned_column_is_drawn_however_far_the_grid_scrolls(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..30).map(|col| format!("c{col}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (state, visual) = render_table(
+        cx,
+        model(&names, 3, |row, col| {
+            CellValue::text(&format!("{row}-{col}"))
+        }),
+    );
+
+    visual.update(|_, cx| {
+        state.update(cx, |state, cx| {
+            for col in 0..30 {
+                state.set_column_width(col, 100.0, cx);
+            }
+            // On screen: c5 pinned, then c0 to c4, c6 to c29.
+            state.pin_column(5, cx);
+        });
+    });
+    visual.run_until_parked();
+    let pinned_before = visual
+        .debug_bounds("header-col-5")
+        .expect("the pinned header is drawn");
+    let next_before = visual
+        .debug_bounds("header-col-0")
+        .expect("the first scrolling header is drawn");
+
+    visual.update(|_, cx| {
+        state.update(cx, |state, cx| {
+            state
+                .horizontal_scroll_handle()
+                .set_offset(point(px(-1500.0), px(0.0)));
+            state.sync_horizontal_offset(cx);
+        });
+    });
+    visual.run_until_parked();
+
+    let pinned = visual
+        .debug_bounds("header-col-5")
+        .expect("the pinned header is still drawn");
+    assert_eq!(pinned.origin.x, pinned_before.origin.x);
+    assert!(
+        visual.debug_bounds("header-col-0").is_none(),
+        "a scrolling column out of view is not built"
+    );
+    // The sixteenth scrolling column sits where the first one did.
+    let scrolled = visual
+        .debug_bounds("header-col-16")
+        .expect("the column scrolled to is drawn");
+    assert_eq!(scrolled.origin.x, next_before.origin.x);
+
+    let origin = visual
+        .debug_bounds("table-header")
+        .expect("the header is drawn")
+        .origin;
+    let row_height = visual.update(|_, cx| crate::fonts::grid_row_height(cx));
+    let header_height = visual.update(|_, cx| state.read(cx).header_height(cx));
+    for (x, col) in [(pinned.origin.x, 5), (scrolled.origin.x, 16)] {
+        visual.simulate_click(
+            point(x + px(10.0), origin.y + header_height + row_height * 1.5),
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| state.read(cx).selection().active),
+            Some(CellCoord::new(1, col)),
+            "the body draws the column under its header"
+        );
+    }
 }

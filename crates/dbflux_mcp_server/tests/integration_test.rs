@@ -103,19 +103,31 @@ fn create_test_server_state() -> dbflux_mcp_server::state::ServerState {
     let audit_service = dbflux_audit::AuditService::new_sqlite(&audit_path).unwrap();
     let mut runtime = McpRuntime::new(
         audit_service,
-        Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
     );
 
     // Register built-in roles and policies
     for role in builtin_roles() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = runtime.upsert_role_mut(role);
     }
 
     for policy in builtin_policies() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = runtime.upsert_policy_mut(policy);
     }
 
     // Register test trusted client
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = runtime.upsert_trusted_client_mut(TrustedClientDto {
         id: "test-client".to_string(),
         name: "Test Client".to_string(),
@@ -140,10 +152,13 @@ fn create_test_server_state() -> dbflux_mcp_server::state::ServerState {
         connection_setup_lock: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         detached_processes: Arc::new(dbflux_mcp_server::state::DetachedProcessRegistry::new()),
         ssh_tunnels: Default::default(),
+        closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         secret_manager: Arc::new(dbflux_core::SecretManager::new(Box::new(
             dbflux_core::NoopSecretStore,
         ))),
         mcp_enabled_by_default: true,
+        hooks_enabled: true,
+        egress: dbflux_core::EgressMode::Local,
         profile_store_path: None,
         scripts_root: None,
     }

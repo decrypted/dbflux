@@ -114,7 +114,7 @@ fn pending_kind(
             .pending
             .dangerous_query
             .as_ref()
-            .map(|pending| pending.kind)
+            .and_then(|pending| pending.kind)
     })
 }
 

@@ -559,6 +559,18 @@ impl NativeConsole {
             }
         };
 
+        let allowed = crate::data_grid_panel::environment_write::environment_allows_classes(
+            &self.app_state,
+            self.target.profile_id,
+            &[classification],
+            &command,
+            cx,
+        );
+        if !allowed {
+            self.remember_unrecorded(&command);
+            return;
+        }
+
         self.running = true;
         cx.notify();
 
@@ -629,7 +641,7 @@ impl NativeConsole {
         let output = match &mut result {
             Ok(result) => {
                 crate::result_warnings::handoff_sql_editor_result(result, |warning| {
-                    report_error(warning, cx)
+                    warning.report(cx)
                 });
 
                 let entry = HistoryEntry::new(
@@ -746,6 +758,10 @@ impl NativeConsole {
         container.child(self.render_body(cx))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_body(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let tint = ChromeColors::tint(theme);

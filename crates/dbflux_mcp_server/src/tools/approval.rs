@@ -433,6 +433,8 @@ impl DbFluxServer {
             | "list_collections"
             | "describe_object"
             | "get_connection_info"
+            | "list_root_sections"
+            | "list_root_section_items"
             | "list_scripts" => Some(ExecutionClassification::Metadata),
 
             // Read operations
@@ -453,9 +455,12 @@ impl DbFluxServer {
             }
 
             // Dynamic or strongly destructive operations default to the stricter class.
-            "alter_table" | "execute_script" | "drop_table" | "drop_database" | "drop_index" => {
-                Some(ExecutionClassification::AdminDestructive)
-            }
+            "alter_table"
+            | "execute_script"
+            | "drop_table"
+            | "drop_database"
+            | "drop_index"
+            | "run_root_section_action" => Some(ExecutionClassification::AdminDestructive),
 
             _ => None,
         }

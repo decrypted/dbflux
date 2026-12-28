@@ -61,6 +61,10 @@ const PANEL_ROWS_FOR_LEGEND: u32 = 3;
 const CHART_DATE_PICKER_WIDTH: Pixels = px(260.0);
 
 impl Render for ChartDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_query_box_focus(window, cx);
 
@@ -355,6 +359,10 @@ impl ChartDocument {
     /// When the Metric rail is open (i.e. `ChartRailTab::Metric` is active),
     /// an absolute-positioned 320px panel is overlaid on the right edge showing
     /// the `MetricPickerView` — same layout as the Stats rail in `DataGridPanel`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_chart_content(
         &mut self,
         window: &mut Window,
@@ -903,6 +911,10 @@ impl ChartDocument {
     /// then every series with its swatch and a visibility toggle.
     ///
     /// Returns `None` when the chart view is still being built.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_stats_rail(
         &self,
         theme: &gpui_component::theme::Theme,

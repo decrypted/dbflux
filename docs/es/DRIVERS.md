@@ -46,6 +46,8 @@ en su `DriverMetadata` en código; nada se infiere.
 | CloudWatch Logs | Log Stream     | Sql (default de metadatos) | Auth                                                                                                                                                                                                               | Gestionado por AWS; ejecuta Logs Insights QL, OpenSearch PPL y OpenSearch SQL vía contexto de fuente gestionado por el editor; aún sin cancelación de queries.                     |
 | InfluxDB        | Time Series    | InfluxQuery                | Auth, múltiples bases de datos, paginación, export CSV/JSON                                                                                                                                                        | v1 y v2 en un solo crate; InfluxQL en ambas, Flux solo en v2; sin edición de filas, aunque una query puede escribir (`SELECT ... INTO`, `DELETE`, Flux `to()`); sin transactions.                                                           |
 | ClickHouse      | Relacional     | SQL                        | Múltiples bases de datos, views, auth, paginación, ordenamiento, filtrado, agrupación, joins, CTEs, windows, export CSV/JSON                                                                                       | HTTP(S), incluyendo ClickHouse Cloud; integración orientada a lectura sin mutaciones estructuradas, DDL, transactions, túnel SSH ni parámetros de query.                           |
+| Trino           | Relacional     | SQL                        | Múltiples bases de datos (catalogs), schemas, views, auth (contraseña sobre HTTPS), paginación, ordenamiento, filtrado, agrupación, joins, CTEs, windows, export CSV/JSON, cancelación de queries, límite de filas | Protocolo REST de cliente hacia un coordinator; las escrituras dependen del conector de cada catalog, así que no se ofrecen mutaciones estructuradas, DDL ni transactions; sin túnel SSH, parámetros de query, Kerberos/OAuth/JWT ni protocolo de spooling. |
+| Presto          | Relacional     | SQL                        | Múltiples bases de datos (catalogs), schemas, views, auth (contraseña sobre HTTPS), paginación, ordenamiento, filtrado, agrupación, joins, CTEs, windows, export CSV/JSON, cancelación de queries, límite de filas | Protocolo REST de cliente hacia un coordinator; verificado con Presto 0.300; las escrituras dependen del conector de cada catalog, así que no se ofrecen mutaciones estructuradas, DDL ni transactions; sin túnel SSH, parámetros de query, Kerberos/OAuth/JWT ni dashboards de instancia. |
 | TursoDB         | Relacional     | SQL                        | Auth token, views, índices, foreign keys, constraints check/unique, prepared statements, insert/update/delete, paginación, ordenamiento, filtrado, export CSV/JSON, transactions, DDL transaccional, multi-statement | Turso / libSQL remoto sobre HTTP (`libsql://`, o `http://` para un `sqld` local); las transactions interactivas corren en streams del servidor por documento; sin cancelación de queries, túnel SSH, réplicas ni cambio de base de datos. |
 | DuckDB          | Relacional     | SQL                        | Varias bases de datos, schemas, views, índices, foreign keys, constraints check/unique, prepared statements, insert/update/delete con RETURNING, paginación, ordenamiento, filtrado, export CSV/JSON, transactions, DDL transaccional, cancelación de queries, límite de filas, enforcement de solo lectura, multi-statement | Archivo embebido o base en memoria; adjunta un catálogo DuckLake al conectar; solo un proceso puede abrir un archivo para escritura; sin timeouts de statement. |
 | Amazon S3       | Object Storage | Custom("S3")               | Auth (profile/SSO o credenciales estáticas, endpoint personalizado), navegación de buckets, navegación paginada de objetos, preview, CRUD completo, URLs presignadas                                               | Compatible con S3 (Cloudflare R2, MinIO); sin panel de multipart upload/transfers, sin visor de PDF embebido, sin gestión de lifecycle/ACL ni S3 Select.                           |
@@ -147,10 +149,38 @@ los parámetros de query genéricos no están soportados en este alcance inicial
 Ver
 [`crates/dbflux_driver_clickhouse/README.md`](../crates/dbflux_driver_clickhouse/README.md).
 
+### Trino
+
+Driver SQL relacional para un coordinator Trino sobre su protocolo REST de
+cliente. Los catalogs aparecen como databases y los schemas agrupan sus tables
+y views; los metadatos se leen del `information_schema` de cada catalog. Sigue
+las páginas `nextUri`, cancela una query en ejecución, respeta el límite de
+filas de la petición y mapea los tipos de Trino a kinds de columna para que el
+ordenamiento, el filtrado y los charts funcionen. Las escrituras dependen del
+conector de cada catalog, así que la grilla de datos no ofrece mutaciones
+estructuradas y DBFlux no declara un contrato de DDL ni de transactions; las
+sentencias escritas en el editor igualmente se ejecutan. Ver
+[`crates/dbflux_driver_trino/README.md`](../../crates/dbflux_driver_trino/README.md).
+
+### Presto
+
+Driver SQL relacional para un coordinator Presto sobre el mismo protocolo REST
+de cliente que Trino, construido sobre el cliente del driver Trino en lugar de
+una copia suya. Los catalogs, schemas, la paginación, la cancelación, los
+límites de filas y los kinds de columna se comportan como en Trino. Las
+diferencias se resuelven dentro del driver: las cabeceras `X-Presto-`, `OFFSET`
+habilitado por sentencia mediante la propiedad de sesión
+`offset_clause_enabled`, los objetos inexistentes que Presto informa como
+errores de sintaxis, y los valores array, map y row que llegan como texto JSON.
+Verificado con Presto 0.300. Las escrituras dependen del conector de cada
+catalog, así que la grilla de datos no ofrece mutaciones estructuradas y DBFlux
+no declara un contrato de DDL ni de transactions. Ver
+[`crates/dbflux_driver_presto/README.md`](../../crates/dbflux_driver_presto/README.md).
+
 ### TursoDB
 
 Driver SQL relacional para Turso Cloud y `sqld` autoalojado vía HTTP, construido
-sobre el SDK `turso_serverless`. Habla el dialecto SQLite, descubre tables,
+sobre su propio cliente Hrana sobre HTTP. Habla el dialecto SQLite, descubre tables,
 views, columns, índices, foreign keys y constraints mediante `sqlite_master` y
 PRAGMAs, y soporta CRUD tipado, parámetros vinculados, scripts en batch y
 transactions interactivas en streams del servidor por documento, con un
@@ -172,7 +202,11 @@ multi-statement, límite de filas, cancelación, CRUD tipado con `RETURNING` y
 enforcement de solo lectura mediante una transaction `READ ONLY` que además
 rechaza lecturas de archivos y de red mediante table functions nombradas en el
 statement; no se verifican las views y macros creadas antes ni las funciones
-escalares que agregan las extensiones. No soporta timeouts de
+escalares que agregan las extensiones. Bajo el servidor MCP, el acceso externo y
+la autocarga y autoinstalación de extensiones se desactivan para toda la base de
+datos una vez ejecutados el Init SQL y la conexión de DuckLake, así que ningún
+statement lee archivos ni URLs fuera de la ruta de datos de DuckLake; ver
+[Integración de MCP e IA](MCP_AI_INTEGRATION.md). No soporta timeouts de
 statement. Ver
 [`crates/dbflux_driver_duckdb/README.md`](../crates/dbflux_driver_duckdb/README.md).
 

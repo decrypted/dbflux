@@ -1,6 +1,10 @@
 use super::*;
 
 impl Workspace {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn dispatch_documents(
         &mut self,
         cmd: Command,
@@ -134,6 +138,18 @@ impl Workspace {
             | Command::LayoutLeftRight
             | Command::LayoutSnowflake
             | Command::LayoutCompact
+            | Command::SchemaToggleEdit
+            | Command::SchemaAddTable
+            | Command::SchemaAddColumn
+            | Command::SchemaForeignKey
+            | Command::SchemaDiscardChanges
+            | Command::SchemaAddConstraint
+            | Command::SchemaRenameTable
+            | Command::SchemaRevertRow
+            | Command::SchemaReviewChanges
+            | Command::SchemaReviewGroupBy
+            | Command::SchemaFindTable
+            | Command::SchemaApplyChanges
             // Element commands (grids, inputs) normally run as the element's
             // own action; a user binding that sends one here reaches the
             // active document, which decides whether it applies.
@@ -196,6 +212,16 @@ impl Workspace {
                 self.tab_manager
                     .update(cx, |mgr, cx| mgr.dispatch_active(cmd, window, cx)),
             ),
+
+            // Design schema… opens the diagram of the active connection's
+            // database, in Edit mode.
+            Command::SchemaDesign => {
+                let Some((profile_id, database)) = self.schema_design_target(cx) else {
+                    return Some(false);
+                };
+                self.open_schema_designer(profile_id, Some(database), None, None, window, cx);
+                Some(true)
+            }
 
             // Closing a window and the list and key binding actions of its
             // sections belong to the settings window; Import from another

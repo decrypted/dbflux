@@ -173,7 +173,7 @@ impl DataTableState {
             cx.notify();
             return;
         }
-        if click_count >= 2 && modifiers.secondary() {
+        if click_count >= 2 && modifiers.secondary(cx) {
             return;
         }
 

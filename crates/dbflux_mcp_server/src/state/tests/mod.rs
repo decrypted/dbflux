@@ -1,6 +1,7 @@
 mod global_scope;
 
 use super::*;
+use std::sync::Arc;
 
 use dbflux_core::auth::{AuthProfile, AuthSessionState, UrlCallback};
 use dbflux_core::secrecy::ExposeSecret;
@@ -26,6 +27,30 @@ fn clickhouse_is_available_to_mcp_when_feature_enabled() {
         .get("clickhouse")
         .expect("clickhouse driver must be registered");
     assert_eq!(driver.driver_key(), "builtin:clickhouse");
+}
+
+#[test]
+#[cfg(feature = "trino")]
+fn trino_is_available_to_mcp_when_feature_enabled() {
+    assert_eq!(str_to_db_kind("Trino"), Some(dbflux_core::DbKind::Trino));
+
+    let registry = build_driver_registry();
+    let driver = registry
+        .get("trino")
+        .expect("trino driver must be registered");
+    assert_eq!(driver.driver_key(), "builtin:trino");
+}
+
+#[test]
+#[cfg(feature = "presto")]
+fn presto_is_available_to_mcp_when_feature_enabled() {
+    assert_eq!(str_to_db_kind("Presto"), Some(dbflux_core::DbKind::Presto));
+
+    let registry = build_driver_registry();
+    let driver = registry
+        .get("presto")
+        .expect("presto driver must be registered");
+    assert_eq!(driver.driver_key(), "builtin:presto");
 }
 
 struct ReflectingAuthProvider {
@@ -143,6 +168,10 @@ fn insert_profile(runtime: &StorageRuntime, name: &str) -> uuid::Uuid {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn load_profiles_keeps_inline_hooks_and_resolves_global_hook_bindings() {
     let (_temp_dir, runtime) = temp_runtime();
     let inline_profile_id = insert_profile(&runtime, "inline");
@@ -808,7 +837,7 @@ fn runtime_for_governance_tests(file_name: &str) -> McpRuntime {
         dbflux_audit::AuditService::new_sqlite(&path).expect("audit service should initialize");
     McpRuntime::new(
         audit,
-        Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
     )
 }
 

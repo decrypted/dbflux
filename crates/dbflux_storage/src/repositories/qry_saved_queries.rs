@@ -89,7 +89,7 @@ pub struct SavedQueryRepo {
 
 impl SavedQueryRepo {
     /// Creates a new repository wrapping the given shared connection.
-    pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
+    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self { conn }
     }
 
@@ -679,6 +679,10 @@ mod tests {
             suffix,
             std::process::id()
         ));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
         path
     }

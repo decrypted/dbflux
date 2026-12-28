@@ -27,7 +27,7 @@ crates/dbflux_driver_clickhouse/src/instance_catalog.rs:select_sql: constant (ra
 crates/dbflux_driver_clickhouse/src/instance_catalog.rs:select_sql: constant (raw_name from METRIC_DEFS)
 crates/dbflux_driver_clickhouse/src/instance_catalog.rs:select_sql: constant (raw_name from METRIC_DEFS)
 
-crates/dbflux_driver_duckdb/src/connection.rs:type_name: not SQL (type label from an Arrow list size)
+crates/dbflux_driver_duckdb/src/connection/mod.rs:type_name: not SQL (type label from an Arrow list size)
 crates/dbflux_driver_duckdb/src/dialect.rs:quote_identifier: quoting helper
 crates/dbflux_driver_duckdb/src/dialect.rs:value_to_literal: generated ([...] of rendered literals)
 crates/dbflux_driver_duckdb/src/driver.rs:restrict_external_access: generated ([...] of one value_to_literal literal)
@@ -49,55 +49,60 @@ crates/dbflux_driver_mongodb/src/query_generator.rs:collection_accessor: quoting
 crates/dbflux_driver_mongodb/src/query_generator.rs:render: generated ([...] of rendered values)
 crates/dbflux_driver_mongodb/src/query_generator.rs:shell_literal: generated ([...] of rendered literals)
 
-crates/dbflux_driver_mssql/src/driver.rs:collect_check_constraints: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:collect_unique_constraints: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:describe_table: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:fetch_columns: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:fetch_custom_types: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:fetch_foreign_keys: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:fetch_indexes: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:fetch_schema_foreign_keys: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:fetch_schema_indexes: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:get_schema_routines: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:mssql_bracket_identifier: quoting helper
-crates/dbflux_driver_mssql/src/driver.rs:table_creation_metadata: escaped inline (quotes doubled; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:validate_creation_metadata: not SQL (error message)
-crates/dbflux_driver_mssql/src/driver.rs:validate_creation_metadata: not SQL (error message)
-crates/dbflux_driver_mssql/src/driver.rs:validate_creation_metadata: not SQL (error message)
-crates/dbflux_driver_mssql/src/driver.rs:validate_creation_metadata: not SQL (error message)
-crates/dbflux_driver_mssql/src/driver.rs:view_details: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:collect_check_constraints: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:collect_unique_constraints: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:describe_table: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:fetch_columns: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:fetch_custom_types: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:fetch_foreign_keys: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:fetch_indexes: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:fetch_schema_foreign_keys: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:fetch_schema_indexes: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:get_schema_routines: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:mssql_bracket_identifier: quoting helper
+crates/dbflux_driver_mssql/src/driver/mod.rs:table_creation_metadata: escaped inline (quotes doubled; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:validate_creation_metadata: not SQL (error message)
+crates/dbflux_driver_mssql/src/driver/mod.rs:validate_creation_metadata: not SQL (error message)
+crates/dbflux_driver_mssql/src/driver/mod.rs:validate_creation_metadata: not SQL (error message)
+crates/dbflux_driver_mssql/src/driver/mod.rs:validate_creation_metadata: not SQL (error message)
+crates/dbflux_driver_mssql/src/driver/mod.rs:view_details: escaped inline (quotes doubled; T-SQL has no backslash escapes)
 crates/dbflux_driver_mssql/src/instance_catalog.rs:fetch_performance_counter: escaped inline (escape_mssql_literal)
 crates/dbflux_driver_mssql/src/instance_catalog.rs:fetch_ratio_counter: escaped inline (escape_mssql_literal)
 
-crates/dbflux_driver_mysql/src/driver.rs:mysql_quote_ident: quoting helper
+crates/dbflux_driver_mysql/src/driver/mod.rs:mysql_quote_ident: quoting helper
 crates/dbflux_driver_mysql/src/instance_catalog.rs:fetch_global_status_value: constant (var_name from PIVOTED_COUNTERS)
 
-crates/dbflux_driver_postgres/src/driver.rs:format_pg_array_literal: generated (ARRAY[...] of rendered literals)
-crates/dbflux_driver_postgres/src/driver.rs:format_pg_array_literal: generated (ARRAY[...] of rendered literals)
-crates/dbflux_driver_postgres/src/driver.rs:format_pg_array_literal: generated (ARRAY[...] of rendered literals)
-crates/dbflux_driver_postgres/src/driver.rs:format_pgvector_dense: generated ([...] of formatted floats)
-crates/dbflux_driver_postgres/src/driver.rs:pg_quote_ident: quoting helper
-crates/dbflux_driver_postgres/src/driver.rs:set_referential_integrity: constant (origin or replica)
+crates/dbflux_driver_postgres/src/driver/mod.rs:format_pg_array_literal: generated (ARRAY[...] of rendered literals)
+crates/dbflux_driver_postgres/src/driver/mod.rs:format_pg_array_literal: generated (ARRAY[...] of rendered literals)
+crates/dbflux_driver_postgres/src/driver/mod.rs:format_pg_array_literal: generated (ARRAY[...] of rendered literals)
+crates/dbflux_driver_postgres/src/driver/mod.rs:format_pgvector_dense: generated ([...] of formatted floats)
+crates/dbflux_driver_postgres/src/driver/mod.rs:pg_quote_ident: quoting helper
+crates/dbflux_driver_postgres/src/driver/mod.rs:set_referential_integrity: constant (origin or replica)
 crates/dbflux_driver_postgres/src/vector.rs:anchor_text: generated ([...] of numbers)
 
 crates/dbflux_driver_redis/src/command_generator.rs:escape_arg: quoting helper
-crates/dbflux_driver_redis/src/driver.rs:redis_value_to_display: not SQL (value preview)
-crates/dbflux_driver_redis/src/driver.rs:redis_value_to_display: not SQL (value preview)
+crates/dbflux_driver_redis/src/driver/mod.rs:redis_value_to_display: not SQL (value preview)
+crates/dbflux_driver_redis/src/driver/mod.rs:redis_value_to_display: not SQL (value preview)
 
 crates/dbflux_driver_redshift/src/dialect.rs:quote_identifier: quoting helper
 crates/dbflux_driver_redshift/src/dialect.rs:value_to_literal: generated ([...] of rendered literals, then quoted as one string)
 
 crates/dbflux_driver_s3/src/error_formatter.rs:detail_fragment: not SQL (error detail)
 
-crates/dbflux_driver_sqlite/src/driver.rs:fetch_dependents: escaped inline (quotes doubled; SQLite has no backslash escapes)
-crates/dbflux_driver_sqlite/src/driver.rs:rowid_pseudo_columns: escaped inline (quotes doubled)
+crates/dbflux_driver_sqlite/src/driver/mod.rs:rowid_pseudo_columns: escaped inline (quotes doubled)
 crates/dbflux_driver_sqlite/src/table_rebuild/syntax.rs:rename_table: escaped inline (quotes doubled)
 
 crates/dbflux_driver_turso/src/connection.rs:pragma: escaped inline (escape_string doubles quotes; SQLite has no backslash escapes)
 crates/dbflux_core/src/connection/uri/mod.rs:uri_host: not SQL (URI authority; brackets an IPv6 host)
-crates/dbflux_driver_mssql/src/driver.rs:mssql_column_lookup_sql: escaped inline (escape_string doubles quotes; T-SQL has no backslash escapes)
-crates/dbflux_driver_mssql/src/driver.rs:mssql_column_lookup_sql: escaped inline (escape_string doubles quotes; T-SQL has no backslash escapes)
-crates/dbflux_driver_mysql/src/driver.rs:mysql_generated_columns_sql: constant (GENERATED_COLUMN_NAME_PREFIX)
+crates/dbflux_driver_mssql/src/driver/mod.rs:mssql_column_lookup_sql: escaped inline (escape_string doubles quotes; T-SQL has no backslash escapes)
+crates/dbflux_driver_mssql/src/driver/mod.rs:mssql_column_lookup_sql: escaped inline (escape_string doubles quotes; T-SQL has no backslash escapes)
+crates/dbflux_driver_mysql/src/driver/mod.rs:mysql_generated_columns_sql: constant (GENERATED_COLUMN_NAME_PREFIX)
 crates/dbflux_driver_mssql/src/plan/condition.rs:column_text: not SQL (plan-node display text built from SHOWPLAN XML attributes, never executed)
 crates/dbflux_driver_mssql/src/plan/condition.rs:column_text: not SQL (plan-node display text built from SHOWPLAN XML attributes, never executed)
 crates/dbflux_driver_mysql/src/plan/mod.rs:container_node: not SQL (error message text)
+crates/dbflux_core/src/connection/transport.rs:linux_listening_sockets: not SQL (/proc fd link text)
+crates/dbflux_driver_dynamodb/src/driver.rs:execution_class_of_reading: not SQL (search text of a fixed operation name)
+crates/dbflux_driver_mysql/src/driver/declared_table.rs:declared_create_table_ddl: not SQL (error message)
+crates/dbflux_driver_postgres/src/driver/selected_schema.rs:search_path_with_schema_first: escaped inline (quotes doubled)
+crates/dbflux_driver_trino/src/dialect.rs:quote_identifier: quoting helper
+crates/dbflux_driver_trino/src/dialect.rs:value_to_literal: generated (ARRAY[...] of rendered literals)

@@ -138,6 +138,10 @@ fn cleanup_test_tables(conn: &dyn Connection) {
         "cancel_test",
         "transaction_test",
     ] {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = conn.execute(&QueryRequest::new(format!(
             "DROP TABLE IF EXISTS dbo.[{}]",
             table
@@ -967,6 +971,10 @@ fn mssql_keeps_the_row_behind_a_word_it_would_call() -> Result<(), DbError> {
 /// the row goes, and a read-only profile or MCP would have refused it.
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn mssql_rating_refuses_what_the_server_runs() -> Result<(), DbError> {
     containers::with_mssql_url(|uri| {
         let (connection, _) = connect_mssql(uri)?;

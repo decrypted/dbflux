@@ -374,6 +374,10 @@ async fn request_execution_refuses_execute_script() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn script_tools_refuse_to_change_hook_scripts() {
     let fixture = Fixture::new();
     let hook = fixture.write_script("hooks/pre.sh", "echo original");

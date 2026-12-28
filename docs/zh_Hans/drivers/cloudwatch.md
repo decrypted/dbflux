@@ -31,9 +31,11 @@ AWS CloudWatch Logs Insights 查询，源上下文由编辑器管理。
 - 指标目录可从连接的侧边栏树中浏览（指标 > 命名空间 > 指标）。点击某个指标叶子会打开一个已预填默认值的图表（平均值 / 5 分钟周期 / 跨所有维度聚合），并立即执行。图表文档中的选择器侧栏可用于细化维度、周期与统计方式。
 - 客户端身份：每个请求都以 `dbflux-<version>` 作为 AWS SDK 应用名，可在 CloudTrail 的 `userAgent` 字段中看到。
 - `CloudWatchLanguageService`（`language_service.rs`）如实反映了这三种查询面都是只读的：`detect_dangerous` 始终返回 `None`，`classify_execution` 始终报告 `Read`，而不会对 Logs Insights QL / PPL / OpenSearch SQL 文本套用 SQL 的危险查询启发式规则或 SQL 语法（这些方言都没有查询形状的变更或删除面；删除日志组/日志流属于管理 API 动作，而非查询）。
+- 守护进程模式（`dbflux-server`）：驱动声明 `PROVIDED_STREAM`，因此代理（该驱动在服务器上不能使用 SSH 隧道）会提供一条通往真实服务主机的流，不会打开任何本地监听端口。默认的严格出口模式服务器只接受按该主机名验证通过的 TLS。参见 `docs/HEADLESS_SERVER.md` 的 AWS drivers 一节。
 
 ## 限制
 
+- 导入的连接只有在导入预览中获得你的允许，才会保留命名配置文件或自定义端点，因为发往该端点的请求会用 AWS 凭据签名。
 - `execute` 在分派前，对语句超时以及指标查询上的行数上限返回 `NotSupported`。大于 10,000 的 Logs Insights 行数上限最多保留 10,000 行，即一页 `GetQueryResults` 的大小。不带行数上限的查询最多返回 1000 行，且从不标记为已截断。没有默认超时，也不保证服务端工作量受到限制。
 - `profile` 字段（AWS 具名配置文件）是一个 `AuthProfileRef` 表单字段。通用的可移植性接缝（`DbDriver::export_field_hint`）把所有 `AuthProfileRef` 字段映射为 `RequiredOnImport`，因此该字段值不会出现在任何导出的包中，接收方必须在导入时提供或创建匹配的认证配置文件。无需为此做针对特定驱动程序的覆盖。
 - 未实现查询取消；`cancel()` 返回 `NotSupported`。
@@ -48,3 +50,4 @@ AWS CloudWatch Logs Insights 查询，源上下文由编辑器管理。
 - 没有写入权限探测：`Connection::probe_write_privilege` 有意保持 trait 默认值（`WritePrivilege::Unknown`），因为可靠的检查需要 `iam:SimulatePrincipalPolicy`，而连接所用的角色通常不具备该权限。
 - 没有实例指标与实例检查器（未声明 `INSTANCE_METRICS`/`INSTANCE_INSPECTOR`）：CloudWatch Logs 自身的服务端指标属于 CloudWatch Metrics，因此再提供一个按驱动程序的 `InstanceCatalog` 只会重复这一层，而不是新增能力。
 - 没有 `QueryGenerator`：`Connection::query_generator()` 保持 trait 默认值（`None`）。Logs Insights QL、PPL 与 OpenSearch SQL 都是只读查询面，没有可供预览的变更/DDL 形状。
+- 在处于严格出口模式（`egress_tls = "true"`）的无头服务器上，自定义端点必须是带 DNS 主机名的 `https://` URL（不允许 IP 地址、`localhost` 或用户信息）；`AWS_ENDPOINT_URL*` 环境变量以及正在使用的 `~/.aws` 配置档中的 `endpoint_url`/`services` 条目会被拒绝；`credential_process` 会被拒绝；EC2 实例元数据与 ECS 容器凭据端点因为是明文 http 而不可用。仅当守护进程的 `egress_ca_file` 指定了私有证书颁发机构时才会信任它。在宽松模式下，自定义端点本身还可以使用 `http://`、IP 地址或 `localhost`，但绝不能是链路本地地址；对端点环境变量、`~/.aws` 端点和 `credential_process` 的拒绝仍然保留。

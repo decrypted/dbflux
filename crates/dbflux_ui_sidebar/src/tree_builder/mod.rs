@@ -23,6 +23,7 @@ fn apply_expansion_override_recursive(
 ) -> TreeItem {
     let item_id = item.id.to_string();
     let default_expanded = item.is_expanded();
+    let disabled = item.is_disabled();
 
     let mut children: Vec<TreeItem> = item
         .children
@@ -45,6 +46,7 @@ fn apply_expansion_override_recursive(
     TreeItem::new(item_id, item.label.clone())
         .children(children)
         .expanded(expanded)
+        .disabled(disabled)
 }
 
 impl Sidebar {
@@ -68,6 +70,26 @@ impl Sidebar {
     }
 
     pub(super) fn build_tree_items_with_overrides(&self, cx: &Context<Self>) -> Vec<TreeItem> {
+        let machine_rows = self.machines.read(cx).rows();
+        self.build_tree_items_for_machines(&machine_rows, cx)
+    }
+
+    /// The tree that is about to be installed. Only this path records the
+    /// machine rows it was built from: the panel observer compares against
+    /// them to decide whether the installed tree is stale, so a build that
+    /// is only counted or searched must not move them.
+    pub(super) fn build_installed_tree_items(&self, cx: &Context<Self>) -> Vec<TreeItem> {
+        let machine_rows = self.machines.read(cx).rows();
+        let items = self.build_tree_items_for_machines(&machine_rows, cx);
+        *self.machine_rows_in_tree.borrow_mut() = machine_rows;
+        items
+    }
+
+    fn build_tree_items_for_machines(
+        &self,
+        machine_rows: &[crate::machines::MachineRow],
+        cx: &Context<Self>,
+    ) -> Vec<TreeItem> {
         let items = Self::build_tree_items_with_errors(
             self.app_state.read(cx),
             &self.metric_fetch_errors,
@@ -86,21 +108,45 @@ impl Sidebar {
             .iter()
             .map(|(item, (key, _, _))| (item.clone(), key.clone()))
             .collect();
-        let items = items
-            .into_iter()
-            .map(|item| {
-                Self::with_table_details_status(
-                    item,
-                    state,
-                    &retries,
-                    &self.table_details_recovery,
-                    &self.recovered_table_databases,
-                    &known,
-                    state.metric_catalog_cache(),
-                    &self.metric_fetch_errors,
-                )
+        let decorate = |item| {
+            Self::with_table_details_status(
+                item,
+                state,
+                &retries,
+                &self.table_details_recovery,
+                &self.recovered_table_databases,
+                &known,
+                state.metric_catalog_cache(),
+                &self.metric_fetch_errors,
+            )
+        };
+        let items = items.into_iter().map(&decorate).collect();
+        let profile_items: HashMap<String, Vec<TreeItem>> = machine_rows
+            .iter()
+            .filter(|machine| machine.is_connected())
+            .map(|machine| {
+                let items = machine
+                    .visible_profiles()
+                    .iter()
+                    .flat_map(|profile| {
+                        Self::remote_profile_items(
+                            profile.local_id,
+                            &profile.name,
+                            state,
+                            &self.metric_fetch_errors,
+                            &self.instance_metrics_cache,
+                            &self.instance_inspectors_cache,
+                            &self.root_section_cache,
+                            &self.secret_path_cache,
+                        )
+                    })
+                    .map(&decorate)
+                    .collect();
+                (machine.id.clone(), items)
             })
             .collect();
+        let items =
+            crate::machines::tree::with_machines_and_profiles(items, machine_rows, &profile_items);
         let items = self.apply_expansion_overrides(items);
 
         if self.connections_search_query.trim().is_empty() {
@@ -108,6 +154,42 @@ impl Sidebar {
         }
 
         Self::apply_tree_filter(items, self.connections_search_query.trim())
+    }
+
+    /// The tree entries of one profile of a linked machine: the profile, with
+    /// its databases once connected, and the failed-connection block after a
+    /// failed attempt. They are the entries a local profile gets.
+    #[allow(clippy::too_many_arguments)]
+    fn remote_profile_items(
+        local_id: Uuid,
+        name: &str,
+        state: &AppStateEntity,
+        metric_fetch_errors: &HashMap<String, String>,
+        instance_metrics_cache: &HashMap<Uuid, Vec<dbflux_core::InstanceMetricDef>>,
+        instance_inspectors_cache: &HashMap<Uuid, Vec<dbflux_core::InstanceInspectorDef>>,
+        root_sections: &crate::root_sections::RootSectionCache,
+        secret_path_cache: &crate::secret_store::SecretPathCache,
+    ) -> Vec<TreeItem> {
+        let mut items = vec![match state.connections().get(&local_id) {
+            Some(connected) => Self::build_profile_item_with_errors(
+                &connected.profile,
+                state,
+                metric_fetch_errors,
+                instance_metrics_cache,
+                instance_inspectors_cache,
+                root_sections,
+                secret_path_cache,
+            ),
+            None => TreeItem::new(
+                SchemaNodeId::Profile {
+                    profile_id: local_id,
+                }
+                .to_string(),
+                name.to_string(),
+            ),
+        }];
+        items.extend(Self::build_connect_failure_rows(local_id, state));
+        items
     }
 
     fn contains_tree_item(item: &TreeItem, id: &str) -> bool {
@@ -119,6 +201,10 @@ impl Sidebar {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn with_table_details_status(
         item: TreeItem,
         state: &AppStateEntity,
@@ -472,11 +558,30 @@ impl Sidebar {
 
     pub(crate) fn apply_tree_filter(items: Vec<TreeItem>, query: &str) -> Vec<TreeItem> {
         let query = query.to_ascii_lowercase();
+        let mut matched_machines = HashSet::new();
+        let mut filtered = Vec::new();
 
-        items
-            .into_iter()
-            .filter_map(|item| Self::filter_tree_item(item, &query))
-            .collect()
+        for item in items {
+            // A machine's block follows its row as sibling entries with no
+            // label of their own, so they stay exactly when the row does.
+            if let Some((machine_id, _)) = crate::machines::tree::parse_detail_row_id(&item.id) {
+                if matched_machines.contains(&machine_id) {
+                    filtered.push(item);
+                }
+                continue;
+            }
+
+            let item_id = item.id.to_string();
+            let Some(kept) = Self::filter_tree_item(item, &query) else {
+                continue;
+            };
+            if let Ok(SchemaNodeId::Machine { machine_id }) = item_id.parse::<SchemaNodeId>() {
+                matched_machines.insert(machine_id);
+            }
+            filtered.push(kept);
+        }
+
+        filtered
     }
 
     fn filter_tree_item(item: TreeItem, query: &str) -> Option<TreeItem> {
@@ -484,13 +589,15 @@ impl Sidebar {
         let item_label = item.label.clone();
         let item_expanded = item.is_expanded();
         let item_matches = item_label.to_string().to_ascii_lowercase().contains(query);
+        let item_disabled = item.is_disabled();
         let original_children = item.children;
 
         if item_matches {
             return Some(
                 TreeItem::new(item_id, item_label)
                     .expanded(item_expanded)
-                    .children(original_children),
+                    .children(original_children)
+                    .disabled(item_disabled),
             );
         }
 
@@ -506,7 +613,8 @@ impl Sidebar {
         Some(
             TreeItem::new(item_id, item_label)
                 .expanded(true)
-                .children(children),
+                .children(children)
+                .disabled(item_disabled),
         )
     }
 
@@ -734,6 +842,10 @@ impl Sidebar {
             .collect()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_profile_item_with_errors(
         profile: &dbflux_core::ConnectionProfile,
         state: &AppStateEntity,
@@ -1323,7 +1435,11 @@ impl Sidebar {
     pub(super) fn find_item_index(&self, item_id: &str, cx: &Context<Self>) -> Option<usize> {
         match self.active_tab {
             SidebarTab::Connections => {
-                let items = self.build_tree_items_with_overrides(cx);
+                // The index lands in the installed tree, so it is resolved
+                // against the machine rows that tree was built from, not the
+                // live ones a link-state update may already have changed.
+                let installed_rows = self.machine_rows_in_tree.borrow().clone();
+                let items = self.build_tree_items_for_machines(&installed_rows, cx);
                 Self::find_item_index_in_tree(&items, item_id, &mut 0)
             }
             SidebarTab::Scripts => {
@@ -1490,6 +1606,10 @@ impl Sidebar {
         TreeItem::new(retry_sentinel_id.to_string(), label)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_collection_item(
         profile_id: Uuid,
         database_name: &str,
@@ -2056,6 +2176,10 @@ mod keyspace_plan_tests {
 }
 
 /// Render shared relational identity with sidebar-local chrome and details.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn build_projected_relational_children(
     projection: &dbflux_ui_base::object_tree::ProjectedDatabase<'_>,
     connected: &dbflux_core::ConnectedProfile,
@@ -2066,9 +2190,14 @@ fn build_projected_relational_children(
     use dbflux_ui_base::object_tree::{ObjectTreeKey, ObjectTreeNode};
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn content(
         nodes: &[ObjectTreeNode],
         projection: &dbflux_ui_base::object_tree::ProjectedDatabase<'_>,
+        table_lookup: &dbflux_ui_base::object_tree::TableLookup<'_>,
         connected: &dbflux_core::ConnectedProfile,
         profile_id: Uuid,
         database: &str,
@@ -2080,16 +2209,20 @@ fn build_projected_relational_children(
         let tables: Vec<_> = nodes
             .iter()
             .filter_map(|node| match &node.key {
-                ObjectTreeKey::Table { .. } => projection.table(&node.key).map(|table| {
-                    Sidebar::build_table_item(
-                        profile_id,
-                        displayed_database,
-                        schema_name,
-                        table,
-                        &connected.table_details,
-                        &connected.dependents_cache,
-                    )
-                }),
+                // `nodes` are this projection's own, so the lookup needs no
+                // tree search to scope the key.
+                ObjectTreeKey::Table { schema, table, .. } => table_lookup
+                    .get(&(schema.as_deref(), table.as_str()))
+                    .map(|table| {
+                        Sidebar::build_table_item(
+                            profile_id,
+                            displayed_database,
+                            schema_name,
+                            table,
+                            &connected.table_details,
+                            &connected.dependents_cache,
+                        )
+                    }),
                 _ => None,
             })
             .collect();
@@ -2223,6 +2356,7 @@ fn build_projected_relational_children(
         return Vec::new();
     };
     let nodes = &projection.node.children;
+    let table_lookup = projection.table_lookup();
     // Unnamed primary snapshots keep the projected database identity for metadata,
     // while schema-scoped sidebar caches retain their historical context.
     let cache_database = if displayed_database.is_none() && database.is_empty() {
@@ -2252,6 +2386,7 @@ fn build_projected_relational_children(
         return content(
             nodes,
             projection,
+            &table_lookup,
             connected,
             *profile_id,
             cache_database,
@@ -2269,6 +2404,7 @@ fn build_projected_relational_children(
         return content(
             &nodes[0].children,
             projection,
+            &table_lookup,
             connected,
             *profile_id,
             cache_database,
@@ -2295,6 +2431,7 @@ fn build_projected_relational_children(
                 .children(content(
                     &node.children,
                     projection,
+                    &table_lookup,
                     connected,
                     *profile_id,
                     cache_database,
@@ -2320,6 +2457,7 @@ fn build_projected_relational_children(
         let direct_items = content(
             &direct,
             projection,
+            &table_lookup,
             connected,
             *profile_id,
             cache_database,
@@ -3255,6 +3393,16 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn expansion_overrides_keep_a_disabled_entry_disabled() {
+        let items = vec![TreeItem::new("machine-detail|m1|0", "").disabled(true)];
+
+        let items =
+            super::apply_expansion_overrides_to_items(items, &HashMap::new(), &HashSet::new());
+
+        assert!(items[0].is_disabled());
+    }
+
+    #[test]
     fn metric_namespaces_render_from_cache() {
         use dbflux_app::MetricCatalogCache;
         use dbflux_core::{MetricNamespace, SchemaNodeId};
@@ -3852,18 +4000,12 @@ mod tests {
 
         // Insert a row into cfg_connection_profiles so that FK constraints
         // on viz_dashboards.profile_id and viz_saved_charts.profile_id succeed.
-        {
-            let conn = rt
-                .viz_connection()
-                .expect("viz connection should open in test");
-            let guard = conn.lock().unwrap();
-            guard
-                .execute(
-                    "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-                    rusqlite::params![profile_id.to_string(), "test"],
-                )
-                .unwrap();
-        }
+        dbflux_storage::test_support::insert_connection_profile(
+            &rt,
+            &profile_id.to_string(),
+            "test",
+        )
+        .unwrap();
 
         let state = dbflux_ui_base::AppStateEntity::new_with_storage_runtime(rt)
             .expect("test storage setup");
@@ -4381,6 +4523,81 @@ mod tests {
     }
 
     #[test]
+    fn a_machines_profile_is_one_row_named_after_it_until_it_is_connected() {
+        let state = dbflux_ui_base::app_state_entity::AppStateEntity::new_with_storage_runtime(
+            dbflux_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage"),
+        )
+        .expect("app state");
+        let id = Uuid::new_v4();
+
+        let items = Sidebar::remote_profile_items(
+            id,
+            "shop-eu",
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &Default::default(),
+            &Default::default(),
+        );
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].id.to_string(),
+            dbflux_core::SchemaNodeId::Profile { profile_id: id }.to_string()
+        );
+        assert_eq!(items[0].label.as_ref(), "shop-eu");
+        assert!(items[0].children.is_empty());
+    }
+
+    #[test]
+    fn a_connected_machine_profile_lists_its_databases_like_a_local_one() {
+        use dbflux_core::{DatabaseInfo, DriverCapabilities, RelationalSchema, SchemaSnapshot};
+
+        let id = Uuid::new_v4();
+        let mut connected = make_connected_profile(id, DriverCapabilities::SCHEMAS);
+        connected.profile.id = id;
+        connected.profile.name = "shop-eu".to_string();
+        connected.schema = Some(SchemaSnapshot::relational(RelationalSchema {
+            databases: ["shop", "analytics"]
+                .into_iter()
+                .map(|name| DatabaseInfo {
+                    name: name.to_string(),
+                    is_current: name == "shop",
+                })
+                .collect(),
+            current_database: None,
+            schemas: Vec::new(),
+            tables: Vec::new(),
+            views: Vec::new(),
+        }));
+        let profile = connected.profile.clone();
+        let mut state = dbflux_ui_base::app_state_entity::AppStateEntity::new_with_storage_runtime(
+            dbflux_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage"),
+        )
+        .expect("app state");
+        state.connections_mut().insert(id, connected);
+        let _ = profile;
+
+        let items = Sidebar::remote_profile_items(
+            id,
+            "shop-eu",
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &Default::default(),
+            &Default::default(),
+        );
+
+        assert_eq!(items.len(), 1);
+        assert!(
+            !items[0].children.is_empty(),
+            "the connected profile shows its databases"
+        );
+    }
+
+    #[test]
     fn simple_navigator_view_lists_databases_directly_under_the_connection() {
         use dbflux_core::{
             DatabaseInfo, DbSchemaInfo, DriverCapabilities, NavigatorView, RelationalSchema,
@@ -4725,6 +4942,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn lazy_database_expansion_overrides_are_scoped_to_database_schema_parents() {
         use dbflux_core::{DbSchemaInfo, SchemaNodeId, SchemaSnapshot, ViewInfo};
 
@@ -4852,6 +5073,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn lazy_database_children_use_fetched_schema_groups_and_cache_identity() {
         use dbflux_core::{
             CustomTypeKind, DbSchemaInfo, RelationalSchema, SchemaCacheKey, SchemaNodeId,

@@ -163,6 +163,10 @@ impl DataGridPanel {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_column_chooser(
         &self,
         chooser: &ColumnChooser,
@@ -307,7 +311,7 @@ impl DataGridPanel {
                                 .debug_selector(|| "column-chooser".to_string())
                                 .w(CHOOSER_WIDTH)
                                 .occlude()
-                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(
                                     div()
                                         .id("column-chooser-rows")

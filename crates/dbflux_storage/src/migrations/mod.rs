@@ -33,6 +33,7 @@ use log::info;
 use rusqlite::{Connection, Transaction};
 
 use crate::error::StorageError;
+use crate::repositories::audit_chain;
 
 // ---------------------------------------------------------------------------
 // Migration trait and error types
@@ -98,7 +99,7 @@ impl From<rusqlite::Error> for MigrationError {
 /// - Contains all DDL in `run()` that creates/modifies schema
 ///
 /// Migrations are idempotent by nature (CREATE TABLE IF NOT EXISTS etc.).
-pub trait Migration: Send {
+pub(crate) trait Migration: Send {
     /// Returns the unique name of this migration.
     ///
     /// Must match the filename prefix (e.g., `001_initial` for `001_initial.rs`).
@@ -123,13 +124,13 @@ pub trait Migration: Send {
 /// let registry = MigrationRegistry::new();
 /// registry.run_all(&conn)?;
 /// ```
-pub struct MigrationRegistry {
+pub(crate) struct MigrationRegistry {
     migrations: Vec<Box<dyn Migration>>,
 }
 
 impl MigrationRegistry {
     /// Creates a new registry with all registered migrations.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut registry = Self {
             migrations: Vec::new(),
         };
@@ -209,13 +210,20 @@ impl MigrationRegistry {
         registry.register(mod_063_viz_saved_chart_context::MigrationImpl);
         registry.register(mod_064_general_settings_grid_copy_protect_formulas::MigrationImpl);
         registry.register(mod_065_pal_object_index::MigrationImpl);
+        registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
+        registry.register(mod_055_general_settings_key_hints::MigrationImpl);
+        registry.register(mod_056_cfg_environments::MigrationImpl);
+        registry.register(mod_057_aud_audit_hash_chain::MigrationImpl);
+        registry.register(mod_058_cfg_linked_machines::MigrationImpl);
+        registry.register(mod_059_cfg_server_identity::MigrationImpl);
+        registry.register(mod_060_cfg_proxy_ca_certificate::MigrationImpl);
         registry
     }
 
     /// Registers a migration with the registry.
     ///
     /// Migrations are executed in the order they are registered.
-    pub fn register<M: Migration + 'static>(&mut self, migration: M) {
+    pub(crate) fn register<M: Migration + 'static>(&mut self, migration: M) {
         self.migrations.push(Box::new(migration));
     }
 
@@ -235,14 +243,16 @@ impl MigrationRegistry {
     /// Returns [`MigrationError`] if:
     /// - A database error occurs while checking applied migrations
     /// - A migration's `run()` method returns an error
-    pub fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
-        let mut remaining_migrations = {
-            let outer_tx =
-                conn.unchecked_transaction()
-                    .map_err(|source| MigrationError::Sqlite {
-                        path: conn_path(conn),
-                        source,
-                    })?;
+    pub(crate) fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
+        if self.nothing_pending(conn)? {
+            return finish_audit_backfill(conn);
+        }
+
+        let remaining_migrations = {
+            let outer_tx = begin_immediate(conn).map_err(|source| MigrationError::Sqlite {
+                path: conn_path(conn),
+                source,
+            })?;
 
             self.ensure_sys_migrations(&outer_tx)?;
 
@@ -306,17 +316,44 @@ impl MigrationRegistry {
             pending
         };
 
-        for migration in remaining_migrations.drain(..) {
+        self.apply_remaining(conn, remaining_migrations)?;
+
+        finish_audit_backfill(conn)
+    }
+
+    /// Applies `remaining` one migration per write transaction. The list was
+    /// read before this connection held the lock, so each migration is looked
+    /// up again under its own lock: another process may have recorded it in
+    /// between, and running it twice fails on the unique name.
+    fn apply_remaining(
+        &self,
+        connection: &Connection,
+        remaining: Vec<&dyn Migration>,
+    ) -> Result<(), MigrationError> {
+        for migration in remaining {
             let name = migration.name();
 
-            info!("MigrationRegistry: applying migration '{}'", name);
+            let tx = begin_immediate(connection).map_err(|source| MigrationError::Sqlite {
+                path: conn_path(connection),
+                source,
+            })?;
 
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|source| MigrationError::Sqlite {
-                    path: conn_path(conn),
-                    source,
-                })?;
+            let applied =
+                self.get_applied_migrations(&tx)
+                    .map_err(|source| MigrationError::Sqlite {
+                        path: conn_path(connection),
+                        source,
+                    })?;
+
+            if applied.contains(name) {
+                info!(
+                    "MigrationRegistry: '{}' was applied by another process",
+                    name
+                );
+                continue;
+            }
+
+            info!("MigrationRegistry: applying migration '{}'", name);
 
             migration.run(&tx)?;
 
@@ -325,12 +362,12 @@ impl MigrationRegistry {
                 rusqlite::params![name],
             )
             .map_err(|source| MigrationError::Sqlite {
-                path: conn_path(conn),
+                path: conn_path(connection),
                 source,
             })?;
 
             tx.commit().map_err(|source| MigrationError::Sqlite {
-                path: conn_path(conn),
+                path: conn_path(connection),
                 source,
             })?;
 
@@ -340,8 +377,45 @@ impl MigrationRegistry {
         Ok(())
     }
 
+    /// Whether every registered migration is recorded, read without the write
+    /// lock: opening a current database must not wait on, or fail because of,
+    /// a writer that holds the lock. A migration that is pending is checked
+    /// again once `run_all` holds the lock.
+    fn nothing_pending(&self, connection: &Connection) -> Result<bool, MigrationError> {
+        let sqlite_error = |source| MigrationError::Sqlite {
+            path: conn_path(connection),
+            source,
+        };
+
+        let table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'sys_migrations')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+
+        if !table_exists {
+            return Ok(false);
+        }
+
+        let applied = self
+            .get_applied_migrations(connection)
+            .map_err(sqlite_error)?;
+
+        Ok(self
+            .migrations
+            .iter()
+            .all(|migration| applied.contains(migration.name())))
+    }
+
     /// Returns a list of migrations that have not yet been applied.
-    pub fn get_pending(&self, conn: &Connection) -> Result<Vec<&dyn Migration>, MigrationError> {
+    #[cfg(test)]
+    pub(crate) fn get_pending(
+        &self,
+        conn: &Connection,
+    ) -> Result<Vec<&dyn Migration>, MigrationError> {
         self.ensure_sys_migrations(conn)?;
 
         let applied: std::collections::HashSet<String> = self
@@ -389,13 +463,39 @@ impl MigrationRegistry {
     }
 }
 
+/// Takes the write lock before the runner reads anything. A deferred
+/// transaction that read `sys_migrations` and then writes fails with
+/// `database is locked` when another process committed in between, because
+/// SQLite cannot upgrade a stale WAL snapshot; migrations that inspect the
+/// schema before altering it (057) need the lock held across both steps.
+fn begin_immediate(connection: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+}
+
+/// Chains the audit rows that predate the hash chain, a batch per write
+/// transaction, when migration 057 or an earlier run left that unfinished.
+fn finish_audit_backfill(connection: &Connection) -> Result<(), MigrationError> {
+    let failed = |details: String| MigrationError::Failed {
+        name: "057_aud_audit_hash_chain".to_string(),
+        details,
+    };
+
+    if !audit_chain::backfill_in_progress(connection).map_err(|error| failed(error.to_string()))? {
+        return Ok(());
+    }
+
+    info!("MigrationRegistry: chaining the audit rows that predate the hash chain");
+
+    audit_chain::finish_backfill(connection, None).map_err(|error| failed(error.to_string()))
+}
+
 impl Default for MigrationRegistry {
     fn default() -> Self {
         Self::new()
     }
 }
 
-pub mod aud_schema;
+pub(crate) mod aud_schema;
 mod mod_001_initial;
 mod mod_002_audit_extended;
 mod mod_003_audit_settings;
@@ -457,39 +557,25 @@ mod mod_052_general_settings_grid_copy_column_names;
 mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
 mod mod_054_general_settings_grid_review_before_save;
+mod mod_054_general_settings_reduce_motion;
+mod mod_055_general_settings_key_hints;
+mod mod_056_cfg_environments;
 mod mod_056_general_settings_grid_filter_autoquote;
+mod mod_057_aud_audit_hash_chain;
+mod mod_058_cfg_linked_machines;
 mod mod_058_general_settings_grid_header_click_sorts;
+mod mod_059_cfg_server_identity;
 mod mod_059_connection_profile_driver_params;
+mod mod_060_cfg_proxy_ca_certificate;
 mod mod_061_general_settings_max_concurrent_queries;
 mod mod_062_general_settings_ssh_accept_new_host_keys;
 mod mod_063_viz_saved_chart_context;
 mod mod_064_general_settings_grid_copy_protect_formulas;
 mod mod_065_pal_object_index;
 
-pub use mod_001_initial::MigrationImpl;
-pub use mod_002_audit_extended::MigrationImpl as MigrationImplAuditExtended;
-pub use mod_003_audit_settings::MigrationImpl as MigrationImplAuditSettings;
-pub use mod_004_audit_saved_filters::MigrationImpl as MigrationImplAuditSavedFilters;
-pub use mod_005_rpc_service_kind::MigrationImpl as MigrationImplRpcServiceKind;
-pub use mod_006_rpc_service_api_contract::MigrationImpl as MigrationImplRpcServiceApiContract;
-pub use mod_007_session_exec_ctx_json::MigrationImpl as MigrationImplSessionExecCtxJson;
-pub use mod_008_general_settings_style::MigrationImpl as MigrationImplGeneralSettingsStyle;
-pub use mod_010_aws_reflect_migration_flag::MigrationImpl as MigrationImplAwsReflectMigrationFlag;
-
 // ---------------------------------------------------------------------------
 // Database verification utilities
 // ---------------------------------------------------------------------------
-
-/// Verifies database integrity using `PRAGMA integrity_check`.
-pub fn verify_integrity(conn: &Connection) -> Result<bool, StorageError> {
-    let result: String = conn
-        .pragma_query_value(None, "integrity_check", |row| row.get(0))
-        .map_err(|source| StorageError::Sqlite {
-            path: conn_path(conn),
-            source,
-        })?;
-    Ok(result == "ok")
-}
 
 /// Records, for the migrations of the current run, whether the database
 /// already held applied migrations when the run started, that is, whether this
@@ -548,6 +634,29 @@ fn conn_path(conn: &Connection) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    mod aud_schema_tests;
+    mod audit_hash_chain_migration_057;
+    mod audit_settings_migration_014;
+    mod concurrent_pending_migrations;
+    mod editor_row_limit_migration;
+    mod general_settings_fonts_migration;
+    mod general_settings_inspector_width_migration;
+    mod general_settings_key_hints_migration;
+    mod general_settings_scrollbar_visibility_migration;
+    mod get_applied_migrations_tests;
+    mod grid_copy_column_names_migration;
+    mod grid_copy_protect_formulas_migration;
+    mod grid_filter_autoquote_migration;
+    mod grid_fk_labels_migration;
+    mod grid_header_click_sorts_migration;
+    mod grid_pk_sort_desc_migration;
+    mod grid_review_before_save_migration;
+    mod max_concurrent_queries_migration;
+    mod proxy_ca_certificate_migration;
+    mod qry_saved_queries_migration;
+    mod session_tab_view_state_migration;
+    mod ssh_accept_new_host_keys_migration;
+    mod viz_saved_chart_context_migration;
     use super::*;
     use rusqlite::Connection;
 
@@ -588,6 +697,10 @@ mod tests {
     #[test]
     fn test_run_all_idempotent() {
         let temp_dir = temp_dir("idempotent");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -618,12 +731,24 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn test_run_all_creates_all_tables() {
         let temp_dir = temp_dir("tables");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -738,12 +863,20 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_get_pending_returns_unapplied() {
         let temp_dir = temp_dir("pending");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -774,12 +907,20 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_verification_passes() {
         let temp_dir = std::env::temp_dir().join("dbflux_migration_verify");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -817,12 +958,20 @@ mod tests {
         }
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_run_all_adds_service_kind_column_to_cfg_services() {
         let temp_dir = temp_dir("service_kind_column");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -834,12 +983,20 @@ mod tests {
         assert!(columns.contains("service_kind"));
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_pending_service_kind_migration_upgrades_legacy_rows_to_driver() {
         let temp_dir = temp_dir("service_kind_legacy");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -902,12 +1059,20 @@ mod tests {
         assert_eq!(service_kind, "driver");
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_session_exec_ctx_json_migration_skips_when_session_tabs_table_is_absent() {
         let temp_dir = temp_dir("exec_ctx_json_missing_table");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -932,12 +1097,20 @@ mod tests {
         assert_eq!(applied, 1);
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_010_all_viz_tables_present() {
         let temp_dir = temp_dir("010_viz_tables");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -961,12 +1134,20 @@ mod tests {
         }
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_010_idempotent_rerun() {
         let temp_dir = temp_dir("010_idempotent");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -993,6 +1174,10 @@ mod tests {
         }
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
@@ -1014,6 +1199,10 @@ mod tests {
     #[test]
     fn test_first_migration_failure_rolls_back_sys_table() {
         let temp_dir = temp_dir("first_fail_rollback");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1039,12 +1228,20 @@ mod tests {
         );
 
         drop(conn2);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_run_all_recovers_from_partial_first_migration_crash() {
         let temp_dir = temp_dir("partial_crash");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1071,6 +1268,10 @@ mod tests {
         assert_eq!(count, registry.migrations.len() as i64);
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
@@ -1084,6 +1285,10 @@ mod tests {
     #[test]
     fn test_023_profile_hook_interpreter_upgrades_and_is_idempotent() {
         let temp_dir = temp_dir("023_profile_hook_interpreter");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1118,12 +1323,20 @@ mod tests {
         assert_eq!(applied, 1);
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_046_existing_profiles_load_as_not_read_only() {
         let temp_dir = temp_dir("046_connection_profile_read_only");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1153,12 +1366,122 @@ mod tests {
             .expect("rerun profile schema upgrade");
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_056_existing_profiles_keep_environment_and_no_override() {
+        let temp_dir = temp_dir("056_cfg_environments");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("test.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let registry = MigrationRegistry::new();
+        registry.run_all(&conn).expect("create schema");
+        conn.execute_batch(
+            "ALTER TABLE cfg_connection_profiles DROP COLUMN custom_environment_id;
+             ALTER TABLE cfg_connection_profiles DROP COLUMN environment_rule_override;
+             DROP TABLE cfg_environments;
+             DELETE FROM sys_migrations WHERE name = '056_cfg_environments';
+             INSERT INTO cfg_connection_profiles (id, name, environment)
+                 VALUES ('legacy', 'Legacy', 'production');",
+        )
+        .expect("restore pre-056 schema with an existing profile");
+
+        registry.run_all(&conn).expect("upgrade schema");
+        let row: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT environment, custom_environment_id, environment_rule_override
+                 FROM cfg_connection_profiles WHERE id = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read the migrated profile");
+        assert_eq!(row, (Some("production".to_string()), None, None));
+
+        let rules: Vec<(String, String)> = conn
+            .prepare("SELECT id, rule FROM cfg_environments ORDER BY position")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rules,
+            [
+                ("development".to_string(), "none".to_string()),
+                ("staging".to_string(), "none".to_string()),
+                ("production".to_string(), "none".to_string()),
+            ]
+        );
+
+        registry.run_all(&conn).expect("rerun schema upgrade");
+
+        drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_056_rerun_keeps_user_edited_built_in_rule() {
+        let temp_dir = temp_dir("056_rerun_keeps_rule");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("test.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let registry = MigrationRegistry::new();
+        registry.run_all(&conn).expect("create schema");
+        conn.execute_batch(
+            "UPDATE cfg_environments SET rule = 'read_only' WHERE id = 'production';
+             DELETE FROM sys_migrations WHERE name = '056_cfg_environments';",
+        )
+        .expect("edit the production rule and forget the migration");
+
+        registry.run_all(&conn).expect("rerun schema upgrade");
+        let rule: String = conn
+            .query_row(
+                "SELECT rule FROM cfg_environments WHERE id = 'production'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the production rule");
+        assert_eq!(
+            rule, "read_only",
+            "a rerun must not reset a rule the user set"
+        );
+
+        drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_049_existing_profiles_do_not_connect_on_startup() {
         let temp_dir = temp_dir("049_connection_profile_connect_on_startup");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test's own temporary files"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1191,12 +1514,20 @@ mod tests {
             .expect("rerun profile schema upgrade");
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test's own temporary files"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
     fn test_059_driver_params_table_cascades_with_its_profile() {
         let temp_dir = temp_dir("059_connection_profile_driver_params");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test's own temporary files"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1250,12 +1581,24 @@ mod tests {
             .expect("rerun profile schema upgrade");
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test's own temporary files"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn test_migration_name_order_invariant() {
         let temp_dir = temp_dir("name_order");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("test.db");
@@ -1333,6 +1676,13 @@ mod tests {
             "063_viz_saved_chart_context",
             "064_general_settings_grid_copy_protect_formulas",
             "065_pal_object_index",
+            "054_general_settings_reduce_motion",
+            "055_general_settings_key_hints",
+            "056_cfg_environments",
+            "057_aud_audit_hash_chain",
+            "058_cfg_linked_machines",
+            "059_cfg_server_identity",
+            "060_cfg_proxy_ca_certificate",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();
@@ -1345,6 +1695,10 @@ mod tests {
         );
 
         drop(conn);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 }

@@ -29,7 +29,9 @@ use dbflux_components::controls::{
 use dbflux_components::modals::ModalFocus;
 use dbflux_components::saved_chart::{SavedChartRefreshPolicy, TimeRangePreset};
 use dbflux_core::RefreshPolicy;
+use dbflux_ui_base::dashboard_manager::writes as dashboard_writes;
 use dbflux_ui_base::toast::Toast;
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use dbflux_ui_base::{AppStateChanged, AppStateEntity, DashboardPanel, DashboardPanelDraft};
 use gpui::prelude::*;
 use gpui::{
@@ -187,6 +189,36 @@ pub enum DashboardPanelSlot {
 }
 
 impl DashboardPanelSlot {
+    /// Whether `self` and `other` are the same panel: the same live entity for
+    /// chart and inspector slots, the same content and place for the others.
+    fn is_same_panel(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Loaded { panel: a, .. }, Self::Loaded { panel: b, .. }) => a == b,
+            (Self::Inspector { entity: a, .. }, Self::Inspector { entity: b, .. }) => a == b,
+            (
+                Self::Orphan {
+                    saved_chart_id: a,
+                    grid_pos: pa,
+                },
+                Self::Orphan {
+                    saved_chart_id: b,
+                    grid_pos: pb,
+                },
+            ) => a == b && pa == pb,
+            (
+                Self::Divider {
+                    markdown: a,
+                    grid_pos: pa,
+                },
+                Self::Divider {
+                    markdown: b,
+                    grid_pos: pb,
+                },
+            ) => a == b && pa == pb,
+            _ => false,
+        }
+    }
+
     /// Returns the grid position, regardless of slot variant.
     pub fn grid_pos(&self) -> PanelGridPos {
         match self {
@@ -204,6 +236,69 @@ impl DashboardPanelSlot {
             Self::Inspector { entity, .. } => Some(entity.entity_id()),
             Self::Orphan { .. } | Self::Divider { .. } => None,
         }
+    }
+
+    fn set_grid_pos(&mut self, new_pos: PanelGridPos) {
+        match self {
+            Self::Loaded { grid_pos, .. }
+            | Self::Orphan { grid_pos, .. }
+            | Self::Divider { grid_pos, .. }
+            | Self::Inspector { grid_pos, .. } => *grid_pos = new_pos,
+        }
+    }
+}
+
+/// Takes one unclaimed slot of `key`, if the view has one left.
+fn claim_slot(unclaimed: &mut std::collections::HashMap<String, usize>, key: &str) -> bool {
+    match unclaimed.get_mut(key) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Reports the failed write of dashboard `name`. This is the first catch site
+/// of the error: the callers above never report it again.
+fn report_save_failure(name: &str, error: dbflux_storage::error::StorageError, cx: &mut gpui::App) {
+    report_error(
+        UserFacingError::new(
+            ErrorKind::Storage,
+            dbflux_i18n::t!(
+                "charts.error.save_dashboard_failed",
+                name = name,
+                message = error.to_string()
+            ),
+        ),
+        cx,
+    );
+}
+
+fn report_position_failure(error: dbflux_storage::error::StorageError, cx: &mut gpui::App) {
+    report_error(
+        UserFacingError::new(
+            ErrorKind::Storage,
+            dbflux_i18n::t!(
+                "document.dashboard.toast.save_position_failed",
+                message = error.to_string()
+            ),
+        ),
+        cx,
+    );
+}
+
+/// Redraws `document` once a layout write landed, or reports why it failed.
+fn notify_after_write(
+    document: &gpui::WeakEntity<DashboardDocument>,
+    name: &str,
+    result: Result<(), dbflux_storage::error::StorageError>,
+    cx: &mut gpui::App,
+) {
+    document.update(cx, |_, cx| cx.notify()).ok();
+
+    if let Err(error) = result {
+        report_save_failure(name, error, cx);
     }
 }
 
@@ -342,6 +437,14 @@ pub struct DashboardDocument {
     /// when the policy is `Off` / `OnOpen`.
     _refresh_timer: Option<Task<()>>,
 
+    /// Panel removals requested and not settled. While one is in flight the
+    /// view still shows the panel, so index-addressed edits would address a
+    /// different panel than the write built on the post-removal panels.
+    pending_removals: u32,
+
+    /// A reconcile was skipped because a removal was pending.
+    reconcile_skipped: bool,
+
     /// Refresh-policy `Dropdown` entity rendered in the toolbar. Wired through
     /// `set_shared_refresh_policy` on `DropdownSelectionChanged`.
     pub(crate) refresh_dropdown: Entity<Dropdown>,
@@ -376,6 +479,10 @@ impl DashboardDocument {
     /// The dashboard grid is fixed at 12 columns. A lower `viz_dashboards.grid_columns`
     /// is dealt with before a dashboard opens, by `DashboardManager::move_to_12_columns`.
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         dashboard_id: Uuid,
         title: String,
@@ -582,6 +689,8 @@ impl DashboardDocument {
             pending_panels_sync: false,
             pending_refresh_timer_init: true,
             _refresh_timer: None,
+            pending_removals: 0,
+            reconcile_skipped: false,
             refresh_dropdown,
             pending_configure_panel_index: None,
             configure_focus: ModalFocus::new(cx),
@@ -1101,61 +1210,235 @@ impl DashboardDocument {
             return;
         }
 
-        let dashboard_id = self.dashboard_id;
-        let result = self.app_state.update(cx, |state, _cx| {
-            state
-                .dashboards
-                .rename_dashboard(dashboard_id, trimmed.clone())
-        });
+        let document = cx.weak_entity();
+        let name = self.title.clone();
+        let requested = dashboard_writes::rename_dashboard(
+            &self.app_state,
+            self.dashboard_id,
+            trimmed.clone(),
+            cx,
+            move |result, cx| {
+                let Err(error) = result else {
+                    return;
+                };
 
-        if let Ok(()) = result {
+                document
+                    .update(cx, |this, cx| {
+                        this.restore_dashboard_row_from_manager(cx);
+                    })
+                    .ok();
+                report_save_failure(&name, error, cx);
+            },
+        );
+
+        // A refused request (unknown dashboard) changes nothing, as before.
+        if requested.is_ok() {
             self.title = trimmed;
             cx.emit(DocumentEvent::MetaChanged);
         }
     }
 
-    /// Remove the panel at slot `panel_index`.
+    /// Puts the dashboard-level values the view shows (title, shared time
+    /// range, refresh policy) back to what the manager holds, including
+    /// writes still waiting for their turn. A failed write calls this, so two
+    /// failures in a row never roll back to a value that was never stored.
+    fn restore_dashboard_row_from_manager(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .app_state
+            .read(cx)
+            .dashboards
+            .latest_dashboard(self.dashboard_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        if self.title != row.name {
+            self.title = row.name;
+            cx.emit(DocumentEvent::MetaChanged);
+        }
+        self.shared_time_range_preset = row.shared_time_range_preset;
+
+        if self.shared_refresh_policy != row.shared_refresh_policy {
+            self.shared_refresh_policy = row.shared_refresh_policy;
+            self.update_refresh_timer(cx);
+        }
+
+        cx.notify();
+    }
+
+    /// Remove the panel at `panel_index` (its index in `panel_slots`).
     ///
-    /// Persists the removal via `DashboardManager::remove_panel` and
-    /// removes the slot from `panel_slots`. Triggers `cx.notify()`.
-    pub fn remove_panel(&mut self, panel_index: u32, cx: &mut Context<Self>) {
-        let dashboard_id = self.dashboard_id;
-        let result = self.app_state.update(cx, |state, _cx| {
-            state.dashboards.remove_panel(dashboard_id, panel_index)
-        });
+    /// The slot stays in the view until the write lands and goes away in the
+    /// completion, on success only. Returns `false`, without writing or
+    /// reporting, when a panel write of this dashboard is still in flight: a
+    /// removal built on an index of a view that has not caught up would
+    /// address another panel.
+    pub fn remove_panel(&mut self, panel_index: u32, cx: &mut Context<Self>) -> bool {
+        if self.panel_write_in_flight(cx) {
+            return false;
+        }
 
-        if result.is_ok() {
-            let vec_idx = panel_index as usize;
-            if vec_idx < self.panel_slots.len() {
-                let removed = self.panel_slots.remove(vec_idx);
+        let removed = self.panel_slots.get(panel_index as usize).cloned();
+        let document = cx.weak_entity();
+        let name = self.title.clone();
+        let app_state = self.app_state.clone();
+        let requested =
+            dashboard_writes::remove_panel(&self.app_state, self.dashboard_id, panel_index, cx, {
+                move |result, cx| {
+                    let error = result.err();
 
-                self.pending_reexec.retain(|idx| *idx != vec_idx);
-                for idx in &mut self.pending_reexec {
-                    if *idx > vec_idx {
-                        *idx -= 1;
+                    document
+                        .update(cx, |this, cx| {
+                            this.finish_removal(panel_index, removed, error.is_none(), cx)
+                        })
+                        .ok();
+
+                    match error {
+                        // The sidebar shows the panel count and replays from
+                        // the view cache until the app state notifies. This
+                        // notifies rather than emitting `AppStateChanged`,
+                        // which would make this document reconcile its slots
+                        // against the manager while its own order differs.
+                        None => app_state.update(cx, |_state, cx| cx.notify()),
+                        Some(error) => report_save_failure(&name, error, cx),
                     }
                 }
+            });
 
-                // Its run is off, but one in the driver goes on until it ends. Its slot
-                // stays taken until then, which takes the panel staying alive to say so.
-                match &removed {
-                    DashboardPanelSlot::Loaded { panel, .. } => {
-                        panel.update(cx, |doc, cx| doc.stop_on_removal(cx));
-                    }
-                    DashboardPanelSlot::Inspector { entity, .. } => {
-                        entity.update(cx, |inspector, cx| inspector.stop_on_removal(cx));
-                    }
-                    DashboardPanelSlot::Orphan { .. } | DashboardPanelSlot::Divider { .. } => {}
-                }
-                if removed
-                    .runner_id()
-                    .is_some_and(|runner| self.slots_held.contains_key(&runner))
-                {
-                    self.retired_slots.push(removed);
-                }
+        if requested.is_ok() {
+            self.pending_removals += 1;
+        }
+
+        requested.is_ok()
+    }
+
+    /// Whether a panel write of this dashboard has not settled yet.
+    fn panel_write_in_flight(&self, cx: &App) -> bool {
+        self.pending_removals > 0
+            || self
+                .app_state
+                .read(cx)
+                .dashboards
+                .has_pending_panels(self.dashboard_id)
+    }
+
+    /// The write of a removal settled. On success the slot goes. It is looked
+    /// up by identity (the same entity, or the same content and place) and not
+    /// by the request-time index; the index is only where the search starts,
+    /// so a view that grew meanwhile cannot make this remove another panel.
+    /// A slot that is no longer there is left alone.
+    fn finish_removal(
+        &mut self,
+        panel_index: u32,
+        removed: Option<DashboardPanelSlot>,
+        stored: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_removals = self.pending_removals.saturating_sub(1);
+
+        if stored && let Some(removed) = removed {
+            let start = panel_index as usize;
+            let found = self
+                .panel_slots
+                .iter()
+                .enumerate()
+                .skip(start)
+                .chain(self.panel_slots.iter().enumerate().take(start))
+                .find(|(_, slot)| slot.is_same_panel(&removed))
+                .map(|(position, _)| position);
+
+            let removed_at = found.map_or(panel_index, |position| position as u32);
+            if let Some(position) = found {
+                let removed = self.panel_slots.remove(position);
+                self.shift_indexes_after_removal(removed_at, cx);
+                self.stop_removed_panel(position, removed, cx);
+            } else if self.focused_panel_index == Some(panel_index) {
+                self.focused_panel_index = None;
             }
+        }
 
-            cx.notify();
+        // Redo the reconcile that was skipped while the removal was pending.
+        if self.pending_removals == 0 && std::mem::take(&mut self.reconcile_skipped) {
+            self.pending_panels_sync = true;
+        }
+        cx.notify();
+    }
+
+    /// Calls off the run of the panel that was at `position`. One already in the
+    /// driver goes on until it ends and keeps its slot until then, which takes the
+    /// panel staying alive to say so.
+    fn stop_removed_panel(
+        &mut self,
+        position: usize,
+        removed: DashboardPanelSlot,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_reexec.retain(|index| *index != position);
+        for index in &mut self.pending_reexec {
+            if *index > position {
+                *index -= 1;
+            }
+        }
+
+        match &removed {
+            DashboardPanelSlot::Loaded { panel, .. } => {
+                panel.update(cx, |doc, cx| doc.stop_on_removal(cx));
+            }
+            DashboardPanelSlot::Inspector { entity, .. } => {
+                entity.update(cx, |inspector, cx| inspector.stop_on_removal(cx));
+            }
+            DashboardPanelSlot::Orphan { .. } | DashboardPanelSlot::Divider { .. } => {}
+        }
+
+        if removed
+            .runner_id()
+            .is_some_and(|runner| self.slots_held.contains_key(&runner))
+        {
+            self.retired_slots.push(removed);
+        }
+    }
+
+    /// Point the view state that holds a slot index at the same panels after
+    /// the slot at `removed_at` went: an index past it moves up one, the one
+    /// on it clears, an earlier one stays.
+    fn shift_indexes_after_removal(&mut self, removed_at: u32, cx: &mut Context<Self>) {
+        self.focused_panel_index = shifted_index(self.focused_panel_index, removed_at);
+        self.entered_panel = shifted_index(self.entered_panel, removed_at);
+
+        if let Some(configured) = self.pending_configure_panel_index {
+            let shifted = u32::try_from(configured)
+                .ok()
+                .and_then(|index| shifted_index(Some(index), removed_at));
+            match shifted {
+                Some(index) => self.pending_configure_panel_index = Some(index as usize),
+                None => self.close_configure_panel(cx),
+            }
+        }
+
+        if let Some(menu) = self.panel_context_menu.as_mut() {
+            match shifted_index(Some(menu.panel_index), removed_at) {
+                Some(index) => menu.panel_index = index,
+                None => self.panel_context_menu = None,
+            }
+        }
+        if let Some(editing) = self.editing_title_panel_index {
+            match shifted_index(Some(editing), removed_at) {
+                Some(index) => self.editing_title_panel_index = Some(index),
+                None => self.cancel_panel_title_edit(cx),
+            }
+        }
+        if let Some(drag) = self.drag_reorder.as_mut() {
+            match shifted_index(Some(drag.from_index), removed_at) {
+                Some(index) => drag.from_index = index,
+                None => self.drag_reorder = None,
+            }
+        }
+        if let Some(resize) = self.drag_resize.as_mut() {
+            match shifted_index(Some(resize.panel_index), removed_at) {
+                Some(index) => resize.panel_index = index,
+                None => self.drag_resize = None,
+            }
         }
     }
 
@@ -1172,22 +1455,58 @@ impl DashboardDocument {
         override_text: String,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_removals > 0 {
+            // The index addresses the view, which a pending removal has not
+            // reshaped yet.
+            return;
+        }
+
         let override_opt = if override_text.trim().is_empty() {
             None
         } else {
             Some(override_text.trim().to_string())
         };
 
-        let dashboard_id = self.dashboard_id;
-        let result = self.app_state.update(cx, |state, _cx| {
-            state.dashboards.update_panel_title_override(
-                dashboard_id,
-                panel_index,
-                override_opt.clone(),
-            )
-        });
+        let document = cx.weak_entity();
+        let name = self.title.clone();
+        let previous = match self.panel_slots.get(panel_index as usize) {
+            Some(DashboardPanelSlot::Loaded { title_override, .. }) => title_override.clone(),
+            _ => None,
+        };
+        let requested = dashboard_writes::update_panel_title_override(
+            &self.app_state,
+            self.dashboard_id,
+            panel_index,
+            override_opt.clone(),
+            cx,
+            {
+                let override_opt = override_opt.clone();
+                let previous = previous.clone();
 
-        if result.is_ok() {
+                move |result, cx| {
+                    let error = result.err();
+
+                    document
+                        .update(cx, |this, cx| {
+                            if error.is_some()
+                                && let Some(DashboardPanelSlot::Loaded { title_override, .. }) =
+                                    this.panel_slots.get_mut(panel_index as usize)
+                                && *title_override == override_opt
+                            {
+                                *title_override = previous;
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+
+                    if let Some(error) = error {
+                        report_save_failure(&name, error, cx);
+                    }
+                }
+            },
+        );
+
+        if requested.is_ok() {
             // Also update the in-memory slot so the next render frame picks up
             // the new title without a full dashboard reload.
             if let Some(DashboardPanelSlot::Loaded { title_override, .. }) =
@@ -1210,14 +1529,23 @@ impl DashboardDocument {
         new_height: u32,
         cx: &mut Context<Self>,
     ) {
-        let dashboard_id = self.dashboard_id;
-        let result = self.app_state.update(cx, |state, _cx| {
-            state
-                .dashboards
-                .resize_panel(dashboard_id, panel_index, new_width, new_height)
-        });
+        if self.pending_removals > 0 {
+            return;
+        }
 
-        if result.is_ok() {
+        let document = cx.weak_entity();
+        let name = self.title.clone();
+        let requested = dashboard_writes::resize_panel(
+            &self.app_state,
+            self.dashboard_id,
+            panel_index,
+            new_width,
+            new_height,
+            cx,
+            move |result, cx| notify_after_write(&document, &name, result, cx),
+        );
+
+        if requested.is_ok() {
             cx.notify();
         }
     }
@@ -1231,14 +1559,26 @@ impl DashboardDocument {
         preset: TimeRangePreset,
         cx: &mut Context<Self>,
     ) {
-        let dashboard_id = self.dashboard_id;
-        let result = self.app_state.update(cx, |state, _cx| {
-            state
-                .dashboards
-                .update_shared_time_range(dashboard_id, Some(preset))
-        });
+        let document = cx.weak_entity();
+        let name = self.title.clone();
+        let requested = dashboard_writes::update_shared_time_range(
+            &self.app_state,
+            self.dashboard_id,
+            Some(preset),
+            cx,
+            move |result, cx| {
+                let Err(error) = result else {
+                    return;
+                };
 
-        if result.is_ok() {
+                document
+                    .update(cx, |this, cx| this.restore_dashboard_row_from_manager(cx))
+                    .ok();
+                report_save_failure(&name, error, cx);
+            },
+        );
+
+        if requested.is_ok() {
             self.shared_time_range_preset = Some(preset);
             cx.notify();
         }
@@ -1260,14 +1600,26 @@ impl DashboardDocument {
             return;
         }
 
-        let dashboard_id = self.dashboard_id;
-        let result = self.app_state.update(cx, |state, _cx| {
-            state
-                .dashboards
-                .update_shared_refresh_policy(dashboard_id, policy)
-        });
+        let document = cx.weak_entity();
+        let name = self.title.clone();
+        let requested = dashboard_writes::update_shared_refresh_policy(
+            &self.app_state,
+            self.dashboard_id,
+            policy,
+            cx,
+            move |result, cx| {
+                let Err(error) = result else {
+                    return;
+                };
 
-        if result.is_ok() {
+                document
+                    .update(cx, |this, cx| this.restore_dashboard_row_from_manager(cx))
+                    .ok();
+                report_save_failure(&name, error, cx);
+            },
+        );
+
+        if requested.is_ok() {
             self.shared_refresh_policy = policy;
             self.update_refresh_timer(cx);
             cx.notify();
@@ -1916,56 +2268,59 @@ impl DashboardDocument {
     /// Persist a panel's new grid position via the manager, update the
     /// in-memory slot, and trigger a redraw.
     fn commit_panel_position(&mut self, slot_index: usize, rect: GridRect, cx: &mut Context<Self>) {
-        let dashboard_id = self.dashboard_id;
+        if self.pending_removals > 0 {
+            // The slot index addresses the view, which a pending removal has
+            // not reshaped yet; the panel stays where it is.
+            cx.notify();
+            return;
+        }
         let panel_index = slot_index as u32;
+        let new_pos = PanelGridPos {
+            grid_row: rect.row,
+            grid_column: rect.column,
+            grid_width: rect.width,
+            grid_height: rect.height,
+        };
+        let previous = self.panel_slots.get(slot_index).map(|slot| slot.grid_pos());
+        let document = cx.weak_entity();
 
-        let result = self.app_state.update(cx, |state, _cx| {
-            state.dashboards.update_panel_position(
-                dashboard_id,
-                panel_index,
-                rect.column,
-                rect.row,
-                rect.width,
-                rect.height,
-            )
-        });
+        let requested = dashboard_writes::update_panel_position(
+            &self.app_state,
+            self.dashboard_id,
+            panel_index,
+            (rect.column, rect.row, rect.width, rect.height),
+            cx,
+            move |result, cx| {
+                let error = result.err();
 
-        match result {
+                document
+                    .update(cx, |this, cx| {
+                        if error.is_some()
+                            && let (Some(slot), Some(previous)) =
+                                (this.panel_slots.get_mut(slot_index), previous)
+                            && slot.grid_pos() == new_pos
+                        {
+                            slot.set_grid_pos(previous);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+
+                if let Some(error) = error {
+                    report_position_failure(error, cx);
+                }
+            },
+        );
+
+        match requested {
             Ok(()) => {
                 if let Some(slot) = self.panel_slots.get_mut(slot_index) {
-                    let new_pos = PanelGridPos {
-                        grid_row: rect.row,
-                        grid_column: rect.column,
-                        grid_width: rect.width,
-                        grid_height: rect.height,
-                    };
-                    match slot {
-                        DashboardPanelSlot::Loaded { grid_pos, .. }
-                        | DashboardPanelSlot::Orphan { grid_pos, .. }
-                        | DashboardPanelSlot::Divider { grid_pos, .. }
-                        | DashboardPanelSlot::Inspector { grid_pos, .. } => {
-                            *grid_pos = new_pos;
-                        }
-                    }
+                    slot.set_grid_pos(new_pos);
                 }
                 cx.notify();
             }
             Err(err) => {
-                let message = err.to_string();
-                self.app_state.update(cx, |state, _cx| {
-                    state.record_storage_failure(
-                        dbflux_core::observability::actions::CONFIG_UPDATE,
-                        "dashboard_panel",
-                        format!("{dashboard_id}#{panel_index}"),
-                        "Failed to persist panel position".to_string(),
-                        message.clone(),
-                    );
-                });
-                Toast::error(dbflux_i18n::t!(
-                    "document.dashboard.toast.save_position_failed",
-                    message = message
-                ))
-                .push(cx);
+                report_position_failure(err, cx);
                 cx.notify();
             }
         }
@@ -1981,6 +2336,10 @@ impl DashboardDocument {
     /// queries) are not lost. Returns the number of slots appended.
     ///
     /// Returns 0 when the dashboard already matches the manager's state.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn reconcile_panels_from_manager(
         &mut self,
         window: &mut Window,
@@ -1989,12 +2348,22 @@ impl DashboardDocument {
         use dbflux_components::saved_chart::SavedChartSource;
 
         // Snapshot the manager's panels for this dashboard.
+        // While a removal is pending the view intentionally still shows the
+        // panel and the manager's panels are already re-laid out; matching
+        // them would draw positional duplicates. The removal's completion asks
+        // for another reconcile.
+        if self.pending_removals > 0 {
+            self.reconcile_skipped = true;
+            return 0;
+        }
+
+        // What the user last asked for, including writes still waiting. A slot's
+        // index is a position in the shown list, not in the stored rows.
         let persisted_panels: Vec<DashboardPanel> = self
             .app_state
             .read(cx)
             .dashboards
-            .panels_for_dashboard(self.dashboard_id)
-            .to_vec();
+            .shown_panels(self.dashboard_id);
 
         // Build a set of saved_chart_ids already represented in our slots.
         // Loaded panels may report `None` if the chart was never saved (a
@@ -2010,33 +2379,28 @@ impl DashboardDocument {
             })
             .collect();
 
-        // Track existing divider slots by (grid_row, grid_column) for dedup.
-        let mut existing_dividers: std::collections::HashSet<(u32, u32)> = self
-            .panel_slots
-            .iter()
-            .filter_map(|slot| match slot {
-                DashboardPanelSlot::Divider { grid_pos, .. } => {
-                    Some((grid_pos.grid_row, grid_pos.grid_column))
+        // Dividers and inspectors have no identity of their own, and a
+        // position is not one: the manager lays the panels out again after a
+        // removal while the slots keep the places the user dragged them to.
+        // Each stored one claims a slot of the same content (markdown, metric
+        // id) and only the surplus is appended.
+        let mut unclaimed_dividers: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut unclaimed_inspectors: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for slot in &self.panel_slots {
+            match slot {
+                DashboardPanelSlot::Divider { markdown, .. } => {
+                    *unclaimed_dividers.entry(markdown.clone()).or_default() += 1;
                 }
-                _ => None,
-            })
-            .collect();
-
-        // Track existing inspector slots by (metric_id, grid_row, grid_column) for dedup.
-        let mut existing_inspectors: std::collections::HashSet<(String, u32, u32)> = self
-            .panel_slots
-            .iter()
-            .filter_map(|slot| match slot {
-                DashboardPanelSlot::Inspector {
-                    entity, grid_pos, ..
-                } => Some((
-                    entity.read(cx).metric_id().to_string(),
-                    grid_pos.grid_row,
-                    grid_pos.grid_column,
-                )),
-                _ => None,
-            })
-            .collect();
+                DashboardPanelSlot::Inspector { entity, .. } => {
+                    *unclaimed_inspectors
+                        .entry(entity.read(cx).metric_id().to_string())
+                        .or_default() += 1;
+                }
+                _ => {}
+            }
+        }
 
         let mut appended = 0usize;
         for panel in persisted_panels.iter() {
@@ -2048,8 +2412,7 @@ impl DashboardDocument {
             };
 
             if let dbflux_ui_base::DashboardPanelKind::Divider { markdown } = &panel.kind {
-                let key = (grid_pos.grid_row, grid_pos.grid_column);
-                if !existing_dividers.insert(key) {
+                if claim_slot(&mut unclaimed_dividers, markdown.as_str()) {
                     continue;
                 }
                 self.panel_slots.push(DashboardPanelSlot::Divider {
@@ -2062,8 +2425,7 @@ impl DashboardDocument {
 
             // Inspector slots are identified by metric_id + row (no SavedChart).
             if let dbflux_ui_base::DashboardPanelKind::Inspector { metric_id } = &panel.kind {
-                let dedup_key = (metric_id.clone(), grid_pos.grid_row, grid_pos.grid_column);
-                if !existing_inspectors.insert(dedup_key) {
+                if claim_slot(&mut unclaimed_inspectors, metric_id.as_str()) {
                     continue;
                 }
 
@@ -2197,14 +2559,39 @@ impl DashboardDocument {
             })
             .collect();
 
-        let result = self.app_state.update(cx, |state, _cx| {
-            state.dashboards.append_panels(dashboard_id, drafts)
-        });
+        let name = self.title.clone();
+        let app_state = self.app_state.clone();
 
-        if result.is_ok() {
-            self.app_state.update(cx, |_state, cx| {
-                cx.emit(dbflux_ui_base::AppStateChanged);
-            });
+        let refused_name = self.title.clone();
+
+        // A failed write is reported, and nobody is told a change happened.
+        let requested = dashboard_writes::append_panels(
+            &self.app_state,
+            dashboard_id,
+            drafts,
+            cx,
+            move |result, cx| match result {
+                Ok(()) => {
+                    app_state.update(cx, |_state, cx| {
+                        cx.emit(dbflux_ui_base::AppStateChanged);
+                    });
+                }
+                Err(error) => report_save_failure(&name, error, cx),
+            },
+        );
+
+        // An unknown dashboard was ignored silently before and stays so (there
+        // is nothing to report on); any other refusal, such as panels that
+        // could not be read, goes through the same seam as a failed write.
+        if let Err(error) = requested
+            && self
+                .app_state
+                .read(cx)
+                .dashboards
+                .latest_dashboard(dashboard_id)
+                .is_some()
+        {
+            report_save_failure(&refused_name, error, cx);
         }
     }
 
@@ -2250,6 +2637,18 @@ impl DashboardDocument {
 
 impl EventEmitter<DocumentEvent> for DashboardDocument {}
 
+/// `index` after the slot at `removed_at` was removed: `None` when it was the
+/// removed one, one lower when it was later, unchanged when it was earlier.
+fn shifted_index(index: Option<u32>, removed_at: u32) -> Option<u32> {
+    let index = index?;
+
+    match index.cmp(&removed_at) {
+        std::cmp::Ordering::Less => Some(index),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(index - 1),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2257,6 +2656,8 @@ impl EventEmitter<DocumentEvent> for DashboardDocument {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod writes;
 
     /// F.2 — `PANEL_REEXEC_CAP` must equal 4.
     ///
@@ -2967,6 +3368,10 @@ mod tests {
         assert!(matches!(slots[0], DashboardPanelSlot::Orphan { .. }));
         // The production code guards with `if let Loaded { title_override, .. } = ...`
         // so Orphan slots are skipped. Structural compile guarantee only.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = slots.get_mut(0);
     }
 

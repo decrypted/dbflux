@@ -89,7 +89,7 @@ el servidor MCP no estará disponible.
 
 El servidor carga los hooks de conexión en línea y las vinculaciones de hooks reutilizables desde la base de datos compartida. Ejecuta PreConnect y PostConnect al establecer una conexión, y PreDisconnect y PostDisconnect al desconectar una conexión abierta. Los resultados de los hooks se registran en el registro de auditoría. Un hook PreConnect independiente debe emitir su señal de preparación configurada; después de esa señal, el servidor espera el endpoint solo para perfiles directos. Los perfiles con pipeline o túnel SSH omiten esa espera porque el pipeline o el túnel resuelve su endpoint. El servidor MCP independiente no incluye un ejecutor de hooks Lua; un hook Lua habilitado devuelve un error que identifica su fase y el hook en lugar de omitirse.
 
-Una conexión que usa un perfil de túnel SSH abre el túnel igual que la app, incluido un host elegido de `~/.ssh/config`. Los perfiles de túnel se leen cuando arranca el servidor, así que reinícialo después de añadir o cambiar un túnel. La contraseña del túnel o la passphrase de la clave sale del keyring del sistema operativo, una clave que se deja al SSH agent necesita `SSH_AUTH_SOCK` en el entorno del servidor, y las claves de host se comprueban como en la app, salvo que una clave que no conocen ni tus archivos known_hosts ni la app se rechaza: conecta una vez desde la app para revisarla y confiar en ella, o activa Ajustes → General → Confiar en claves de host SSH nuevas sin preguntar. El servidor lee ese ajuste al arrancar, así que reinícialo después de cambiarlo. Los perfiles de proxy se siguen rechazando.
+Una conexión que usa un perfil de túnel SSH abre el túnel igual que la app, incluido un host elegido de `~/.ssh/config`. Los perfiles de túnel se leen cuando arranca el servidor, así que reinícialo después de añadir o cambiar un túnel. La contraseña del túnel o la passphrase de la clave sale del keyring del sistema operativo, una clave que se deja al SSH agent necesita `SSH_AUTH_SOCK` en el entorno del servidor, y las claves de host se comprueban contra las que registró la app: una clave desconocida o cambiada se rechaza, así que conecta una vez desde la app para comparar la huella y confiar en el host. Los perfiles de proxy se siguen rechazando.
 
 ## 3. Modelo de governance (conceptos centrales)
 
@@ -138,6 +138,9 @@ Las seis capas se ejecutan dentro del proceso del servidor en cada solicitud
 | Schema          | `list_tables`             | metadata                               | Lista tablas y vistas dentro de un schema. Con `names_only: true` devuelve los nombres como strings en lugar de un objeto por entrada |
 | Schema          | `list_collections`        | metadata                               | Lista colecciones de MongoDB. Acepta `names_only` igual que `list_tables`                                            |
 | Schema          | `describe_object`         | metadata                               | Obtiene las definiciones de columnas/campos e índices de una tabla                                                   |
+| Root Sections   | `list_root_sections`      | metadata                               | Lista las secciones raíz que declara la conexión (hoy, los buckets de un almacenamiento de objetos), con las acciones que ofrece cada una y su clasificación |
+| Root Sections   | `list_root_section_items` | metadata                               | Devuelve una página de los elementos de una sección. Pasa `page_token` con el `next_page_token` anterior; `null` significa la última página |
+| Root Sections   | `run_root_section_action` | la que declara la acción               | Ejecuta una acción declarada sobre un elemento, por ejemplo borrar un bucket. La clasificación que el driver declaró para esa acción es la que evalúa el motor de políticas |
 | Read            | `select_data`             | read                                   | Ejecuta un SELECT estructurado contra una tabla o colección. Los `joins` con otras tablas se ejecutan en drivers que declaran soporte de joins; los documentales, clave-valor y demás drivers que no lo declaran devuelven un error explícito. La condición `on` solo acepta comparaciones entre columnas unidas por `AND`. Con joins se rechazan una tabla calificada con esquema en conexiones que descartan el esquema (SQLite, Turso), `$ilike` en drivers que no lo declaran y una dirección de `order_by` distinta de `asc` o `desc`. SQL Server también ejecuta los joins, con su límite de filas generado como `OFFSET … FETCH`; las pruebas de joins se ejecutan en SQLite |
 | Read            | `count_records`           | read                                   | Devuelve un conteo de filas/documentos para un target                                                                |
 | Read            | `aggregate_data`          | read                                   | Ejecuta un pipeline de agregación de solo lectura                                                                    |
@@ -173,9 +176,11 @@ Las seis capas se ejecutan dentro del proceso del servidor en cada solicitud
 
 Las tools de auditoría solo ven los eventos del propio cliente que llama. `query_audit_logs` y `export_audit_logs` fuerzan el filtro de actor al id del cliente que llama (un argumento `actor_id` se ignora), y `get_audit_entry` informa como no encontrada una entrada registrada para otro actor. `limit` vale 100 por defecto y se limita a 1000, tanto en la consulta como en la exportación.
 
+Las secciones raíz son los tipos de objeto que declara el driver y que se muestran en la raíz de una conexión, expuestos por la misma costura que usa la barra lateral. Una conexión que no anuncia `DriverCapabilities::ROOT_SECTIONS` no declara ninguna, y ambas herramientas de listado responden con un error en lugar de una lista vacía. Los ids de sección, de acción y de elemento provienen de la declaración de la propia conexión: un par que la declaración no incluye, o un elemento que el listado de la sección nunca muestra, se rechaza como parámetro inválido antes de ejecutar cualquier acción. Probar que un elemento figura en el listado lee ese listado, así que solo ocurre antes de la decisión de política para un cliente al que ya se le permite listar los elementos de esa sección; a cualquier otro se le rechaza dentro de la llamada autorizada, donde una denegación no puede notar la diferencia. El recorrido lee como máximo 100 páginas: un elemento que encuentra queda verificado sea cual sea la longitud del listado, y solo se rechaza el que no encontró quedando otra página sin leer, con un error que dice que el elemento no se pudo verificar y que no se ejecutó ninguna acción. Ese elemento nunca se informa como inexistente. La clasificación de una acción pertenece al driver que la declara, y por eso `run_root_section_action` no tiene una clase fija: el motor de políticas, el flujo de aprobación y la fila de auditoría ven la clase que el driver declaró, y una acción por encima de `read` en un perfil de solo lectura se rechaza con `connection_read_only`. Las políticas integradas incluyen estas tres herramientas, así que un rol de solo lectura puede listar secciones y ejecutar únicamente las acciones declaradas como lectura.
+
 Cuando el driver hace fallar una llamada a `select_data`, `count_records`, `aggregate_data` o `describe_object` y la tabla o colección no figura en los metadatos de esquema de la base de datos o del esquema consultado, el error indica dónde se buscó el nombre y lista los nombres listados más parecidos. Dice "is not listed" (no figura), porque la tabla puede no existir o la conexión puede no tener acceso a ella. Si la llamada no pasó `database` y el servidor lista más de una base de datos, el error agrega que la tabla puede estar en otra. Para tablas, no para colecciones, `count_records`, `aggregate_data` y `select_data` donde no se revisa antes de ejecutarse (ver abajo) hacen lo mismo con una columna nombrada en `where` u `order_by`. Una sugerencia solo incluye los nombres que el cliente tiene permitido listar: los nombres de tablas requieren `list_tables`, los de columnas requieren `describe_object` y los datos de bases de datos requieren `list_databases`. El texto de error del driver se conserva al final. La búsqueda solo se ejecuta después de que el driver hace fallar la llamada, y los drivers que no exponen estos metadatos devuelven el error original.
 
-`select_data`, en cambio, revisa sus columnas antes de ejecutarse en los motores que leen un identificador entre comillas desconocido como un texto: SQLite y Turso, donde una columna mal escrita no devuelve filas en lugar de un error. En una tabla relacional, y en toda llamada con `joins`, cada nombre de `columns`, `where` u `order_by` sin calificar o calificado con su tabla se compara con los metadatos de columnas de la tabla, sean cuales sean sus caracteres, y solo las letras ASCII se igualan sin distinguir mayúsculas, como hace SQLite. Una columna que no figura se rechaza con la misma sugerencia, seguida de "The query was not run.", y no se ejecuta nada. Los nombres de tablas y vistas se resuelven sin distinguir mayúsculas ASCII, y cuentan como listadas las columnas generadas, las columnas ocultas de las tablas virtuales y `rowid`, `oid` y `_rowid_` donde el motor los acepta. Sin `describe_object` el rechazo no nombra ninguna otra columna. La revisión se omite, y la llamada se ejecuta como antes, cuando el driver no tiene metadatos de columnas para la tabla, y no se revisan las rutas anidadas ni los nombres calificados con otra tabla, porque el motor los rechaza. Cuesta una consulta de columnas por cada tabla de la que la llamada nombra una columna. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse y Redshift fallan ante una columna desconocida, así que sus llamadas se ejecutan sin revisión y un fallo recibe la sugerencia descrita arriba.
+`select_data`, en cambio, revisa sus columnas antes de ejecutarse en los motores que leen un identificador entre comillas desconocido como un texto: SQLite y Turso, donde una columna mal escrita no devuelve filas en lugar de un error. En una tabla relacional, y en toda llamada con `joins`, cada nombre de `columns`, `where` u `order_by` sin calificar o calificado con su tabla se compara con los metadatos de columnas de la tabla, sean cuales sean sus caracteres, y solo las letras ASCII se igualan sin distinguir mayúsculas, como hace SQLite. Una columna que no figura se rechaza con la misma sugerencia, seguida de "The query was not run.", y no se ejecuta nada. Los nombres de tablas y vistas se resuelven sin distinguir mayúsculas ASCII, y cuentan como listadas las columnas generadas, las columnas ocultas de las tablas virtuales y `rowid`, `oid` y `_rowid_` donde el motor los acepta. Sin `describe_object` el rechazo no nombra ninguna otra columna. La revisión se omite, y la llamada se ejecuta como antes, cuando el driver no tiene metadatos de columnas para la tabla, y no se revisan las rutas anidadas ni los nombres calificados con otra tabla, porque el motor los rechaza. Cuesta una consulta de columnas por cada tabla de la que la llamada nombra una columna. PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Presto y Redshift fallan ante una columna desconocida, así que sus llamadas se ejecutan sin revisión y un fallo recibe la sugerencia descrita arriba.
 
 Una pseudocolumna que el driver declara para la tabla, como `rowid` de SQLite, `_rowid` de MySQL o `ctid` y `xmin` de PostgreSQL, cuenta como listada y nunca se sugiere. Una llamada sin `joins` cuyo `columns` nombra una se ejecuta como un SELECT generado, igual que un join, así que el valor se devuelve: PostgreSQL devuelve `ctid` como un texto del tipo `(0,1)` y sus otras columnas de sistema como enteros. Ese SELECT acepta menos que una llamada normal: solo los operadores de `where` que acepta un join, identificadores ASCII simples, cada columna una vez y `asc` o `desc` como dirección de orden. En los motores que no se revisan antes de ejecutar, encontrar la pseudocolumna cuesta una consulta de columnas, que solo se hace cuando una entrada de `columns` falta en las filas que leyó la llamada.
 
@@ -270,7 +275,7 @@ resuelve las ejecuciones pendientes, en la UI de DBFlux.
 
 ### Los scripts de lectura se ejecutan en solo lectura
 
-`execute_script` deriva su clase del cuerpo del script. Un script clasificado
+`execute_script` deriva su clase del cuerpo del script. El cuerpo se clasifica según el lenguaje de consultas de la conexión que lo ejecuta, sea cual sea la extensión del archivo. El script se ejecuta en la misma conexión que lo clasificó. Si esa conexión no se puede abrir, no se ejecuta nada: el script se clasifica solo según el lenguaje del perfil, la política y las aprobaciones se siguen aplicando a esa clase, el error de conexión solo se devuelve a un cliente autorizado a ejecutarlo y el intento se audita como un evento `execute_script`. Una aprobación encolada así solo cubre una ejecución que la conexión clasifique igual. Un script clasificado
 `read` o `metadata` se ejecuta con aplicación de solo lectura: el driver lo
 ejecuta en una sesión donde la propia base de datos rechaza la modificación de
 datos (en MongoDB y Redis la rechaza DBFlux, como muestra la tabla), y la llamada se gobierna y se audita como `read` o `metadata`.
@@ -284,7 +289,7 @@ datos (en MongoDB y Redis la rechaza DBFlux, como muestra la tabla), y la llamad
 | MongoDB              | MongoDB no tiene sesión de solo lectura, así que DBFlux la aplica por operación: cada operación se clasifica antes de enviarse y se rechaza por encima de la clase del script (`read` o `metadata`), incluidos `runCommand`, `adminCommand` y un `aggregate` con una etapa `$out` o `$merge`. Se rechazan los change streams y las operaciones que DBFlux no reconoce |
 | Redis                | Redis no tiene sesión de solo lectura, así que DBFlux compara el único comando que envía el script con los flags que el servidor informa para él en `COMMAND INFO`, antes de enviarlo. El comando solo se ejecuta si el servidor lo marca `readonly` (o es `PING`, `ECHO`, `TIME` o `INFO`) y no informa ningún flag que indique un efecto secundario, como `write`, `admin`, `blocking`, `pubsub` o `may_replicate`. Los comandos con subcomandos, como `CONFIG` u `OBJECT`, se juzgan por el subcomando, lo que requiere Redis 7 o posterior. Se rechazan las transacciones, `SELECT`, las suscripciones, todos los comandos de script (`EVAL`, `EVALSHA`, `FCALL` y sus formas `_RO`), `PFCOUNT`, los comandos de módulos, los comandos que el servidor no describe y `SRANDMEMBER`, `HRANDFIELD` o `ZRANDMEMBER` con un conteo negativo. Esto protege los datos, no la disponibilidad: las lecturas costosas como `KEYS *` se siguen ejecutando, y DBFlux no fija ningún tiempo máximo de lectura en Redis |
 
-SQL Server, Turso, los drivers externos por IPC, DynamoDB, CloudWatch e
+SQL Server, Turso, Trino, Presto, los drivers externos por IPC, DynamoDB, CloudWatch e
 InfluxDB no pueden aplicar solo lectura, ni tampoco las conexiones a Redis
 Cluster ni los servidores Redis que no responden a `COMMAND INFO`. En esas conexiones, y en
 cualquier conexión cuya sesión ya tenga una transacción abierta, el script se
@@ -303,6 +308,62 @@ En SQL Server e InfluxDB la clase sale de una lectura léxica del texto que fall
 
 El auto-refresh del editor usa la misma aplicación. En una conexión cuyo driver
 no puede aplicar solo lectura, el auto-refresh vuelve a Manual.
+
+### `execute_script` se conecta solo tras la autorización
+
+Abrir una conexión ejecuta sus hooks, el login SSO, el túnel SSH y el
+`ProxyCommand`. Cuando la conexión aún no está abierta, `execute_script`
+autoriza primero la llamada según lo que muestra el texto del script (las
+comprobaciones de cliente de confianza, MCP habilitado, conexión de solo lectura
+y policy, y la cola de aprobación) y solo después se conecta. Entonces el driver
+clasifica el script y, si su clase difiere, también se autoriza esa clase antes
+de ejecutar nada. Una llamada de un cliente que no es de confianza, sobre una
+conexión sin MCP habilitado, denegada por la policy o en espera de aprobación no
+abre ninguna conexión.
+
+### Tools de scripts y hooks de conexión
+
+Los hooks de conexión respaldados por archivos se ejecutan con tus permisos en
+la siguiente conexión, que cualquier llamada con alcance de conexión puede
+provocar, así que las tools de scripts no los cambian. `update_script`,
+`create_script` y `delete_script` rechazan la carpeta `hooks` del directorio de
+scripts y todo su contenido, cualquier archivo que los hooks de una conexión
+ejecuten o pasen a su programa, y una carpeta que contenga un archivo así.
+`update_script` rechaza además un archivo con más de un enlace duro, porque
+puede ser un hook con otro nombre. Las rutas se comparan después de seguir los
+enlaces simbólicos, así que un enlace dentro del directorio de scripts no
+permite esquivar la comprobación. Edita los hooks en DBFlux (**Settings →
+Hooks** o la pestaña Hooks de la conexión).
+
+### Explicar una query
+
+`explain_query` y `preview_mutation` nunca ejecutan la sentencia que explican.
+Cuando el driver planifica él mismo el explain (PostgreSQL, MySQL, MariaDB,
+SQLite, Turso), la sentencia que construye debe clasificarse como lectura. Cuando
+el driver ejecuta su propio explain (DuckDB, SQL Server mediante SHOWPLAN,
+Redshift, ClickHouse y drivers externos), DBFlux clasifica antes `EXPLAIN <sql>`
+con la clasificación SQL común, así que `ANALYZE DELETE FROM t`, que DuckDB
+ejecutaría como `EXPLAIN ANALYZE DELETE FROM t`, y un SQL con más de una sentencia
+se rechazan con "would execute or change data". Un `EXPLAIN` simple de un `UPDATE`
+o `DELETE` sigue mostrando su plan, salvo que Redshift lo rechaza en el driver y
+ClickHouse solo explica `SELECT`. Un `EXPLAIN ANALYZE` de una lectura, que ejecuta
+la lectura, corre en una sesión de solo lectura que la base de datos hace cumplir
+donde el driver la ofrece (ver la tabla anterior). En drivers cuyo lenguaje de
+consultas no es SQL, solo se puede explicar así una query que sea en sí una
+lectura.
+
+### DuckDB bajo MCP
+
+El servidor MCP abre las bases de datos DuckDB con el acceso externo, la
+autoinstalación y la autocarga de extensiones desactivados, después de ejecutar
+el Init SQL del perfil y de adjuntar DuckLake. Ninguna sentencia, sea o no de
+lectura, puede leer o escribir archivos locales o URLs (`read_csv('https://...')`,
+`FROM 'data.parquet'`, `COPY ... TO`) ni descargar o cargar una extensión; el
+propio archivo de base de datos y la ruta de datos de DuckLake (la del perfil o la
+que guarda el catálogo) siguen siendo utilizables. Carga las extensiones que
+necesite un perfil en su Init SQL. DuckDB mantiene el acceso externo desactivado
+hasta que se cierra la base de datos. La conexión DuckDB de la app no se ve
+afectada.
 
 ### Scripts que `execute_script` no puede ejecutar
 
@@ -330,6 +391,33 @@ Cuando el perfil de una conexión tiene **Solo lectura** activado en el Connecti
 
 El servidor MCP lee el ajuste de `dbflux.db` en cada llamada, así que un cambio hecho en la GUI se aplica a la siguiente llamada sin reiniciar el servidor. Si el servidor no puede leer el archivo, trata la conexión como de solo lectura.
 
+### Reglas de seguridad del entorno
+
+El entorno de una conexión puede llevar una regla de seguridad, y la conexión
+puede añadir una propia más estricta (ver
+[Entornos y reglas de seguridad](ENVIRONMENTS.md)). El servidor la comprueba en
+cada llamada, justo después de la comprobación de solo lectura y antes de las
+políticas. Las llamadas de lectura y de metadatos nunca se ven afectadas. Para una
+llamada por encima de la clase `read`:
+
+| Regla | Qué recibe la llamada |
+|-------|-----------------------|
+| **Solo lectura**, o **Bloquear operaciones destructivas** en una llamada `destructive`, `admin` o `admin_destructive` | Se deniega con el código de error `environment_rule_refused`. |
+| **Exigir confirmación escrita** | Se deniega con el código de error `environment_requires_typed_confirmation`: un cliente MCP no puede escribir una confirmación. |
+| **Exigir aprobación** | Pasa a la aprobación descrita arriba aunque la política permitiera la llamada. Solo se ejecuta cuando una persona la aprueba y el agente repite la misma llamada. |
+| **Solo advertir** | Se permite. La advertencia queda registrada en el evento de auditoría. |
+
+La regla del entorno nunca relaja un rol ni una política: una llamada que las
+políticas deniegan sigue denegada. Cada denegación es un evento de auditoría
+`mcp_authorize` con resultado `failure`; una aprobación forzada y una advertencia
+registran `environment_decision` (`require_approval` o `warn`) en `details_json`
+junto con el entorno. Igual que **Solo lectura**, la regla se lee de `dbflux.db` en
+cada llamada, así que un cambio se aplica a la siguiente llamada. Una aprobación
+cubre exactamente esa llamada y sus argumentos. Las aprobaciones se guardan en
+`dbflux.db` y sobreviven a un reinicio; vencen 24 horas después de encolarse la
+llamada, y cuando `dbflux.db` no se puede abrir la cola pasa a memoria y sus
+aprobaciones se pierden al cerrar el proceso.
+
 ### Cancelar una llamada a una tool
 
 Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el servidor detiene la llamada hasta donde la base de datos lo permite, y nunca responde que detuvo un trabajo que sigue en ejecución:
@@ -339,6 +427,8 @@ Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el serv
 - **Escrituras, DDL, llamadas destructivas y scripts de escritura.** Una vez enviada la sentencia no hay vuelta atrás: la sentencia, y las sentencias restantes de la misma operación, se ejecutan hasta que la base de datos las termina, y la llamada devuelve su resultado.
 
 Mientras la ventana de DBFlux está abierta, una llamada en ejecución aparece también en su panel de tareas en segundo plano, y el botón Cancelar de esa fila sigue las mismas reglas: una llamada que aún no envió nada se detiene, mientras que una llamada sobre una conexión compartida o después de su punto de no retorno responde que no se puede cancelar y muestra el motivo en la fila. La fila muestra **Cancelando** desde la solicitud hasta que el proceso informa qué logró la cancelación, incluso para una llamada que se negará a detener: una cancelación que rechaza (una conexión compartida, una llamada después de su punto de no retorno o una petición que no pudo entregar) devuelve la fila a **En ejecución** con ese motivo mientras la llamada continúa, y nunca muestra **Cancelada** mientras el trabajo sigue en ejecución.
+
+Una llamada que falla sale sola del panel alrededor de un minuto después de terminar, como una que termina bien, para que los errores del agente no se acumulen ahí; la llamada queda en el registro de auditoría.
 
 La fila es best effort. Aparece solo cuando la ventana abierta acepta el registro, que se envía en segundo plano, así que una llamada muy corta puede terminar antes de que aparezca su fila. En cualquier caso la llamada se ejecuta exactamente igual; solo falta la fila.
 
@@ -589,6 +679,11 @@ Para evitar contaminar las máquinas de desarrollo durante los tests:
 - El perfil de la conexión tiene **Solo lectura** activado (Connection Manager → pestaña Main → Seguridad). En ella solo se ejecutan llamadas `metadata` y `read`, digan lo que digan las políticas.
 - Desactiva el ajuste para volver a permitir escrituras. La siguiente llamada ve el cambio.
 
+### Solicitud denegada por la regla del entorno
+
+- El código de error es `environment_rule_refused` o `environment_requires_typed_confirmation`. El entorno de la conexión (o la propia regla de seguridad de la conexión) es **Solo lectura**, bloquea las operaciones destructivas o exige confirmación escrita.
+- Cambia la regla en **Settings → Entornos** o en el Connection Manager. La siguiente llamada ve el cambio. Ver Reglas de seguridad del entorno, arriba.
+
 ### Policy denegada
 
 - Confirma que el actor tiene una assignment en el scope de esa conexión.
@@ -613,6 +708,14 @@ Para evitar contaminar las máquinas de desarrollo durante los tests:
 - Verifica que los filtros (`actor_id`, `tool_id`, rango de tiempo, decisión) no
   sean demasiado restrictivos.
 - `export_audit_logs` está clasificada con la clase de ejecución `read`.
+
+### Dónde escribe el servidor su log
+
+- El servidor escribe su log en `~/.local/share/dbflux/logs/dbflux_mcp.log` en el
+  nivel info. Las líneas de debug contienen texto SQL, líneas de comando de
+  `ProxyCommand` y detalles de conexión, así que están desactivadas salvo que
+  `RUST_LOG` las pida (`RUST_LOG=debug`). Trata un log de debug como información
+  sensible antes de compartirlo.
 
 ### No se puede eliminar una policy o un role
 

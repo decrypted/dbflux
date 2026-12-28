@@ -43,10 +43,19 @@ use std::sync::RwLock;
 use uuid::Uuid;
 
 mod bootstrap;
+mod environments;
+mod remote;
 mod state_reset;
 
-use crate::auth_provider_registry::{AuthProviderRegistry, RegistryAuthProviderWrapper};
+use crate::access_write::{
+    AccessWrite, AccessWriteAudit, AccessWriteKind, AccessWriteState, AuthProfileSave,
+    AuthWriteOutcome, AuthWriteTicket, PendingAuthWrite, ProfileAudit, ProfileRow, ProfileSave,
+    ProfileWriteOutcome, ProfileWriteTicket,
+};
+use crate::auth_provider_registry::AuthProviderRegistry;
+use crate::config_loader::AuthProfileRow;
 use crate::config_loader::EditableGlobalHook;
+use crate::machine_links::{MachineUsage, SeenServers};
 use crate::rpc_services::ExternalDriverDiagnostic;
 
 pub use dbflux_core::{
@@ -105,6 +114,10 @@ pub struct ConnectionPasswordPrompt {
     pub field_label: Option<String>,
 }
 
+/// The actor environment-rule approvals are filed under.
+#[cfg(feature = "mcp")]
+const ENVIRONMENT_APPROVAL_ACTOR: &str = "user";
+
 pub struct AppState {
     pub facade: SessionFacade,
     external_driver_diagnostics: HashMap<String, ExternalDriverDiagnostic>,
@@ -112,6 +125,8 @@ pub struct AppState {
     /// settings.
     work_gate: dbflux_core::WorkGate,
     general_settings: GeneralSettings,
+    /// Environments with their safety rules, read by every execution gate.
+    environment_catalog: dbflux_core::EnvironmentCatalog,
     update_settings: crate::updates::UpdateSettings,
     update_check: crate::updates::UpdateCheckState,
     #[cfg(feature = "telemetry")]
@@ -131,6 +146,7 @@ pub struct AppState {
     persistence_hold: state_reset::PersistenceHold,
     scripts_directory: Option<ScriptsDirectory>,
     storage_runtime: StorageRuntime,
+    access_writes: AccessWriteState,
     audit_service: dbflux_audit::AuditService,
     /// Session-scoped cache for metric catalog data (namespaces + metrics pages).
     ///
@@ -142,6 +158,23 @@ pub struct AppState {
     /// Shared via `Arc` so the sidebar can read and write it without holding a
     /// reference to `AppState` itself.
     pub remote_dashboard_cache: Arc<crate::remote_dashboard_cache::RemoteDashboardCache>,
+    /// The linked machines, built on first use so a session that never opens
+    /// the sidebar's machines starts no runtime and reads no keyring.
+    machines_host: std::sync::OnceLock<
+        Result<Arc<crate::machine_links::MachinesHost>, crate::machine_links::HostUnavailable>,
+    >,
+    /// Link states a test pins for a machine, taking the place of a live link.
+    #[cfg(any(test, feature = "test-support"))]
+    machine_link_overrides:
+        HashMap<String, tokio::sync::watch::Sender<dbflux_machine_link::LinkState>>,
+    /// The profiles linked machines reported, by the id the desktop gave them.
+    remote_profiles: crate::machine_links::RemoteProfiles,
+    /// The questions linked machines ask the operator before they run a
+    /// request, on their way to the dialog that shows them.
+    remote_confirmations: Arc<crate::machine_links::RemoteConfirmations>,
+    /// Where linked machines report an action that ran without an audit row,
+    /// on its way to the warning the operator sees.
+    remote_audit_notices: Arc<crate::machine_links::AuditNotices>,
     /// Tracks whether the audit service was initialized from a degraded (in-memory)
     /// store because the real SQLite database could not be opened. When true,
     /// bootstrap_audit_settings will not enable the service even if persisted
@@ -158,6 +191,27 @@ pub struct AppState {
     remembered_connection_passwords: HashMap<Uuid, SecretString>,
     #[cfg(feature = "mcp")]
     mcp_runtime: McpRuntime,
+    /// Environment-rule approvals queued by this process, which
+    /// [`AppState::unused_environment_approvals`] counts. Which run an approval
+    /// authorizes is decided by the store, never by this list.
+    #[cfg(feature = "mcp")]
+    environment_queued_approvals: Vec<Uuid>,
+    /// The last read of the pending-approvals queue, or why it failed. Render
+    /// and per-interaction paths read this instead of the store; see
+    /// [`AppState::cached_mcp_pending_executions`].
+    #[cfg(feature = "mcp")]
+    pending_approvals_snapshot: Result<Vec<PendingExecutionSummary>, String>,
+    /// Pending executions with a decision on its way to the store, so a
+    /// second decision for the same one is ignored instead of repeating the
+    /// store call. See [`AppState::begin_pending_decision`].
+    #[cfg(feature = "mcp")]
+    pending_decisions_in_flight: HashSet<String>,
+    /// Orders writes to `pending_approvals_snapshot`: the last ticket handed
+    /// out, and the newest one whose result was stored.
+    #[cfg(feature = "mcp")]
+    snapshot_tickets_issued: u64,
+    #[cfg(feature = "mcp")]
+    snapshot_ticket_stored: u64,
 
     /// Repository for `viz_saved_charts` and its child tables.
     pub saved_charts_repo: Arc<SavedChartsRepository>,
@@ -256,7 +310,19 @@ impl AppState {
                 now,
             )?);
         }
+        self.wire_machine_usage();
         Ok(())
+    }
+
+    /// Hands the machine host the credit gate for `LinkedMachine`. Runs when
+    /// telemetry starts and when the host is created, whichever comes last.
+    #[cfg(feature = "telemetry")]
+    fn wire_machine_usage(&self) {
+        let (Some(scheduler), Some(Ok(host))) = (self.telemetry.as_ref(), self.machines_host.get())
+        else {
+            return;
+        };
+        host.set_usage_source(scheduler.usage_gate());
     }
 
     #[cfg(feature = "telemetry")]
@@ -287,17 +353,22 @@ impl AppState {
         self.telemetry.as_mut()
     }
 
-    /// Writes a profile's secret-kind field values to the OS keyring under
-    /// per-field references. The matching SQLite rows store only the reference.
+    /// Writes secret-kind field values of an auth profile to the OS keyring
+    /// under per-field references. The matching SQLite rows store only the
+    /// reference.
     ///
     /// Returns `true` only if every secret was actually persisted (vacuously
-    /// true when the profile has none). A `false` result means at least one
-    /// secret could not be written (e.g. the keyring is unavailable) and the
-    /// caller should warn the user.
-    fn persist_auth_secret_fields(&self, profile: &dbflux_core::AuthProfile) -> bool {
+    /// true when there are none). A `false` result means at least one secret
+    /// could not be written (e.g. the keyring is unavailable) and the caller
+    /// should warn the user.
+    fn write_auth_secrets(
+        &self,
+        profile_id: &Uuid,
+        values: &HashMap<String, SecretString>,
+    ) -> bool {
         let mut all_persisted = true;
-        for (field_id, secret) in &profile.secret_fields {
-            let secret_ref = dbflux_core::auth_field_secret_ref(&profile.id, field_id);
+        for (field_id, secret) in values {
+            let secret_ref = dbflux_core::auth_field_secret_ref(profile_id, field_id);
             if !self.facade.secrets.set_by_ref(&secret_ref, secret) {
                 all_persisted = false;
             }
@@ -305,10 +376,10 @@ impl AppState {
         all_persisted
     }
 
-    /// Deletes a profile's secret-kind field values from the OS keyring.
-    fn delete_auth_secret_fields(&self, profile: &dbflux_core::AuthProfile) {
-        for field_id in profile.secret_fields.keys() {
-            let secret_ref = dbflux_core::auth_field_secret_ref(&profile.id, field_id);
+    /// Deletes secret-kind field values of an auth profile from the OS keyring.
+    fn delete_auth_secrets(&self, profile_id: &Uuid, fields: &[String]) {
+        for field_id in fields {
+            let secret_ref = dbflux_core::auth_field_secret_ref(profile_id, field_id);
             self.facade.secrets.delete_by_ref(&secret_ref);
         }
     }
@@ -613,13 +684,18 @@ impl AppState {
     pub fn get_redis_cached_keys(&self, profile_id: Uuid, keyspace: &str) -> Option<Arc<[String]>> {
         self.facade
             .connections
-            .connections
+            .connections()
             .get(&profile_id)
             .and_then(|conn| conn.redis_key_cache.get_keys(keyspace))
     }
 
     pub fn set_redis_cached_keys(&mut self, profile_id: Uuid, keyspace: String, keys: Vec<String>) {
-        if let Some(conn) = self.facade.connections.connections.get_mut(&profile_id) {
+        if let Some(conn) = self
+            .facade
+            .connections
+            .connections_mut()
+            .get_mut(&profile_id)
+        {
             conn.redis_key_cache.set_keys(keyspace, keys);
         }
     }
@@ -628,7 +704,7 @@ impl AppState {
     pub fn redis_keys_stale(&self, profile_id: Uuid, keyspace: &str) -> bool {
         self.facade
             .connections
-            .connections
+            .connections()
             .get(&profile_id)
             .map(|conn| conn.redis_key_cache.is_stale(keyspace))
             .unwrap_or(true)
@@ -804,9 +880,9 @@ impl AppState {
             .profiles
             .iter()
             .find(|profile| profile.id == profile_id)?;
-        let driver_requires_password = self
-            .driver_for_profile(profile)
-            .is_some_and(|driver| driver.requires_password());
+        let driver_requires_password = self.driver_for_profile(profile).is_some_and(|driver| {
+            driver.requires_password() && driver.generated_password(profile).is_none()
+        });
 
         profile
             .requires_password_prompt(driver_requires_password)
@@ -1302,6 +1378,131 @@ impl AppState {
 
     // --- SecretManager ---
 
+    /// The linked machines: records, pins and the SSH links, with the pin
+    /// integrity copies in the OS keyring through the app's secret store.
+    pub fn machines_host(
+        &self,
+    ) -> Result<Arc<crate::machine_links::MachinesHost>, crate::machine_links::HostUnavailable>
+    {
+        self.machines_host
+            .get_or_init(|| {
+                let keyring = Arc::new(SharedSecretStore(self.facade.secrets.secret_store_arc()));
+                crate::machine_links::MachinesHost::production(
+                    self.storage_runtime.dbflux_db_path(),
+                    keyring,
+                )
+                .map(Arc::new)
+            })
+            .clone()
+            .inspect(|_| {
+                #[cfg(feature = "telemetry")]
+                self.wire_machine_usage();
+            })
+    }
+
+    /// A credit for a feature of the linked machines (approving from one,
+    /// copying to one). Capture before the operation starts and record only
+    /// when it succeeds. Inert unless telemetry is compiled in and at Basic.
+    pub fn machine_usage(&mut self, now: chrono::DateTime<chrono::Utc>) -> MachineUsage {
+        #[cfg(feature = "telemetry")]
+        {
+            let source = self.telemetry_usage_source(now);
+            MachineUsage::with_ticket(source.and_then(|source| match source.ticket() {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    log::warn!("Usage ticket capture failed: {error:?}");
+                    None
+                }
+            }))
+        }
+        #[cfg(not(feature = "telemetry"))]
+        {
+            let _unused = now;
+            MachineUsage::none()
+        }
+    }
+
+    /// [`Self::machine_usage`] for a statement or browse, inert unless the
+    /// connection runs on a linked machine.
+    pub fn remote_query_usage(
+        &mut self,
+        profile_id: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> MachineUsage {
+        let on_machine = self
+            .connections()
+            .get(&profile_id)
+            .is_some_and(|connected| connected.profile.runtime.origin.is_some());
+        if on_machine {
+            self.machine_usage(now)
+        } else {
+            MachineUsage::none()
+        }
+    }
+
+    /// The servers the linked machines reported in this session; `None` while
+    /// a link is still dialing. Never starts the host.
+    pub fn machine_servers(&self) -> Option<SeenServers> {
+        match self.machines_host.get() {
+            Some(Ok(host)) => host.seen_servers(),
+            _ => Some(SeenServers::default()),
+        }
+    }
+
+    /// How the machine's link is doing, for the chips that name the machine.
+    /// Never starts the host: a machine that was never linked in this session
+    /// is [`crate::machine_links::MachineHealth::Normal`].
+    pub fn machine_health(&self, machine_id: &str) -> crate::machine_links::MachineHealth {
+        self.watch_machine_health(machine_id)
+            .map(|watch| watch.health())
+            .unwrap_or_default()
+    }
+
+    /// A handle that wakes when the machine's link changes, `None` while the
+    /// machine has no link in this session.
+    pub fn watch_machine_health(
+        &self,
+        machine_id: &str,
+    ) -> Option<crate::machine_links::MachineHealthWatch> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(sender) = self.machine_link_overrides.get(machine_id) {
+            return Some(crate::machine_links::MachineHealthWatch::new(
+                sender.subscribe(),
+            ));
+        }
+
+        self.machines_host
+            .get()
+            .and_then(|host| host.as_ref().ok())
+            .and_then(|host| host.subscribe(machine_id))
+            .map(crate::machine_links::MachineHealthWatch::new)
+    }
+
+    /// Makes `host` the machines host, instead of the production one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_machines_host(&mut self, host: Arc<crate::machine_links::MachinesHost>) {
+        self.machines_host = std::sync::OnceLock::from(Ok(host));
+    }
+
+    /// Pins the link state the machine health reads, and wakes its watchers.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pin_machine_link_state(
+        &mut self,
+        machine_id: &str,
+        state: dbflux_machine_link::LinkState,
+    ) {
+        match self.machine_link_overrides.get(machine_id) {
+            Some(sender) => {
+                sender.send_replace(state);
+            }
+            None => {
+                let (sender, _receiver) = tokio::sync::watch::channel(state);
+                self.machine_link_overrides
+                    .insert(machine_id.to_string(), sender);
+            }
+        }
+    }
+
     pub fn secret_store_available(&self) -> bool {
         self.facade.secrets.is_available()
     }
@@ -1329,6 +1530,12 @@ impl AppState {
         &self,
         profile: &ConnectionProfile,
     ) -> Result<Option<SecretString>, dbflux_core::DbError> {
+        if self
+            .driver_for_profile(profile)
+            .is_some_and(|d| d.generated_password(profile).is_some())
+        {
+            return Ok(None);
+        }
         self.facade.secrets.get_password(profile)
     }
 
@@ -1368,19 +1575,17 @@ impl AppState {
             EventOutcome::Success => EventSeverity::Info,
         };
 
-        let mut event = EventRecord::new(
+        let mut event = EventRecord::config(
             dbflux_core::chrono::Utc::now().timestamp_millis(),
             severity,
-            EventCategory::Config,
             outcome,
-        );
-        event = event.with_origin(EventOrigin::local());
-
-        let mut event = event
-            .with_action(action.as_str())
-            .with_summary(summary)
-            .with_actor_id("local")
-            .with_object_ref(object_type, object_id);
+            summary,
+            object_type,
+            object_id,
+        )
+        .with_origin(EventOrigin::local())
+        .with_action(action.as_str())
+        .with_actor_id("local");
 
         if let Some(error_message) = error_message {
             event.error_message = Some(error_message);
@@ -1398,59 +1603,53 @@ impl AppState {
 
     // --- ProfileManager ---
 
-    pub fn add_profile_in_folder(&mut self, profile: ConnectionProfile, folder_id: Option<Uuid>) {
-        let profile_name = profile.name.clone();
-        let profile_id = profile.id.to_string();
+    /// Adds `profile` to the list and the connection tree, and requests the
+    /// write of its row. The list and the tree have it when this returns; the
+    /// row is stored when the write completes, which is before this returns
+    /// unless a writer is installed (see [`ProfileSave`]).
+    pub fn add_profile_in_folder(
+        &mut self,
+        profile: ConnectionProfile,
+        folder_id: Option<Uuid>,
+    ) -> ProfileSave {
+        let profile_id = profile.id;
         self.facade.add_profile_in_folder(profile, folder_id);
 
-        self.record_config_event(
-            EventOutcome::Success,
-            CONFIG_CREATE,
-            "connection_profile",
-            profile_id,
-            format!("Created connection profile '{}'", profile_name),
-            None,
-        );
-
-        // Persist the new profile to disk. The in-memory ProfileManager does
-        // not persist on its own; the app drives persistence through
-        // `save_profiles()` (SQLite).
-        self.save_profiles();
+        self.access_writes
+            .dirty_profiles
+            .mark(profile_id, Some(ProfileAudit::Created));
+        self.flush_dirty_profiles(Some(profile_id))
     }
 
+    /// Removes the profile at `idx` from the list and the tree and requests
+    /// the delete of its row. The keyring entries go first, as they always
+    /// did. The delete is reported by the writer when it fails: nothing
+    /// retries it, so the row stays until the profile is deleted again.
     pub fn remove_profile(&mut self, idx: usize) -> Option<ConnectionProfile> {
         let removed = self.facade.remove_profile(idx)?;
         self.facade.connections.clear_connect_failure(removed.id);
 
-        self.record_config_event(
-            EventOutcome::Success,
-            CONFIG_DELETE,
-            "connection_profile",
-            removed.id.to_string(),
-            format!("Deleted connection profile '{}'", removed.name),
-            None,
-        );
-
-        // Delete the row from SQLite. `save_profiles()` is upsert-only over
-        // the *remaining* in-memory profiles — it will not remove a row
-        // whose profile is no longer in memory, so without this explicit
-        // delete the deleted profile reappears on next launch.
-        if let Err(e) = self
-            .storage_runtime
-            .connection_profiles()
-            .delete(&removed.id.to_string())
-        {
-            log::error!("Failed to delete profile from storage: {}", e);
-        }
+        // `save_profiles` only upserts, so the row has to be deleted
+        // explicitly or the profile comes back on the next launch.
+        self.submit_access_write(AccessWrite::new(
+            AccessWriteKind::DeleteConnectionProfile(removed.id),
+            AccessWriteAudit {
+                action: CONFIG_DELETE,
+                object_type: "connection_profile",
+                object_id: removed.id.to_string(),
+                summary: format!("Deleted connection profile '{}'", removed.name),
+            },
+        ));
 
         self.palette_profiles_to_forget.push(removed.id);
 
         Some(removed)
     }
 
-    pub fn update_profile(&mut self, profile: ConnectionProfile) {
-        let profile_name = profile.name.clone();
-        let profile_id = profile.id.to_string();
+    /// Replaces the profile with the id of `profile` and requests the write of
+    /// its row. See [`Self::add_profile_in_folder`].
+    pub fn update_profile(&mut self, profile: ConnectionProfile) -> ProfileSave {
+        let profile_id = profile.id;
         if self
             .profiles()
             .iter()
@@ -1479,23 +1678,14 @@ impl AppState {
 
         self.facade.profiles.update(profile);
 
-        self.record_config_event(
-            EventOutcome::Success,
-            CONFIG_UPDATE,
-            "connection_profile",
-            profile_id,
-            format!("Updated connection profile '{}'", profile_name),
-            None,
-        );
-
-        // Persist the edit to disk. Previously this only worked as a side
-        // effect of `persist_mcp_governance()` after the form save; if MCP
-        // was disabled or the call path skipped that step, the edit would
-        // not survive a restart.
-        self.save_profiles();
+        self.access_writes
+            .dirty_profiles
+            .mark(profile_id, Some(ProfileAudit::Updated));
+        self.flush_dirty_profiles(Some(profile_id))
     }
 
-    /// Sets whether `profile_id` connects when DBFlux starts, and saves it.
+    /// Sets whether `profile_id` connects when DBFlux starts, and requests the
+    /// write of its row.
     ///
     /// Unlike [`Self::update_profile`], this keeps the profile's connect
     /// failure and remembered password: the flag changes when the profile
@@ -1516,17 +1706,9 @@ impl AppState {
         }
 
         profile.connect_on_startup = enabled;
-        let profile_name = profile.name.clone();
-
-        self.record_config_event(
-            EventOutcome::Success,
-            CONFIG_UPDATE,
-            "connection_profile",
-            profile_id.to_string(),
-            format!("Updated connection profile '{}'", profile_name),
-            None,
-        );
-
+        self.access_writes
+            .dirty_profiles
+            .mark(profile_id, Some(ProfileAudit::Updated));
         self.save_profiles();
         true
     }
@@ -1537,86 +1719,363 @@ impl AppState {
         std::mem::take(&mut self.palette_profiles_to_forget)
     }
 
-    pub fn save_profiles(&self) {
-        if let Err(e) = crate::config_loader::save_profiles(
-            &self.storage_runtime,
-            &self.facade.profiles.profiles,
-        ) {
-            log::error!("Failed to save connection profiles: {}", e);
+    /// Changes one profile in place. The profile is marked changed, so the
+    /// next [`Self::save_profiles`] writes it. Returns `None` when there is no
+    /// profile with `id`.
+    pub fn edit_profile<R>(
+        &mut self,
+        id: Uuid,
+        edit: impl FnOnce(&mut ConnectionProfile) -> R,
+    ) -> Option<R> {
+        let profile = self
+            .facade
+            .profiles
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)?;
+        let result = edit(profile);
+        self.access_writes.dirty_profiles.mark(id, None);
+
+        Some(result)
+    }
+
+    /// Requests the write of every profile changed in memory since the last
+    /// call, one write per profile. A profile is marked by the method that
+    /// changed it ([`Self::add_profile_in_folder`], [`Self::update_profile`],
+    /// [`Self::edit_profile`], governance and reference changes), or the whole
+    /// list is, when it was reached through [`Self::profiles_mut`]. Without
+    /// marked profiles nothing is written.
+    pub fn save_profiles(&mut self) {
+        self.flush_dirty_profiles(None);
+    }
+
+    /// Requests the writes of the marked profiles, in list order. Returns what
+    /// became of the write of `requested`: a profile no longer in the list has
+    /// nothing to store.
+    fn flush_dirty_profiles(&mut self, requested: Option<Uuid>) -> ProfileSave {
+        let (marked, everything) = self.access_writes.dirty_profiles.take();
+        let profiles: Vec<ConnectionProfile> = self
+            .facade
+            .profiles
+            .profiles
+            .iter()
+            .filter(|profile| everything || marked.contains_key(&profile.id))
+            .cloned()
+            .collect();
+
+        let mut outcome = ProfileSave::Finished(ProfileWriteOutcome::Stored);
+        for profile in profiles {
+            let audit = marked.get(&profile.id).copied().flatten();
+            let is_requested = requested == Some(profile.id);
+            if let Some(save) = self.submit_profile_write(profile, audit, is_requested) {
+                outcome = save;
+            }
         }
+
+        outcome
+    }
+
+    /// Hands one profile write to the sink, or runs it here when none is
+    /// installed. Returns what the caller of the profile asked for, when
+    /// `wanted`.
+    fn submit_profile_write(
+        &mut self,
+        profile: ConnectionProfile,
+        audit: Option<ProfileAudit>,
+        wanted: bool,
+    ) -> Option<ProfileSave> {
+        let ticket = wanted.then(|| {
+            let ticket = ProfileWriteTicket(self.access_writes.next_profile_ticket);
+            self.access_writes.next_profile_ticket += 1;
+            ticket
+        });
+        let audit = audit.map(|audit| AccessWriteAudit {
+            action: match audit {
+                ProfileAudit::Created => CONFIG_CREATE,
+                ProfileAudit::Updated => CONFIG_UPDATE,
+            },
+            object_type: "connection_profile",
+            object_id: profile.id.to_string(),
+            summary: match audit {
+                ProfileAudit::Created => format!("Created connection profile '{}'", profile.name),
+                ProfileAudit::Updated => format!("Updated connection profile '{}'", profile.name),
+            },
+        });
+        let kind = AccessWriteKind::SaveConnectionProfile {
+            row: ProfileRow::new(profile),
+            ticket,
+        };
+        let write = match audit {
+            Some(audit) => AccessWrite::new(kind, audit),
+            None => AccessWrite::unaudited(kind),
+        };
+
+        if self.access_writes.sink.is_some() {
+            self.submit_access_write(write);
+            return ticket.map(ProfileSave::Deferred);
+        }
+
+        let stored = self.run_access_write_result(&write);
+        wanted.then_some(ProfileSave::Finished(if stored {
+            ProfileWriteOutcome::Stored
+        } else {
+            ProfileWriteOutcome::NotStored
+        }))
+    }
+
+    // --- Proxy and SSH tunnel storage writes ---
+
+    /// Hands every later proxy and SSH tunnel storage write to `sink` instead
+    /// of running it on the calling thread. The in-memory lists change
+    /// exactly as before; only the storage write moves. Until this is called,
+    /// writes are synchronous, which is what bootstrap and non-UI callers rely
+    /// on.
+    pub fn defer_access_writes(&mut self, sink: Arc<dyn crate::access_write::AccessWriteSink>) {
+        self.access_writes.sink = Some(sink);
+    }
+
+    pub fn access_writes_are_deferred(&self) -> bool {
+        self.access_writes.sink.is_some()
+    }
+
+    /// Stores `write` through the sink, or on the calling thread when none is
+    /// installed. Without a sink the outcome is recorded at once.
+    fn submit_access_write(&mut self, write: crate::access_write::AccessWrite) {
+        if let Some(sink) = self.access_writes.sink.clone() {
+            sink.submit(write);
+            return;
+        }
+
+        self.run_access_write(&write);
+    }
+
+    /// Runs `write` on the calling thread and completes it. Returns the
+    /// completion of an auth profile save.
+    fn run_access_write(
+        &mut self,
+        write: &crate::access_write::AccessWrite,
+    ) -> Option<crate::access_write::AuthWriteCompletion> {
+        self.apply_access_write(write).1
+    }
+
+    /// Runs `write` on the calling thread and completes it. Returns whether
+    /// the row write succeeded.
+    fn run_access_write_result(&mut self, write: &crate::access_write::AccessWrite) -> bool {
+        self.apply_access_write(write).0
+    }
+
+    fn apply_access_write(
+        &mut self,
+        write: &crate::access_write::AccessWrite,
+    ) -> (bool, Option<crate::access_write::AuthWriteCompletion>) {
+        let result = write.apply(&self.storage_runtime);
+        if let Err(e) = &result {
+            log::error!("Failed to store {:?}: {}", write.subject(), e);
+        }
+
+        (result.is_ok(), self.finish_access_write(write, &result))
+    }
+
+    /// Records the outcome of a write handed to the sink. The writer calls this
+    /// on the foreground once the write has finished, whether it stored the
+    /// profile or failed; the audit event carries that result.
+    ///
+    /// When a connection profile was stored, the connection tree is handed to
+    /// its writer again: the tree stores a folder item only once the profile
+    /// row exists, and a snapshot taken when the profile was added may have
+    /// been written before the row was.
+    ///
+    /// For an auth profile write, the keyring steps that depend on the row
+    /// write run here, and only when the row write succeeded: the secrets of a
+    /// save are written, the entries of a field the save dropped are deleted,
+    /// and the entries of a deleted profile are deleted. When the row write
+    /// failed, the keyring is left as it was, so whatever row is stored keeps
+    /// the secrets it refers to. The secret values kept for the write are
+    /// dropped either way. A save returns its outcome for the caller that
+    /// asked for it.
+    pub fn finish_access_write(
+        &mut self,
+        write: &crate::access_write::AccessWrite,
+        result: &Result<(), dbflux_storage::error::StorageError>,
+    ) -> Option<crate::access_write::AuthWriteCompletion> {
+        self.record_access_write_event(write, result);
+        let completion = write
+            .auth_ticket()
+            .and_then(|ticket| self.complete_auth_write(ticket, result.is_ok()));
+
+        if write.is_save()
+            && let Some(profile_id) = write.connection_profile_id()
+        {
+            if result.is_ok() {
+                self.facade.tree.save();
+            } else {
+                self.mark_failed_profile_save(write, profile_id);
+            }
+        }
+
+        completion
+    }
+
+    /// Marks a profile whose save failed as changed again, so the next
+    /// [`Self::save_profiles`] requests it. Nothing is requested here: a failed
+    /// write must not trigger writes of its own. A profile removed meanwhile is
+    /// not marked. A failed creation stays a creation until a write stores it.
+    fn mark_failed_profile_save(&mut self, write: &AccessWrite, profile_id: Uuid) {
+        if !self
+            .facade
+            .profiles
+            .profiles
+            .iter()
+            .any(|profile| profile.id == profile_id)
+        {
+            return;
+        }
+
+        let was_creation = write
+            .audit()
+            .is_some_and(|audit| audit.action == CONFIG_CREATE);
+        self.access_writes
+            .dirty_profiles
+            .mark(profile_id, was_creation.then_some(ProfileAudit::Created));
+    }
+
+    /// Takes the keyring steps waiting for `ticket` and runs them if the row
+    /// write succeeded.
+    fn complete_auth_write(
+        &mut self,
+        ticket: AuthWriteTicket,
+        row_stored: bool,
+    ) -> Option<crate::access_write::AuthWriteCompletion> {
+        let pending = self.access_writes.pending_auth.remove(&ticket)?;
+
+        match pending {
+            PendingAuthWrite::Save {
+                values,
+                orphaned_fields,
+                profile_id,
+            } => {
+                let outcome = if row_stored {
+                    // The stored row now references exactly the names in
+                    // `values`: every other tracked name is unreferenced,
+                    // including those a failed earlier write left behind.
+                    let mut stale: std::collections::BTreeSet<String> =
+                        orphaned_fields.into_iter().collect();
+                    if let Some(unconfirmed) =
+                        self.access_writes.unconfirmed_orphans.remove(&profile_id)
+                    {
+                        stale.extend(unconfirmed);
+                    }
+                    stale.retain(|name| !values.contains_key(name));
+                    let stale: Vec<String> = stale.into_iter().collect();
+                    self.delete_auth_secrets(&profile_id, &stale);
+                    AuthWriteOutcome::Stored {
+                        secrets_persisted: self.write_auth_secrets(&profile_id, &values),
+                    }
+                } else {
+                    // The stored row still references these fields.
+                    if !orphaned_fields.is_empty() {
+                        self.access_writes
+                            .unconfirmed_orphans
+                            .entry(profile_id)
+                            .or_default()
+                            .extend(orphaned_fields);
+                    }
+                    AuthWriteOutcome::RowNotStored
+                };
+
+                Some(crate::access_write::AuthWriteCompletion { ticket, outcome })
+            }
+            PendingAuthWrite::Delete { fields, profile_id } => {
+                if row_stored {
+                    let mut all: std::collections::BTreeSet<String> = fields.into_iter().collect();
+                    if let Some(unconfirmed) =
+                        self.access_writes.unconfirmed_orphans.remove(&profile_id)
+                    {
+                        all.extend(unconfirmed);
+                    }
+                    let all: Vec<String> = all.into_iter().collect();
+                    self.delete_auth_secrets(&profile_id, &all);
+                }
+
+                None
+            }
+        }
+    }
+
+    /// How many auth profile writes still hold secret values for their
+    /// completion.
+    pub fn pending_auth_write_count(&self) -> usize {
+        self.access_writes.pending_auth.len()
+    }
+
+    fn record_access_write_event(
+        &self,
+        write: &crate::access_write::AccessWrite,
+        result: &Result<(), dbflux_storage::error::StorageError>,
+    ) {
+        let (outcome, error_msg) = match result {
+            Ok(()) => (EventOutcome::Success, None),
+            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
+        };
+        let Some(audit) = write.audit() else {
+            return;
+        };
+
+        self.record_config_event(
+            outcome,
+            audit.action,
+            audit.object_type,
+            audit.object_id.clone(),
+            audit.summary.clone(),
+            error_msg,
+        );
     }
 
     // --- SshTunnelManager ---
 
     pub fn add_ssh_tunnel(&mut self, tunnel: SshTunnelProfile) {
-        let tunnel_name = tunnel.name.clone();
-        let tunnel_id = tunnel.id.to_string();
         self.facade.ssh_tunnels.items.push(tunnel.clone());
-        let save_result = crate::config_loader::save_ssh_tunnels(
-            &self.storage_runtime,
-            &self.facade.ssh_tunnels.items,
-        );
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-        };
-
-        self.record_config_event(
-            outcome,
-            CONFIG_CREATE,
-            "ssh_tunnel_profile",
-            tunnel_id,
-            format!("Created SSH tunnel '{}'", tunnel_name),
-            error_msg,
-        );
-
-        if let Err(e) = save_result {
-            log::error!("Failed to save SSH tunnel profiles: {}", e);
-        }
+        self.submit_access_write(ssh_tunnel_write(tunnel, CONFIG_CREATE, "Created"));
     }
 
     /// Clears a removed proxy or SSH tunnel from every connection profile
-    /// that uses it, then saves the profiles. Without this, the next profile
-    /// save writes the removed id back and its foreign key rejects the row.
-    /// `clear` returns whether it changed the profile.
+    /// that uses it, then saves the profiles that changed, and only those.
+    /// Without this, the next save of such a profile writes the removed id
+    /// back and its foreign key rejects the row. `clear` returns whether it
+    /// changed the profile.
+    ///
+    /// The row delete may still be waiting for its turn when the profiles are
+    /// saved: writes are stored in the order they were requested, so the
+    /// delete comes first and the profiles saved after it no longer reference
+    /// the id.
     fn clear_access_references(&mut self, mut clear: impl FnMut(&mut ConnectionProfile) -> bool) {
-        let mut changed = false;
-        for profile in self.profiles_mut() {
-            changed |= clear(profile);
+        let mut changed = Vec::new();
+        for profile in &mut self.facade.profiles.profiles {
+            if clear(profile) {
+                changed.push(profile.id);
+            }
         }
-        if changed {
-            self.save_profiles();
+        for id in changed {
+            self.access_writes.dirty_profiles.mark(id, None);
         }
+        self.save_profiles();
     }
 
     #[allow(dead_code)]
     pub fn remove_ssh_tunnel(&mut self, idx: usize) -> Option<SshTunnelProfile> {
         let removed = self.facade.remove_ssh_tunnel(idx)?;
-        let tunnel_name = removed.name.clone();
-        let tunnel_id = removed.id.to_string();
 
-        // `save_ssh_tunnels` only upserts the remaining tunnels, so the
-        // removed row has to be deleted explicitly or it reappears on restart.
-        let save_result = self.storage_runtime.ssh_tunnels().delete(&tunnel_id);
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-        };
-
-        self.record_config_event(
-            outcome,
-            CONFIG_DELETE,
-            "ssh_tunnel_profile",
-            tunnel_id,
-            format!("Deleted SSH tunnel '{}'", tunnel_name),
-            error_msg,
-        );
-
-        if let Err(e) = save_result {
-            log::error!("Failed to delete SSH tunnel profile: {}", e);
-        }
+        // Saving only upserts a profile, so the removed row has to be deleted
+        // explicitly or it reappears on restart.
+        self.submit_access_write(AccessWrite::new(
+            AccessWriteKind::DeleteSshTunnel(removed.id),
+            AccessWriteAudit {
+                action: CONFIG_DELETE,
+                object_type: "ssh_tunnel_profile",
+                object_id: removed.id.to_string(),
+                summary: format!("Deleted SSH tunnel '{}'", removed.name),
+            },
+        ));
 
         let removed_id = removed.id;
         self.clear_access_references(|profile| {
@@ -1635,8 +2094,6 @@ impl AppState {
 
     #[allow(dead_code)]
     pub fn update_ssh_tunnel(&mut self, tunnel: SshTunnelProfile) {
-        let tunnel_name = tunnel.name.clone();
-        let tunnel_id = tunnel.id.to_string();
         if let Some(existing) = self
             .facade
             .ssh_tunnels
@@ -1645,87 +2102,31 @@ impl AppState {
             .find(|t| t.id == tunnel.id)
         {
             *existing = tunnel.clone();
-            let save_result = crate::config_loader::save_ssh_tunnels(
-                &self.storage_runtime,
-                &self.facade.ssh_tunnels.items,
-            );
-
-            let (outcome, error_msg) = match &save_result {
-                Ok(()) => (EventOutcome::Success, None),
-                Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-            };
-
-            self.record_config_event(
-                outcome,
-                CONFIG_UPDATE,
-                "ssh_tunnel_profile",
-                tunnel_id,
-                format!("Updated SSH tunnel '{}'", tunnel_name),
-                error_msg,
-            );
-
-            if let Err(e) = save_result {
-                log::error!("Failed to save SSH tunnel profiles: {}", e);
-            }
+            self.submit_access_write(ssh_tunnel_write(tunnel, CONFIG_UPDATE, "Updated"));
         }
     }
 
     // --- ProxyManager ---
 
     pub fn add_proxy(&mut self, proxy: dbflux_core::ProxyProfile) {
-        let proxy_name = proxy.name.clone();
-        let proxy_id = proxy.id.to_string();
         self.facade.proxies.items.push(proxy.clone());
-        let save_result = crate::config_loader::save_proxy_profiles(
-            &self.storage_runtime,
-            &self.facade.proxies.items,
-        );
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-        };
-
-        self.record_config_event(
-            outcome,
-            CONFIG_CREATE,
-            "proxy_profile",
-            proxy_id,
-            format!("Created proxy '{}'", proxy_name),
-            error_msg,
-        );
-
-        if let Err(e) = save_result {
-            log::error!("Failed to save proxy profiles: {}", e);
-        }
+        self.submit_access_write(proxy_write(proxy, CONFIG_CREATE, "Created"));
     }
 
     pub fn remove_proxy(&mut self, idx: usize) -> Option<dbflux_core::ProxyProfile> {
         let removed = self.facade.remove_proxy(idx)?;
-        let proxy_name = removed.name.clone();
-        let proxy_id = removed.id.to_string();
 
-        // `save_proxy_profiles` only upserts the remaining proxies, so the
-        // removed row has to be deleted explicitly or it reappears on restart.
-        let save_result = self.storage_runtime.proxy_profiles().delete(&proxy_id);
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-        };
-
-        self.record_config_event(
-            outcome,
-            CONFIG_DELETE,
-            "proxy_profile",
-            proxy_id,
-            format!("Deleted proxy '{}'", proxy_name),
-            error_msg,
-        );
-
-        if let Err(e) = save_result {
-            log::error!("Failed to delete proxy profile: {}", e);
-        }
+        // Saving only upserts a profile, so the removed row has to be deleted
+        // explicitly or it reappears on restart.
+        self.submit_access_write(AccessWrite::new(
+            AccessWriteKind::DeleteProxy(removed.id),
+            AccessWriteAudit {
+                action: CONFIG_DELETE,
+                object_type: "proxy_profile",
+                object_id: removed.id.to_string(),
+                summary: format!("Deleted proxy '{}'", removed.name),
+            },
+        ));
 
         let removed_id = removed.id;
         self.clear_access_references(|profile| {
@@ -1748,8 +2149,6 @@ impl AppState {
     }
 
     pub fn update_proxy(&mut self, proxy: dbflux_core::ProxyProfile) {
-        let proxy_name = proxy.name.clone();
-        let proxy_id = proxy.id.to_string();
         if let Some(existing) = self
             .facade
             .proxies
@@ -1758,28 +2157,7 @@ impl AppState {
             .find(|p| p.id == proxy.id)
         {
             *existing = proxy.clone();
-            let save_result = crate::config_loader::save_proxy_profiles(
-                &self.storage_runtime,
-                &self.facade.proxies.items,
-            );
-
-            let (outcome, error_msg) = match &save_result {
-                Ok(()) => (EventOutcome::Success, None),
-                Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-            };
-
-            self.record_config_event(
-                outcome,
-                CONFIG_UPDATE,
-                "proxy_profile",
-                proxy_id,
-                format!("Updated proxy '{}'", proxy_name),
-                error_msg,
-            );
-
-            if let Err(e) = save_result {
-                log::error!("Failed to save proxy profiles: {}", e);
-            }
+            self.submit_access_write(proxy_write(proxy, CONFIG_UPDATE, "Updated"));
         }
     }
 
@@ -1797,39 +2175,30 @@ impl AppState {
 
     // --- AuthProfileManager ---
 
-    /// Adds a stored auth profile. Returns `true` if its secret-kind fields (if
-    /// any) were persisted to the keyring; `false` means the secret could not be
-    /// stored and the caller should warn the user.
-    pub fn add_auth_profile(&mut self, profile: dbflux_core::AuthProfile) -> bool {
-        let profile_name = profile.name.clone();
-        let profile_id = profile.id.to_string();
-        self.facade.auth_profiles.items.push(profile.clone());
-        let save_result = crate::config_loader::save_auth_profiles(
-            &self.storage_runtime,
-            &self.facade.auth_profiles.items,
-        );
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
+    /// Adds a stored auth profile. The list changes at once; the row is
+    /// stored by the access write this hands to the sink (or on the calling
+    /// thread when none is installed), and the secret-kind fields reach the
+    /// keyring once the row is stored. The result says whether they did, or
+    /// names the write whose completion will say so.
+    pub fn add_auth_profile(&mut self, profile: dbflux_core::AuthProfile) -> AuthProfileSave {
+        let audit = AccessWriteAudit {
+            action: CONFIG_CREATE,
+            object_type: "auth_profile",
+            object_id: profile.id.to_string(),
+            summary: format!("Created auth profile '{}'", profile.name),
         };
+        let pending = PendingAuthWrite::Save {
+            values: profile.secret_fields.clone(),
+            orphaned_fields: Vec::new(),
+            profile_id: profile.id,
+        };
+        let row = AuthProfileRow::from(&profile);
+        self.facade.auth_profiles.items.push(profile);
 
-        self.record_config_event(
-            outcome,
-            CONFIG_CREATE,
-            "auth_profile",
-            profile_id,
-            format!("Created auth profile '{}'", profile_name),
-            error_msg,
-        );
-
-        match save_result {
-            Ok(()) => self.persist_auth_secret_fields(&profile),
-            Err(e) => {
-                log::error!("Failed to save auth profiles: {}", e);
-                false
-            }
-        }
+        self.submit_auth_write(pending, audit, |ticket| AccessWriteKind::SaveAuthProfile {
+            row,
+            ticket,
+        })
     }
 
     pub fn remove_auth_profile(&mut self, idx: usize) -> Option<dbflux_core::AuthProfile> {
@@ -1837,63 +2206,28 @@ impl AppState {
             return None;
         }
         let removed = self.facade.auth_profiles.items.remove(idx);
-        let profile_name = removed.name.clone();
-        let profile_id = removed.id.to_string();
-
-        let save_result = crate::config_loader::save_auth_profiles(
-            &self.storage_runtime,
-            &self.facade.auth_profiles.items,
-        );
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
+        let audit = AccessWriteAudit {
+            action: CONFIG_DELETE,
+            object_type: "auth_profile",
+            object_id: removed.id.to_string(),
+            summary: format!("Deleted auth profile '{}'", removed.name),
         };
+        let pending = PendingAuthWrite::Delete {
+            fields: removed.secret_fields.keys().cloned().collect(),
+            profile_id: removed.id,
+        };
+        let id = removed.id;
 
-        self.record_config_event(
-            outcome,
-            CONFIG_DELETE,
-            "auth_profile",
-            profile_id,
-            format!("Deleted auth profile '{}'", profile_name),
-            error_msg,
-        );
+        self.submit_auth_write(pending, audit, |ticket| {
+            AccessWriteKind::DeleteAuthProfile { id, ticket }
+        });
 
-        match save_result {
-            Ok(()) => self.delete_auth_secret_fields(&removed),
-            Err(e) => log::error!("Failed to save auth profiles after remove: {}", e),
-        }
         Some(removed)
     }
 
-    /// Updates a stored auth profile. Returns `true` if its secret-kind fields
-    /// (if any) were persisted to the keyring; `false` means the secret could
-    /// not be stored and the caller should warn the user. A profile that is not
-    /// present is a no-op and returns `true`.
-    pub fn update_auth_profile(&mut self, profile: dbflux_core::AuthProfile) -> bool {
-        let profile_name = profile.name.clone();
-        let profile_id = profile.id.to_string();
-
-        // Delete keyring entries for secret fields that the updated profile no
-        // longer carries, so a removed or replaced secret does not linger in the
-        // OS keyring as orphaned credential material.
-        let old_secret_keys: Vec<String> = self
-            .facade
-            .auth_profiles
-            .items
-            .iter()
-            .find(|i| i.id == profile.id)
-            .map(|existing| existing.secret_fields.keys().cloned().collect())
-            .unwrap_or_default();
-
-        for field_id in old_secret_keys
-            .iter()
-            .filter(|key| !profile.secret_fields.contains_key(*key))
-        {
-            let secret_ref = dbflux_core::auth_field_secret_ref(&profile.id, field_id);
-            self.facade.secrets.delete_by_ref(&secret_ref);
-        }
-
+    /// Updates a stored auth profile, like [`Self::add_auth_profile`]. A
+    /// profile that is not present is a no-op reported as stored.
+    pub fn update_auth_profile(&mut self, profile: dbflux_core::AuthProfile) -> AuthProfileSave {
         let Some(existing) = self
             .facade
             .auth_profiles
@@ -1901,35 +2235,69 @@ impl AppState {
             .iter_mut()
             .find(|i| i.id == profile.id)
         else {
-            return true;
+            return AuthProfileSave::Finished(AuthWriteOutcome::Stored {
+                secrets_persisted: true,
+            });
         };
 
-        *existing = profile.clone();
-        let save_result = crate::config_loader::save_auth_profiles(
-            &self.storage_runtime,
-            &self.facade.auth_profiles.items,
-        );
+        // Keyring entries of secret fields that the updated profile no longer
+        // carries are deleted once the new row is stored, so a removed or
+        // replaced secret does not linger as orphaned credential material,
+        // and a failed row write leaves the stored row's secrets in place.
+        // Fields dropped by an earlier update whose row write failed are
+        // folded in when this write completes (`complete_auth_write`), when
+        // it is known which writes failed.
+        let orphaned_fields: Vec<String> = existing
+            .secret_fields
+            .keys()
+            .filter(|key| !profile.secret_fields.contains_key(*key))
+            .cloned()
+            .collect();
 
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
+        let audit = AccessWriteAudit {
+            action: CONFIG_UPDATE,
+            object_type: "auth_profile",
+            object_id: profile.id.to_string(),
+            summary: format!("Updated auth profile '{}'", profile.name),
         };
+        let pending = PendingAuthWrite::Save {
+            values: profile.secret_fields.clone(),
+            orphaned_fields,
+            profile_id: profile.id,
+        };
+        let row = AuthProfileRow::from(&profile);
+        *existing = profile;
 
-        self.record_config_event(
-            outcome,
-            CONFIG_UPDATE,
-            "auth_profile",
-            profile_id,
-            format!("Updated auth profile '{}'", profile_name),
-            error_msg,
-        );
+        self.submit_auth_write(pending, audit, |ticket| AccessWriteKind::SaveAuthProfile {
+            row,
+            ticket,
+        })
+    }
 
-        match save_result {
-            Ok(()) => self.persist_auth_secret_fields(&profile),
-            Err(e) => {
-                log::error!("Failed to save auth profiles: {}", e);
-                false
-            }
+    /// Hands one auth profile write to the sink, keeping `pending` on the
+    /// foreground until the write completes; or, with no sink, runs it here.
+    fn submit_auth_write(
+        &mut self,
+        pending: PendingAuthWrite,
+        audit: AccessWriteAudit,
+        kind: impl FnOnce(AuthWriteTicket) -> AccessWriteKind,
+    ) -> AuthProfileSave {
+        let ticket = AuthWriteTicket(self.access_writes.next_auth_ticket);
+        self.access_writes.next_auth_ticket += 1;
+        self.access_writes.pending_auth.insert(ticket, pending);
+        let write = AccessWrite::new(kind(ticket), audit);
+
+        if self.access_writes.sink.is_some() {
+            self.submit_access_write(write);
+            return AuthProfileSave::Deferred(ticket);
+        }
+
+        match self.run_access_write(&write) {
+            Some(completion) => AuthProfileSave::Finished(completion.outcome),
+            // A delete has no outcome of its own.
+            None => AuthProfileSave::Finished(AuthWriteOutcome::Stored {
+                secrets_persisted: true,
+            }),
         }
     }
 
@@ -1994,6 +2362,17 @@ impl AppState {
 
     pub fn save_connection_tree(&self) {
         self.facade.tree.save();
+    }
+
+    /// Hands every later connection-tree save to `sink` as a snapshot instead
+    /// of writing it on the calling thread. Until this is called, saves are
+    /// synchronous, which is what bootstrap and non-UI callers rely on.
+    pub fn defer_connection_tree_saves(&mut self, sink: Arc<dyn dbflux_core::TreeSnapshotSink>) {
+        self.facade.tree.defer_saves(sink);
+    }
+
+    pub fn connection_tree_saves_are_deferred(&self) -> bool {
+        self.facade.tree.saves_are_deferred()
     }
 
     pub fn create_folder(&mut self, name: impl Into<String>, parent_id: Option<Uuid>) -> Uuid {
@@ -2555,7 +2934,12 @@ impl AppState {
         &self.facade.profiles.profiles
     }
 
+    /// The profile list for a caller that changes it without naming the
+    /// profiles it changes. Every profile counts as changed, so the next
+    /// [`Self::save_profiles`] writes them all. Code that edits one profile
+    /// uses [`Self::edit_profile`] instead.
     pub fn profiles_mut(&mut self) -> &mut Vec<ConnectionProfile> {
+        self.access_writes.dirty_profiles.mark_everything();
         &mut self.facade.profiles.profiles
     }
 
@@ -2568,7 +2952,7 @@ impl AppState {
     }
 
     pub fn connections(&self) -> &HashMap<Uuid, ConnectedProfile> {
-        &self.facade.connections.connections
+        self.facade.connections.connections()
     }
 
     pub fn remove_database_connection(&mut self, profile_id: Uuid, database: &str) -> bool {
@@ -2749,7 +3133,12 @@ impl AppState {
     }
 
     pub fn connections_mut(&mut self) -> &mut HashMap<Uuid, ConnectedProfile> {
-        &mut self.facade.connections.connections
+        self.facade.connections.connections_mut()
+    }
+
+    /// See [`dbflux_core::ConnectionManager::catalog_generation`].
+    pub fn catalog_generation(&self) -> u64 {
+        self.facade.connections.catalog_generation()
     }
 
     pub fn active_connection_id(&self) -> Option<Uuid> {
@@ -2762,6 +3151,87 @@ impl AppState {
 
     pub fn tasks_mut(&mut self) -> &mut dbflux_core::TaskManager {
         &mut self.facade.tasks
+    }
+
+    pub fn environment_catalog(&self) -> &dbflux_core::EnvironmentCatalog {
+        &self.environment_catalog
+    }
+
+    pub fn set_environment_catalog(&mut self, catalog: dbflux_core::EnvironmentCatalog) {
+        self.environment_catalog = catalog;
+    }
+
+    /// Decides what the environment safety rules do with an operation of
+    /// `classification` on `profile_id`.
+    ///
+    /// The environment and the override come from the saved profile, not from
+    /// the copy captured when the connection opened, so a change saved while
+    /// connected applies to the next statement. A connection whose profile is
+    /// not saved falls back to the connected copy.
+    pub fn environment_decision(
+        &self,
+        profile_id: Uuid,
+        classification: dbflux_core::ExecutionClassification,
+    ) -> dbflux_core::EnvironmentDecision {
+        match self.environment_profile(profile_id) {
+            // A profile with an origin is judged there: the machine applies
+            // its own environment rule and asks for its own confirmation.
+            Some(profile) if profile.runtime.origin.is_some() => {
+                dbflux_core::EnvironmentDecision::Allow
+            }
+            Some(profile) => self.environment_catalog.decide(
+                profile.environment_ref(),
+                profile.environment_rule_override,
+                classification,
+            ),
+            None => dbflux_core::EnvironmentDecision::Allow,
+        }
+    }
+
+    /// What an audit event about `profile_id` records of its environment:
+    /// the environment and, when a rule changed the outcome of an operation of
+    /// `classification`, the rule and the decision. `None` for a profile with
+    /// no environment and no applied rule, so its events stay as they were.
+    pub fn environment_audit(
+        &self,
+        profile_id: Uuid,
+        classification: Option<dbflux_core::ExecutionClassification>,
+    ) -> Option<dbflux_core::EnvironmentAudit> {
+        let profile = self.environment_profile(profile_id)?;
+
+        self.environment_catalog.audit(
+            profile.environment_ref(),
+            profile.environment_rule_override,
+            classification,
+        )
+    }
+
+    /// [`Self::environment_audit`] for a statement run on a connected
+    /// profile, classified the way the environment gates classify it.
+    pub fn environment_audit_for_query(
+        &self,
+        profile_id: Uuid,
+        query: Option<&str>,
+    ) -> Option<dbflux_core::EnvironmentAudit> {
+        let classification = query.and_then(|query| {
+            self.connections().get(&profile_id).map(|connected| {
+                dbflux_core::classify_query_for_language_with_service(
+                    &connected.connection.metadata().query_language,
+                    query,
+                    Some(connected.connection.language_service()),
+                )
+            })
+        });
+
+        self.environment_audit(profile_id, classification)
+    }
+
+    fn environment_profile(&self, profile_id: Uuid) -> Option<&dbflux_core::ConnectionProfile> {
+        self.facade.profiles.find_by_id(profile_id).or_else(|| {
+            self.connections()
+                .get(&profile_id)
+                .map(|connected| &connected.profile)
+        })
     }
 
     pub fn dangerous_query_suppressions(&self) -> &DangerousQuerySuppressions {
@@ -3037,7 +3507,6 @@ impl AppState {
         self.history_manager
             .set_max_entries(settings.max_history_entries);
         self.work_gate.set_limits(work_limits(&settings));
-        dbflux_ssh::set_accept_new_host_keys(settings.ssh_accept_new_host_keys);
 
         self.general_settings = settings;
     }
@@ -3117,17 +3586,17 @@ impl AppState {
 
         let now_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
         let summary = format!("Updated hook definitions ({} hooks)", hook_count);
-        let event = EventRecord::new(
+        let event = EventRecord::config(
             now_ms,
             EventSeverity::Info,
-            EventCategory::Config,
             EventOutcome::Success,
+            &summary,
+            "hook_definition",
+            "global",
         )
         .with_typed_action(CONFIG_CHANGE)
-        .with_summary(&summary)
         .with_origin(EventOrigin::local())
         .with_actor_id("local")
-        .with_object_ref("hook_definition", "global")
         .with_details_json(serde_json::json!({ "hook_count": hook_count }).to_string());
 
         if let Err(error) = self.audit_service.record(event) {
@@ -3198,14 +3667,269 @@ impl AppState {
             tool_id,
         );
 
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .request_execution_mut(plan)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
+    /// Uses the approval a person granted for this exact request (same actor,
+    /// connection, tool and payload), so it authorizes one run only. Returns
+    /// whether one was consumed.
+    pub fn consume_approved_mcp_execution(
+        &mut self,
+        actor_id: String,
+        connection_id: String,
+        tool_id: String,
+        classification: dbflux_policy::ExecutionClassification,
+        payload: serde_json::Value,
+    ) -> Result<bool, String> {
+        let plan = self.mcp_runtime.classify_plan(
+            classification,
+            payload,
+            actor_id,
+            connection_id,
+            tool_id,
+        );
+
+        let consumed = self
+            .mcp_runtime
+            .consume_approved_execution_mut(&plan)
+            .map_err(|error| error.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        consumed.map(|summary| summary.is_some())
+    }
+
+    /// Queues an environment-rule approval. Once a person approves it,
+    /// [`Self::has_approved_mcp_execution`] finds it in the store.
+    pub fn queue_environment_approval(
+        &mut self,
+        connection_id: String,
+        tool_id: String,
+        classification: dbflux_policy::ExecutionClassification,
+        payload: serde_json::Value,
+    ) -> Result<PendingExecutionSummary, String> {
+        let summary = self.request_mcp_execution(
+            ENVIRONMENT_APPROVAL_ACTOR.to_string(),
+            connection_id,
+            tool_id,
+            classification,
+            payload,
+        )?;
+
+        self.record_environment_approval_queued(&summary, classification);
+
+        if let Ok(id) = Uuid::parse_str(&summary.id) {
+            self.environment_queued_approvals.push(id);
+        }
+        Ok(summary)
+    }
+
+    /// Audits an operation an environment rule sent to approval, shaped like
+    /// the authorization event an MCP call queued for approval records.
+    fn record_environment_approval_queued(
+        &self,
+        summary: &PendingExecutionSummary,
+        classification: dbflux_policy::ExecutionClassification,
+    ) {
+        let audit = Uuid::parse_str(&summary.connection_id)
+            .ok()
+            .and_then(|profile_id| self.environment_audit(profile_id, Some(classification)));
+
+        let mut event = EventRecord::new(
+            dbflux_core::chrono::Utc::now().timestamp_millis(),
+            EventSeverity::Info,
+            EventCategory::Mcp,
+            EventOutcome::Pending,
+        )
+        .with_typed_action(dbflux_core::observability::actions::MCP_AUTHORIZE)
+        .with_summary(format!(
+            "Environment rule queued an approval: tool={} classification={:?}",
+            summary.tool_id, classification
+        ))
+        .with_actor_id(&summary.actor_id)
+        .with_object_ref("tool", &summary.tool_id)
+        .with_origin(EventOrigin::local())
+        .with_details_json(
+            serde_json::json!({
+                "classification": format!("{classification:?}"),
+                "decision": "approval_required",
+                "pending_execution_id": summary.id,
+            })
+            .to_string(),
+        )
+        .with_environment(audit.as_ref());
+        event.connection_id = Some(summary.connection_id.clone());
+
+        if let Err(error) = self.audit_service.record(event) {
+            log::warn!("Failed to record the queued environment approval: {error}");
+        }
+    }
+
+    /// How many environment-rule approvals are approved and not yet used.
+    pub fn unused_environment_approvals(&self) -> usize {
+        let store = self.mcp_runtime.approval_service().store();
+        self.environment_queued_approvals
+            .iter()
+            .filter(|id| {
+                matches!(
+                    store.get_execution(**id),
+                    Ok(Some(execution))
+                        if execution.status == dbflux_approval::PendingStatus::Approved
+                )
+            })
+            .count()
+    }
+
+    /// Whether the store holds an approved, unused item for this exact
+    /// request by the environment-rule actor (`"user"`). Does not consume it.
+    /// The store is the source of truth, so an approval granted before an
+    /// application restart is found too.
+    pub fn has_approved_mcp_execution(
+        &mut self,
+        connection_id: &str,
+        tool_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<bool, String> {
+        let plan = dbflux_approval::ExecutionPlan {
+            connection_id: connection_id.to_string(),
+            actor_id: ENVIRONMENT_APPROVAL_ACTOR.to_string(),
+            tool_id: tool_id.to_string(),
+            classification: dbflux_policy::ExecutionClassification::Write,
+            payload: payload.clone(),
+        };
+
+        self.mcp_runtime
+            .approval_service()
+            .find_approved(&plan)
+            .map(|approved| approved.is_some())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Reads the pending-approvals queue from the store. For event handlers
+    /// that need fresh data; render paths use
+    /// [`Self::cached_mcp_pending_executions`].
     pub fn list_mcp_pending_executions(&self) -> Result<Vec<PendingExecutionSummary>, String> {
         dbflux_mcp::McpGovernanceService::list_pending_executions(&self.mcp_runtime)
             .map_err(|error| error.to_string())
+    }
+
+    /// The pending-approvals queue as of the last
+    /// [`Self::refresh_pending_approvals_snapshot`], or the error that read
+    /// returned. Never touches the store, so it is safe on a render path; it
+    /// can lag a request created by another process until the next poll.
+    pub fn cached_mcp_pending_executions(&self) -> Result<&[PendingExecutionSummary], &str> {
+        self.pending_approvals_snapshot
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(String::as_str)
+    }
+
+    /// Reads the store and replaces the snapshot, whether the read succeeded
+    /// or failed. The read and the store are one foreground step, so it is
+    /// newer than every background read that is still in flight and wins
+    /// over it.
+    pub fn refresh_pending_approvals_snapshot(&mut self) {
+        let read = self.list_mcp_pending_executions();
+
+        self.store_newest_snapshot(read);
+    }
+
+    /// Marks the start of a background read of the queue. Call it on the
+    /// foreground before the read is spawned and hand the ticket to
+    /// [`Self::store_pending_approvals_snapshot`] with the result.
+    pub fn begin_pending_approvals_read(&mut self) -> SnapshotTicket {
+        self.snapshot_tickets_issued += 1;
+
+        SnapshotTicket {
+            order: self.snapshot_tickets_issued,
+        }
+    }
+
+    /// Replaces the snapshot with a read the caller made off the foreground
+    /// through [`Self::pending_approvals_queue`], so the foreground never
+    /// reads the store to refresh it. Returns `false` and changes nothing
+    /// when a read or decision that started later already stored its result:
+    /// this one is older than the snapshot, and the caller must not announce
+    /// it. The ticket is consumed either way.
+    pub fn store_pending_approvals_snapshot(
+        &mut self,
+        ticket: SnapshotTicket,
+        read: Result<Vec<PendingExecutionSummary>, String>,
+    ) -> bool {
+        if ticket.order <= self.snapshot_ticket_stored {
+            return false;
+        }
+
+        self.snapshot_ticket_stored = ticket.order;
+        self.pending_approvals_snapshot = read;
+        true
+    }
+
+    /// Stores a result produced in the same foreground step that asks for it.
+    fn store_newest_snapshot(&mut self, read: Result<Vec<PendingExecutionSummary>, String>) {
+        self.snapshot_tickets_issued += 1;
+        self.snapshot_ticket_stored = self.snapshot_tickets_issued;
+        self.pending_approvals_snapshot = read;
+    }
+
+    /// A `Send` handle on the pending queue for reading it or deciding on it
+    /// from a background thread. The caller applies the result with
+    /// [`Self::store_pending_approvals_snapshot`] or
+    /// [`Self::complete_pending_decision`] on the foreground.
+    pub fn pending_approvals_queue(&self) -> dbflux_mcp::PendingQueue {
+        self.mcp_runtime.pending_queue()
+    }
+
+    /// Replaces the runtime on a store the test controls.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_pending_approvals_store(
+        &mut self,
+        store: Arc<dyn dbflux_approval::PendingExecutionStore>,
+    ) {
+        self.mcp_runtime = McpRuntime::new(self.audit_service.clone(), store);
+    }
+
+    /// Claims the decision slot of `pending_id`. Returns `None` when a
+    /// decision for it is already on its way to the store, and the caller
+    /// must then do nothing. The claim goes to
+    /// [`Self::complete_pending_decision`], which releases the slot.
+    pub fn begin_pending_decision(&mut self, pending_id: &str) -> Option<DecisionClaim> {
+        self.pending_decisions_in_flight
+            .insert(pending_id.to_string())
+            .then(|| DecisionClaim {
+                pending_id: pending_id.to_string(),
+            })
+    }
+
+    /// Applies a decision whose store part ran off the foreground: releases
+    /// the slot, writes the audit row and queues the runtime event when the
+    /// store accepted it, and replaces the snapshot with the queue read the
+    /// background step made right after, accepted or not.
+    ///
+    /// The snapshot is ordered as of this call, not of the decision's start:
+    /// the queue read behind it ran after the store write, so it is newer
+    /// than any read that was still in flight when this decision completes,
+    /// including one that started after the decision did but listed the
+    /// queue before the write.
+    pub fn complete_pending_decision(
+        &mut self,
+        claim: DecisionClaim,
+        decided: Result<dbflux_mcp::DecidedExecution, dbflux_mcp::GovernanceError>,
+        queue_after: Result<Vec<PendingExecutionSummary>, String>,
+    ) -> Result<ApprovalOutcome, String> {
+        self.pending_decisions_in_flight.remove(&claim.pending_id);
+
+        let result = decided
+            .and_then(|decided| self.mcp_runtime.record_decision(decided))
+            .map_err(|error| error.to_string());
+
+        self.store_newest_snapshot(queue_after);
+        result
     }
 
     pub fn get_mcp_pending_execution(
@@ -3220,9 +3944,13 @@ impl AppState {
         &mut self,
         pending_id: &str,
     ) -> Result<ApprovalOutcome, String> {
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .approve_pending_execution_with_origin_mut(pending_id, "local", EventOrigin::local())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
     /// Rejects a pending MCP execution. `reason` is shown to the requesting
@@ -3232,14 +3960,18 @@ impl AppState {
         pending_id: &str,
         reason: Option<&str>,
     ) -> Result<ApprovalOutcome, String> {
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .reject_pending_execution_with_origin_mut(
                 pending_id,
                 "local",
                 reason,
                 EventOrigin::local(),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
     pub fn drain_mcp_runtime_events(&mut self) -> Vec<McpRuntimeEvent> {
@@ -3329,11 +4061,18 @@ impl AppState {
         };
 
         profile.mcp_governance = governance;
+        self.access_writes.dirty_profiles.mark(profile_id, None);
         self.save_profiles();
 
         Ok(())
     }
 
+    /// Writes the governance settings (trusted clients, roles, policies) on the
+    /// calling thread and returns the outcome of that write. The governance
+    /// bindings of connection profiles live in profile rows: profiles changed
+    /// in memory and not yet written are requested here, and the writer
+    /// reports a failure of those writes when they complete, so the returned
+    /// result covers only the settings.
     #[allow(clippy::result_large_err)]
     pub fn persist_mcp_governance(&mut self) -> Result<(), String> {
         let repo = self.storage_runtime.governance_settings();
@@ -3415,7 +4154,10 @@ impl AppState {
     #[allow(dead_code)]
     pub fn reload_mcp_runtime_from_db(&mut self) -> Result<(), String> {
         self.mcp_runtime.clear();
-        self.bootstrap_mcp_runtime_from_persistence()
+        let result = self.bootstrap_mcp_runtime_from_persistence();
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 }
 
@@ -3514,10 +4256,95 @@ impl AppState {
         Ok((input, profile_name, driver))
     }
 
+    /// Collects what a diagnostic run needs for `profile`, the way Test
+    /// Connection prepares its probe. Failures to prepare the pipeline or read
+    /// the password stay in the input so the run reports them as findings.
+    pub fn prepare_diagnostics_input(
+        &self,
+        profile: ConnectionProfile,
+        driver: Arc<dyn DbDriver>,
+        password: Result<Option<SecretString>, String>,
+        ssh_secret: Option<SecretString>,
+        cancel: CancelToken,
+    ) -> crate::diagnostics::DiagnosticsInput {
+        let pipeline = if self.profile_uses_connect_pipeline(&profile) {
+            self.build_pipeline_input_with_access(profile.clone(), cancel, |context| {
+                self.lazy_access_manager(context)
+            })
+            .map(Some)
+        } else {
+            Ok(None)
+        };
+        let hooks = self.resolve_profile_hooks(&profile);
+        let skipped_hook_count = hooks.pre_connect.len()
+            + hooks.post_connect.len()
+            + hooks.pre_disconnect.len()
+            + hooks.post_disconnect.len();
+        let access_endpoint = crate::diagnostics::access_endpoint(
+            &profile,
+            &self.facade.ssh_tunnels.items,
+            &self.facade.proxies.items,
+        );
+
+        crate::diagnostics::DiagnosticsInput {
+            profile,
+            driver,
+            password,
+            ssh_secret,
+            pipeline,
+            access_endpoint,
+            skipped_hook_count,
+        }
+    }
+
+    /// The app's access manager with every tunnel and proxy credential read
+    /// now, on the calling thread (the connect path and Test connection).
+    fn eager_access_manager(
+        &self,
+        context: AccessManagerContext,
+    ) -> Arc<dyn dbflux_core::access::AccessManager> {
+        build_access_manager(
+            &self.facade.ssh_tunnels.items,
+            &self.facade.proxies.items,
+            &self.facade.secrets,
+            context,
+        )
+    }
+
+    /// The same manager, built when the first access is opened, which the
+    /// diagnostics run does on its own thread: the keyring reads (each can
+    /// block) never run on the thread that prepared the input.
+    fn lazy_access_manager(
+        &self,
+        context: AccessManagerContext,
+    ) -> Arc<dyn dbflux_core::access::AccessManager> {
+        let ssh_tunnels = self.facade.ssh_tunnels.items.clone();
+        let proxies = self.facade.proxies.items.clone();
+        let store = self.facade.secrets.secret_store_arc();
+
+        Arc::new(crate::diagnostics::LazyAccessManager::new(move || {
+            let manager = dbflux_core::SecretManager::new(Box::new(SharedSecretStore(store)));
+            build_access_manager(&ssh_tunnels, &proxies, &manager, context)
+        }))
+    }
+
     pub fn build_pipeline_input_for_profile(
         &self,
         profile: ConnectionProfile,
         cancel: CancelToken,
+    ) -> Result<dbflux_core::PipelineInput, String> {
+        self.build_pipeline_input_with_access(profile, cancel, |context| {
+            self.eager_access_manager(context)
+        })
+    }
+
+    /// Builds the pipeline input with the access manager `make_access` returns.
+    /// Everything else is plain data collected from the app state.
+    fn build_pipeline_input_with_access(
+        &self,
+        mut profile: ConnectionProfile,
+        cancel: CancelToken,
+        make_access: impl FnOnce(AccessManagerContext) -> Arc<dyn dbflux_core::access::AccessManager>,
     ) -> Result<dbflux_core::PipelineInput, String> {
         let selected_auth_profile_id = profile
             .access_kind
@@ -3530,15 +4357,10 @@ impl AppState {
             })
             .or(profile.auth_profile_id);
 
-        let selected_auth_profile = selected_auth_profile_id.and_then(|auth_id| {
-            self.list_auth_profiles()
-                .into_iter()
-                .find(|p| p.id == auth_id && p.enabled)
-        });
-
-        let auth_profile =
-            selected_auth_profile.or_else(|| self.infer_auth_profile_for_connection(&profile));
-
+        let profiles = self.list_auth_profiles();
+        let auth_profile = selected_auth_profile_id
+            .and_then(|id| profiles.iter().find(|p| p.id == id && p.enabled).cloned())
+            .or_else(|| self.infer_auth_profile_for_connection(&profile));
         let uses_managed_access = matches!(
             profile.access_kind,
             Some(dbflux_core::access::AccessKind::Managed { .. })
@@ -3575,37 +4397,26 @@ impl AppState {
             );
         }
 
-        let (auth_profile, auth_provider): (
-            Option<dbflux_core::auth::AuthProfile>,
-            Option<Box<dyn dbflux_core::auth::DynAuthProvider>>,
-        ) = if let Some(profile) = auth_profile {
-            let provider = self
-                .auth_provider_registry
-                .get(&profile.provider_id)
-                .ok_or_else(|| {
-                    format!("Auth provider '{}' is not available", profile.provider_id)
-                })?;
-
-            let profile_registry_snapshot: Vec<dbflux_core::auth::AuthProfile> =
-                self.list_auth_profiles();
-            let expanded = dbflux_core::auth::expand_auth_profile_refs(
-                &profile,
-                provider.form_def(),
-                &|target_id| {
-                    profile_registry_snapshot
-                        .iter()
-                        .find(|p| p.id == *target_id)
-                        .cloned()
-                },
-            );
-
-            (
-                Some(expanded),
-                Some(RegistryAuthProviderWrapper::boxed(provider)),
-            )
-        } else {
-            (None, None)
+        let resolve = |auth: dbflux_core::AuthProfile| {
+            let provider = self.auth_provider_registry.get(&auth.provider_id);
+            dbflux_core::pipeline::PipelineAuth::resolve(auth, &profiles, provider)
         };
+        let generated_password = self
+            .driver_for_profile(&profile)
+            .and_then(|driver| driver.generated_password(&profile));
+        let database_auth = if let Some(auth) = generated_password {
+            auth.bind_auth_profile(&mut profile, auth_profile.as_ref(), &profiles)
+                .map_err(|error| error.to_string())?
+                .map(resolve)
+                .transpose()?
+        } else {
+            None
+        };
+        let (auth_profile, auth_provider) = auth_profile
+            .map(resolve)
+            .transpose()?
+            .map(|auth| (auth.profile, auth.provider))
+            .unzip();
 
         let cache = Arc::new(dbflux_core::values::ValueCache::new(
             std::time::Duration::from_secs(300),
@@ -3616,54 +4427,19 @@ impl AppState {
         #[cfg(feature = "aws")]
         let aws_profile_name = auth_profile
             .as_ref()
-            .and_then(|p| p.fields.get("profile_name").cloned());
+            .and_then(|profile| profile.fields.get("profile_name").cloned());
 
-        let ssh_tunnels = self
-            .facade
-            .ssh_tunnels
-            .items
-            .iter()
-            .map(|tunnel| {
-                (
-                    tunnel.id,
-                    crate::access_manager::ResolvedSshTunnel {
-                        config: tunnel.config.clone(),
-                        secret: self.facade.secrets.get_ssh_tunnel_secret(tunnel),
-                    },
-                )
-            })
-            .collect();
-
-        let proxy_tunnels = self
-            .facade
-            .proxies
-            .items
-            .iter()
-            .map(|proxy| {
-                (
-                    proxy.id,
-                    dbflux_core::ResolvedProxy {
-                        profile: proxy.clone(),
-                        secret: self.facade.secrets.get_proxy_secret(proxy),
-                    },
-                )
-            })
-            .collect();
-
-        let access_manager: Arc<dyn dbflux_core::access::AccessManager> =
-            Arc::new(crate::access_manager::AppAccessManager::new(
-                ssh_tunnels,
-                proxy_tunnels,
-                #[cfg(feature = "aws")]
-                Some(Arc::new(dbflux_ssm::SsmTunnelFactory::new(
-                    aws_profile_name,
-                ))),
-            ));
+        let access_manager = make_access(AccessManagerContext {
+            #[cfg(feature = "aws")]
+            aws_profile_name,
+        });
 
         Ok(dbflux_core::PipelineInput {
             profile,
             auth_provider,
             auth_profile,
+            database_auth,
+            generated_password,
             resolver,
             access_manager,
             cancel,
@@ -3714,6 +4490,27 @@ impl AppState {
     }
 }
 
+/// Position of a background read of the pending queue among the writes to the
+/// snapshot. Only [`AppState::begin_pending_approvals_read`] makes one; it is
+/// neither `Clone` nor `Copy` and storing a result consumes it, so a ticket
+/// cannot be invented or used for two results.
+#[cfg(feature = "mcp")]
+#[derive(Debug)]
+#[must_use = "a read without its ticket cannot be stored"]
+pub struct SnapshotTicket {
+    order: u64,
+}
+
+/// Proof that the decision slot of one pending execution is held. Only
+/// [`AppState::begin_pending_decision`] makes one and
+/// [`AppState::complete_pending_decision`] consumes it.
+#[cfg(feature = "mcp")]
+#[derive(Debug)]
+#[must_use = "the slot stays taken until the claim completes"]
+pub struct DecisionClaim {
+    pending_id: String,
+}
+
 /// A driver cancel that failed after it was dispatched, so the task could
 /// not be told: the query keeps running until it finishes on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3731,6 +4528,36 @@ pub struct CancelMessages {
     pub unsupported: fn(driver: &str) -> String,
     /// The cancel could not be sent now (arguments: driver name, error).
     pub not_sent: fn(driver: &str, error: &str) -> String,
+}
+
+fn proxy_write(
+    proxy: dbflux_core::ProxyProfile,
+    action: dbflux_core::observability::AuditAction,
+    verb: &str,
+) -> AccessWrite {
+    let audit = AccessWriteAudit {
+        action,
+        object_type: "proxy_profile",
+        object_id: proxy.id.to_string(),
+        summary: format!("{verb} proxy '{}'", proxy.name),
+    };
+
+    AccessWrite::new(AccessWriteKind::SaveProxy(proxy), audit)
+}
+
+fn ssh_tunnel_write(
+    tunnel: SshTunnelProfile,
+    action: dbflux_core::observability::AuditAction,
+    verb: &str,
+) -> AccessWrite {
+    let audit = AccessWriteAudit {
+        action,
+        object_type: "ssh_tunnel_profile",
+        object_id: tunnel.id.to_string(),
+        summary: format!("{verb} SSH tunnel '{}'", tunnel.name),
+    };
+
+    AccessWrite::new(AccessWriteKind::SaveSshTunnel(tunnel), audit)
 }
 
 fn record_cancel_failure(sink: &CancelFailureSink, driver: String, error: String) {
@@ -3830,6 +4657,87 @@ fn driver_cancel_hook_with(
     })
 }
 
+/// What the access manager needs from the pipeline input being built.
+struct AccessManagerContext {
+    #[cfg(feature = "aws")]
+    aws_profile_name: Option<String>,
+}
+
+/// Reads through the app's store, which `SecretManager` can wrap without
+/// owning it.
+struct SharedSecretStore(Arc<RwLock<Box<dyn dbflux_core::SecretStore>>>);
+
+impl SharedSecretStore {
+    fn store(&self) -> std::sync::RwLockReadGuard<'_, Box<dyn dbflux_core::SecretStore>> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl dbflux_core::SecretStore for SharedSecretStore {
+    fn is_available(&self) -> bool {
+        self.store().is_available()
+    }
+
+    fn get(&self, secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+        self.store().get(secret_ref)
+    }
+
+    fn set(&self, secret_ref: &str, value: &SecretString) -> Result<(), DbError> {
+        self.store().set(secret_ref, value)
+    }
+
+    fn delete(&self, secret_ref: &str) -> Result<(), DbError> {
+        self.store().delete(secret_ref)
+    }
+}
+
+fn build_access_manager(
+    ssh_tunnels: &[SshTunnelProfile],
+    proxies: &[dbflux_core::ProxyProfile],
+    manager: &dbflux_core::SecretManager,
+    context: AccessManagerContext,
+) -> Arc<dyn dbflux_core::access::AccessManager> {
+    #[cfg(not(feature = "aws"))]
+    let AccessManagerContext {} = context;
+
+    let ssh_tunnels = ssh_tunnels
+        .iter()
+        .map(|tunnel| {
+            (
+                tunnel.id,
+                crate::access_manager::ResolvedSshTunnel {
+                    config: tunnel.config.clone(),
+                    secret: manager.get_ssh_tunnel_secret(tunnel),
+                },
+            )
+        })
+        .collect();
+
+    let proxy_tunnels = proxies
+        .iter()
+        .map(|proxy| {
+            (
+                proxy.id,
+                dbflux_core::ResolvedProxy {
+                    profile: proxy.clone(),
+                    secret: manager.get_proxy_secret(proxy),
+                },
+            )
+        })
+        .collect();
+
+    Arc::new(crate::access_manager::AppAccessManager::new(
+        ssh_tunnels,
+        proxy_tunnels,
+        #[cfg(feature = "aws")]
+        Some(Arc::new(dbflux_ssm::SsmTunnelFactory::new(
+            context.aws_profile_name,
+        ))),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3851,7 +4759,24 @@ mod tests {
 
     mod target_claims;
 
+    #[cfg(feature = "mcp")]
+    mod pending_approvals;
+
+    #[cfg(feature = "mcp")]
+    mod environment_audit;
+
+    #[cfg(feature = "mcp")]
+    mod approval_restart;
+
     mod query_cancel;
+
+    mod auth_profile_writes;
+
+    mod connection_profile_writes;
+
+    mod environment_writes;
+
+    mod remote_profiles;
 
     #[test]
     fn profile_session_generation_absent_profile_is_none() {
@@ -4405,6 +5330,159 @@ mod tests {
             Some("example-sso-profile")
         );
         assert!(input.auth_provider.is_some());
+    }
+
+    // --- Diagnostics input preparation ---
+
+    fn aws_sso_cloudwatch_profile() -> ConnectionProfile {
+        ConnectionProfile::new(
+            "cloudwatch",
+            DbConfig::CloudWatchLogs {
+                region: "us-east-1".to_string(),
+                profile: Some("example-sso-profile".to_string()),
+                endpoint: None,
+            },
+        )
+    }
+
+    fn diagnostics_test_state(profile: &ConnectionProfile) -> AppState {
+        let mut state = test_state_with_profiles(HashMap::new(), vec![profile.clone()]);
+        state
+            .auth_provider_registry
+            .register(Arc::new(TestAuthProvider::with_importable_profile(
+                "aws-sso",
+                "example-sso-profile",
+            )));
+        state
+    }
+
+    fn diagnostics_test_driver() -> Arc<dyn DbDriver> {
+        password_test_drivers(false)
+            .remove("postgres")
+            .expect("the test driver")
+    }
+
+    #[test]
+    fn diagnostics_use_the_pipeline_when_the_auth_profile_is_only_inferred() {
+        let profile = aws_sso_cloudwatch_profile();
+        let state = diagnostics_test_state(&profile);
+        assert!(!profile.uses_pipeline());
+
+        let input = state.prepare_diagnostics_input(
+            profile,
+            diagnostics_test_driver(),
+            Ok(None),
+            None,
+            CancelToken::new(),
+        );
+
+        let pipeline = input.pipeline.expect("the pipeline input builds");
+        let pipeline = pipeline.expect("an inferred auth profile selects the pipeline");
+        assert_eq!(
+            pipeline.auth_profile.map(|auth| auth.provider_id),
+            Some("aws-sso".to_string())
+        );
+    }
+
+    struct ThreadRecordingStore {
+        reads: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
+    }
+
+    impl dbflux_core::SecretStore for ThreadRecordingStore {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn get(&self, _secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+            self.reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(std::thread::current().id());
+            Ok(None)
+        }
+
+        fn set(&self, _secret_ref: &str, _value: &SecretString) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn delete(&self, _secret_ref: &str) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn preparing_diagnostics_reads_no_tunnel_or_proxy_secret_on_the_calling_thread() {
+        let profile = aws_sso_cloudwatch_profile();
+        let mut state = diagnostics_test_state(&profile);
+        state
+            .facade
+            .ssh_tunnels
+            .items
+            .push(dbflux_core::SshTunnelProfile::new(
+                "bastion",
+                dbflux_core::SshTunnelConfig {
+                    host: "bastion.example.com".to_string(),
+                    port: 22,
+                    user: "ops".to_string(),
+                    auth_method: Default::default(),
+                    ssh_config_host: None,
+                },
+            ));
+        state.facade.proxies.items.push(dbflux_core::ProxyProfile {
+            id: Uuid::new_v4(),
+            name: "corp".to_string(),
+            kind: dbflux_core::ProxyKind::Http,
+            host: "proxy.example.com".to_string(),
+            port: 3128,
+            auth: dbflux_core::ProxyAuth::None,
+            no_proxy: None,
+            enabled: true,
+            save_secret: true,
+            ca_certificate_path: None,
+        });
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        *state.secret_store().write().expect("secret store lock") =
+            Box::new(ThreadRecordingStore {
+                reads: reads.clone(),
+            });
+
+        let input = state.prepare_diagnostics_input(
+            profile,
+            diagnostics_test_driver(),
+            Ok(None),
+            None,
+            CancelToken::new(),
+        );
+
+        let recorded = || {
+            reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        assert!(
+            recorded().is_empty(),
+            "the foreground read {:?}",
+            recorded()
+        );
+
+        let access_manager = input
+            .pipeline
+            .expect("the pipeline input builds")
+            .expect("the pipeline is used")
+            .access_manager;
+        let background = std::thread::spawn(move || {
+            futures::executor::block_on(access_manager.open(&AccessKind::Direct, "db", 5432))
+                .expect("a direct access opens");
+            std::thread::current().id()
+        })
+        .join()
+        .expect("the background thread finishes");
+
+        let recorded = recorded();
+        assert_eq!(recorded.len(), 2, "one read per tunnel and proxy");
+        assert!(recorded.iter().all(|thread| *thread == background));
+        assert_ne!(background, std::thread::current().id());
     }
 
     // --- Password prompt for profiles that do not save their password ---
@@ -5071,6 +6149,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "trino")]
+    fn trino_registration_present_when_feature_enabled() {
+        let drivers = AppState::build_builtin_drivers();
+        assert!(
+            drivers.contains_key("trino"),
+            "driver map must contain the 'trino' key when the trino feature is enabled"
+        );
+
+        let driver = drivers
+            .get("trino")
+            .expect("trino driver must be registered");
+        assert_eq!(driver.driver_key(), "builtin:trino");
+    }
+
+    #[test]
+    #[cfg(feature = "presto")]
+    fn presto_registration_present_when_feature_enabled() {
+        let drivers = AppState::build_builtin_drivers();
+        assert!(
+            drivers.contains_key("presto"),
+            "driver map must contain the 'presto' key when the presto feature is enabled"
+        );
+
+        let driver = drivers
+            .get("presto")
+            .expect("presto driver must be registered");
+        assert_eq!(driver.driver_key(), "builtin:presto");
+    }
+
+    #[test]
     fn appstate_new_with_storage_runtime_returns_result_and_propagates_viz_failure() {
         // Uses a directory as the DB path. open_dbflux_db will succeed (migrations
         // ran during StorageRuntime construction on the real path), but viz_connection()
@@ -5332,6 +6440,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
         let tunnel = SshTunnelProfile {
             id: Uuid::new_v4(),

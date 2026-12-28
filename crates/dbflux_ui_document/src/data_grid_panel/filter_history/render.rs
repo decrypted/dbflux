@@ -117,6 +117,10 @@ impl DataGridPanel {
 
     /// The popup under the WHERE field: its search field, then the table's
     /// filters, newest first, narrowed to the search, then "Clear history".
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(in crate::data_grid_panel) fn render_filter_history_menu(
         &self,
         cx: &mut Context<Self>,

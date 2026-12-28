@@ -107,8 +107,9 @@ fn refresh_sso_token_blocking(
         .map_err(|err| format!("failed to create a Tokio runtime: {}", err))?;
 
     runtime.block_on(async move {
-        // Same configuration aws-config uses for its own refresh: the default
-        // chain (proxy, endpoint and FIPS settings) with the cached SSO region.
+        // On the desktop, the same configuration aws-config uses for its own
+        // refresh: the default chain (proxy, endpoint and FIPS settings) with
+        // the cached SSO region.
         // CreateToken is unsigned, so no credentials are resolved.
         let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(aws_config::Region::new(request.region.clone()))
@@ -118,7 +119,10 @@ fn refresh_sso_token_blocking(
             loader = loader.endpoint_url(url);
         }
 
-        let sdk_config = loader.load().await;
+        let sdk_config = crate::egress::process_egress()
+            .load_configured(loader, None)
+            .await
+            .map_err(|err| err.to_string())?;
 
         let output = aws_sdk_ssooidc::Client::new(&sdk_config)
             .create_token()
@@ -221,7 +225,7 @@ fn replace_file_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> 
 
     let result = write_then_rename(&temp_path, path, contents, permissions);
     if result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
+        crate::config::remove_leftover(&temp_path, "SSO cache temp file");
     }
     result
 }

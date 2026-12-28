@@ -25,7 +25,7 @@ pub struct HookDefinitionRepository {
 
 impl HookDefinitionRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 
@@ -377,7 +377,8 @@ impl HookDefinitionRepository {
         Ok(())
     }
 
-    pub fn read_command_in_transaction(
+    #[cfg(test)]
+    pub(crate) fn read_command_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
     ) -> Result<Option<HookCommandDto>, StorageError> {
@@ -407,7 +408,7 @@ impl HookDefinitionRepository {
         }
     }
 
-    pub fn write_command_in_transaction(
+    pub(crate) fn write_command_in_transaction(
         tx: &Transaction<'_>,
         command: &HookCommandDto,
     ) -> Result<(), StorageError> {
@@ -437,7 +438,7 @@ impl HookDefinitionRepository {
         Ok(())
     }
 
-    pub fn delete_command_in_transaction(
+    pub(crate) fn delete_command_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
     ) -> Result<(), StorageError> {
@@ -453,7 +454,8 @@ impl HookDefinitionRepository {
         Ok(())
     }
 
-    pub fn read_environment_in_transaction(
+    #[cfg(test)]
+    pub(crate) fn read_environment_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
     ) -> Result<HashMap<String, String>, StorageError> {
@@ -479,7 +481,7 @@ impl HookDefinitionRepository {
             })
     }
 
-    pub fn write_environment_in_transaction(
+    pub(crate) fn write_environment_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
         environment: &HashMap<String, String>,
@@ -501,7 +503,7 @@ impl HookDefinitionRepository {
         Ok(())
     }
 
-    pub fn delete_environment_in_transaction(
+    pub(crate) fn delete_environment_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
     ) -> Result<(), StorageError> {
@@ -750,8 +752,16 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn replace_all_atomic_replaces_rows_and_children_after_preflight() {
         let path = temp_db("replace_all_atomic");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -896,14 +906,30 @@ mod tests {
             HashMap::new()
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn replace_all_atomic_rejects_invalid_desired_rows_without_mutation() {
         let path = temp_db("replace_all_preflight");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -943,14 +969,30 @@ mod tests {
         assert_eq!(persisted.name, "Existing");
         assert_eq!(repo.count().expect("should count rows"), 1);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn replace_all_atomic_rejects_duplicate_and_protected_identities() {
         let path = temp_db("replace_all_identity_preflight");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -999,14 +1041,34 @@ mod tests {
             "Existing"
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn replace_all_atomic_rejects_all_name_and_identity_preflight_failures() {
         let path = temp_db("replace_all_complete_preflight");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -1098,14 +1160,34 @@ mod tests {
             );
         }
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn replace_all_atomic_rolls_back_parent_payload_children_and_deletions() {
         let path = temp_db("replace_all_rollback");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -1213,14 +1295,30 @@ mod tests {
             "echo deleted"
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn hook_insert_and_fetch() {
         let path = temp_db("hook_insert");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -1254,14 +1352,30 @@ mod tests {
             .expect("updated hook should exist");
         assert_eq!(updated.kind_json, dto.kind_json);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn transaction_local_child_helpers_replace_command_and_environment() {
         let path = temp_db("transaction_children");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -1326,14 +1440,30 @@ mod tests {
 
         tx.commit().expect("should commit transaction");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn update_retains_legacy_kind_json_when_no_canonical_payload_is_provided() {
         let path = temp_db("legacy_kind_json");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -1376,8 +1506,20 @@ mod tests {
             Some(r#"{"legacy":"payload"}"#)
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

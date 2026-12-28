@@ -10,7 +10,7 @@ use crate::error::StorageError;
 /// On Unix the database file is narrowed to `0o600` immediately after opening.
 /// There is a brief TOCTOU window between `Connection::open` and the chmod; this
 /// matches the accepted pattern in `dbflux_ipc::auth`.
-pub fn open_database(path: &Path) -> Result<Connection, StorageError> {
+pub(crate) fn open_database(path: &Path) -> Result<Connection, StorageError> {
     let conn = Connection::open(path).map_err(|source| StorageError::Sqlite {
         path: path.to_path_buf(),
         source,
@@ -65,7 +65,7 @@ fn apply_default_pragmas(conn: &Connection, path: &Path) -> Result<(), StorageEr
 /// no-op while a transaction is active. Migrations that rebuild a table (drop +
 /// recreate to change constraints) require enforcement OFF, otherwise dropping
 /// a referenced parent triggers cascading deletes on its child rows.
-pub fn set_foreign_keys(conn: &Connection, enabled: bool) -> Result<(), StorageError> {
+pub(crate) fn set_foreign_keys(conn: &Connection, enabled: bool) -> Result<(), StorageError> {
     conn.pragma_update(None, "foreign_keys", if enabled { "ON" } else { "OFF" })
         .map_err(|source| StorageError::Sqlite {
             path: std::path::PathBuf::from("<dbflux>"),
@@ -99,8 +99,20 @@ mod tests {
             p
         });
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&wal);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&shm);
 
         // Open the DB and write data so SQLite actually creates real WAL/SHM sidecars.
@@ -140,8 +152,20 @@ mod tests {
             }
         }
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&wal);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&shm);
     }
 
@@ -151,8 +175,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let path = temp_db("secure");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 
         open_database(&path).expect("open_database should succeed");
@@ -168,14 +204,30 @@ mod tests {
             mode & 0o777
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
     fn open_creates_file_and_applies_pragmas() {
         let path = temp_db("open");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
 
         let conn = open_database(&path).expect("should open");
@@ -196,8 +248,20 @@ mod tests {
             .unwrap();
         assert_eq!(fk, 1);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

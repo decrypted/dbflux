@@ -1,18 +1,14 @@
 //! Moving a dashboard stored for a narrower grid onto the 12-column grid. Rows are
 //! read back through a fresh manager, as the next start reads them.
 
-use super::*;
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use super::manager::{insert_profile, make_manager_with_rt, manager_over};
+use crate::dashboard_manager::*;
+use dbflux_storage::{bootstrap::StorageRuntime, test_support};
 
 /// `(grid_row, grid_column, grid_width, grid_height)`
 type Rect = (u32, u32, u32, u32);
-
-fn manager_over(rt: &StorageRuntime) -> DashboardManager {
-    let conn = rt.viz_connection().expect("viz connection");
-    DashboardManager::new(
-        Arc::new(DashboardsRepository::new(Arc::clone(&conn))),
-        Arc::new(DashboardPanelsRepository::new(conn)),
-    )
-}
 
 /// A dashboard stored with these rows and `grid_columns`, as if from an older version.
 fn stored(grid_columns: u32, drafts: Vec<DashboardPanelDraft>) -> (StorageRuntime, Uuid) {
@@ -34,11 +30,10 @@ fn stored(grid_columns: u32, drafts: Vec<DashboardPanelDraft>) -> (StorageRuntim
 }
 
 fn set_grid_columns(rt: &StorageRuntime, dash_id: Uuid, grid_columns: u32) {
-    let conn = rt.viz_connection().expect("viz connection");
-    let conn = conn.lock().unwrap();
-    conn.execute(
+    test_support::execute(
+        rt,
         "UPDATE viz_dashboards SET grid_columns = ?1 WHERE id = ?2",
-        rusqlite::params![grid_columns, dash_id.to_string()],
+        &[i64::from(grid_columns).into(), dash_id.to_string().into()],
     )
     .unwrap();
 }
@@ -145,19 +140,15 @@ fn every_kind_of_row_moves_and_positions_still_mean_what_is_shown() {
             },
         ],
     );
-    {
-        let conn = rt.viz_connection().expect("viz connection");
-        conn.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO viz_dashboard_panels
-                     (dashboard_id, panel_index, panel_kind, saved_chart_id, divider_markdown,
-                      grid_row, grid_column, grid_width, grid_height)
-                 VALUES (?1, 3, 'divider', '', '# section', 8, 0, 2, 1)",
-                [dash_id.to_string()],
-            )
-            .unwrap();
-    }
+    test_support::execute(
+        &rt,
+        "INSERT INTO viz_dashboard_panels
+             (dashboard_id, panel_index, panel_kind, saved_chart_id, divider_markdown,
+              grid_row, grid_column, grid_width, grid_height)
+         VALUES (?1, 3, 'divider', '', '# section', 8, 0, 2, 1)",
+        &[dash_id.to_string().into()],
+    )
+    .unwrap();
 
     let mut mgr = manager_over(&rt);
     mgr.move_to_12_columns(dash_id).unwrap();
@@ -244,62 +235,43 @@ fn a_layout_rescaled_once_that_still_fits_its_grid_scales_again() {
     }
 }
 
-/// The rows and `grid_columns` go together: the refused `grid_columns` update comes after
-/// the rows are written, so this checks that they are undone. Later edits are refused,
-/// and the dashboard draws on 12 columns however often it opens.
+/// The rows and `grid_columns` go together: the refused `grid_columns` update undoes the
+/// whole move. The dashboard still shows 12 columns, however often it opens, and no edit
+/// stores rows for the new grid under the old `grid_columns`.
 #[test]
-fn a_failed_write_stores_nothing_and_refuses_later_edits() {
+fn a_failed_move_stores_nothing_and_the_next_edit_carries_it() {
     let rows = vec![(0, 0, 1, 2), (0, 1, 1, 2)];
     let (rt, dash_id) = stored(2, rows.iter().map(|rect| chart(*rect)).collect());
-    let run = |sql: &str| {
-        let conn = rt.viz_connection().expect("viz connection");
-        let conn = conn.lock().unwrap();
-        conn.execute_batch(sql).unwrap();
-    };
-    run(
+    test_support::execute_batch(
+        &rt,
         "CREATE TRIGGER refuse_grid BEFORE UPDATE OF grid_columns ON viz_dashboards
          BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-    );
+    )
+    .unwrap();
 
     let mut mgr = manager_over(&rt);
-    let on_12_columns = vec![(0, 0, 6, 2), (0, 6, 6, 2)];
+    let shown = |mgr: &DashboardManager| -> Vec<Rect> {
+        mgr.shown_panels(dash_id)
+            .iter()
+            .map(|p| (p.grid_row, p.grid_column, p.grid_width, p.grid_height))
+            .collect()
+    };
 
-    assert!(mgr.move_to_12_columns(dash_id).is_err());
-    assert_eq!(
-        rects(&manager_over(&rt), dash_id),
-        rows,
-        "storage is undone"
-    );
-    assert_eq!(stored_grid_columns(&rt, dash_id), 2);
-    assert_eq!(
-        rects(&mgr, dash_id),
-        on_12_columns,
-        "the cache is what draws"
-    );
-
-    mgr.move_to_12_columns(dash_id).unwrap();
-    assert_eq!(
-        rects(&mgr, dash_id),
-        on_12_columns,
-        "opening again adds nothing"
-    );
-
-    let refused = mgr
-        .update_panel_position(dash_id, 1, 0, 9, 1, 2)
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("could not be moved"), "{refused}");
+    for _ in 0..2 {
+        assert!(mgr.move_to_12_columns(dash_id).is_err());
+        assert_eq!(shown(&mgr), [(0, 0, 6, 2), (0, 6, 6, 2)]);
+    }
+    assert!(mgr.update_panel_position(dash_id, 1, 0, 9, 1, 2).is_err());
     assert_eq!(rects(&manager_over(&rt), dash_id), rows);
+    assert_eq!(stored_grid_columns(&rt, dash_id), 2);
 
-    // The next start tries again, from what is stored.
-    run("DROP TRIGGER refuse_grid");
-    let mut next_start = manager_over(&rt);
-    next_start.move_to_12_columns(dash_id).unwrap();
-    assert_eq!(rects(&manager_over(&rt), dash_id), on_12_columns);
+    test_support::execute_batch(&rt, "DROP TRIGGER refuse_grid").unwrap();
+    mgr.update_panel_position(dash_id, 1, 0, 9, 1, 2).unwrap();
+
+    let expected = vec![(0, 0, 6, 2), (9, 0, 1, 2)];
+    assert_eq!(shown(&mgr), expected);
+    assert_eq!(rects(&manager_over(&rt), dash_id), expected);
     assert_eq!(stored_grid_columns(&rt, dash_id), 12);
-    next_start
-        .update_panel_position(dash_id, 1, 0, 9, 1, 2)
-        .unwrap();
 }
 
 /// A row wider than its grid stays on the 12-column one.
@@ -313,12 +285,11 @@ fn a_rescaled_panel_stays_on_the_grid() {
 #[test]
 fn a_grid_above_12_cannot_be_stored() {
     let (rt, dash_id) = stored(12, vec![chart((0, 0, 12, 2))]);
-    let conn = rt.viz_connection().expect("viz connection");
-    let conn = conn.lock().unwrap();
 
-    let refused = conn.execute(
+    let refused = test_support::execute(
+        &rt,
         "UPDATE viz_dashboards SET grid_columns = 24 WHERE id = ?1",
-        [dash_id.to_string()],
+        &[dash_id.to_string().into()],
     );
     assert!(refused.is_err(), "the schema's CHECK refuses it");
 }

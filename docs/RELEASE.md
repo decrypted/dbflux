@@ -4,7 +4,7 @@ DBFlux uses **trunk-based development with short-lived release branches**. One l
 
 This document is the human-facing reference. The automated `dbflux-release` skill (`skills/dbflux-release/SKILL.md`) follows these same rules.
 
-> After artifacts publish, **Sync release channels** opens Nix and website metadata PRs and updates AUR for stable releases. Merge the metadata PRs normally; do not push the website edits in the cut or promotion examples below yourself. The manual package recipes are for recovery only. To replay without rebuilding, dispatch `sync-release-channels.yml` from `main` with `tag` and `channel` (`metadata`, `aur`, or `all`). Configure `CHANNEL_PR_TOKEN` (repository contents and pull requests: write), `AUR_SSH_PRIVATE_KEY` (dedicated package maintainer) and the `AUR_KNOWN_HOSTS` variable (independently verified host key). Homebrew keeps its separate job.
+> After artifacts publish, **Sync release channels** opens Nix and website metadata PRs and updates AUR for stable releases. Merge the metadata PRs normally; do not push the website edits in the cut or promotion examples below yourself. The manual package recipes are for recovery only. To replay without rebuilding, dispatch `sync-release-channels.yml` from `main` with `tag` and `channel` (`metadata`, `aur`, or `all`). Configure `CHANNEL_PR_TOKEN` (repository contents, pull requests and workflows: write; the nightly workflow also pushes the `nightly` tag with it), `AUR_SSH_PRIVATE_KEY` (dedicated package maintainer) and the `AUR_KNOWN_HOSTS` variable (independently verified host key). Homebrew keeps its separate job.
 
 ## Channels
 
@@ -110,9 +110,27 @@ Separate layers carry the "who built this" signal:
 | Layer | What it covers | Secret | When missing |
 |-------|----------------|--------|--------------|
 | GPG detached signature (`.asc`) and `.sha256` | The downloaded file | `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` | Build fails. Every release is signed. |
+| GPG detached signature (`SHA256SUMS.asc`) on `SHA256SUMS` | The headless server binaries `dbflux-server` and `dbflux-agent` | `RELEASE_SIGNING_KEY`, `RELEASE_SIGNING_KEY_PASSPHRASE` (a dedicated signing subkey, not the key above) and the `RELEASE_SIGNING_FINGERPRINT` variable | A tag release fails. Nightly publishes without the server assets and warns. See [Headless server signing](#headless-server-signing). |
 | Build provenance attestation | The workflow run and commit that produced the artifact | none (keyless OIDC) | Always on. |
 | macOS code signature on the `.app` | The application identity the keychain and Gatekeeper look at | `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD` | Bundle is signed ad-hoc with a warning. |
 | Windows Authenticode (stable and RC) | `dbflux.exe` in the portable ZIP and installer, plus the setup executable | `SIGNPATH_API_TOKEN` | Stable and RC Windows builds fail; nightly does not request Authenticode signing. |
+
+### GPG signing
+
+The release GPG key is used by one job only, `sign` in `build.yml`. The three
+build jobs compile and package, never receive `GPG_PRIVATE_KEY` or
+`GPG_PASSPHRASE`, and upload `unsigned-<platform>` artifacts. `sign` downloads
+those files, refuses a missing or extra one, signs them and uploads them as
+`<platform>`, the artifacts that `release.yml` and `nightly.yml` publish. It
+compiles nothing; on Linux it installs only the distribution's `rpm` and
+`debsigs`.
+
+The `.deb` and `.rpm` packages also carry an embedded signature, which rewrites
+them, so the job computes their `.sha256` files and stable-name copies after
+signing. Before uploading, it verifies every `.asc` and embedded signature with
+the public key alone and, in the canonical repository, requires the signer to be
+the key pinned in `scripts/install.sh`. Replacing the release key therefore
+means updating that fingerprint too.
 
 ### Windows code signing
 
@@ -221,6 +239,109 @@ Before publishing, `release.yml` and `nightly.yml` run
 site's install section that names a file the release does not carry fails the
 job instead of shipping a 404.
 
+### Headless server signing
+
+`.github/workflows/build-server.yml`, called by `release.yml` and `nightly.yml`,
+builds `dbflux-server` and `dbflux-agent` for Linux x86_64 and aarch64 (the
+Ubuntu 22.04 container on a native runner of each architecture, `--locked`,
+release profile, the workspace version stamped like the desktop build, glibc 2.35
+floor checked) and publishes, next to the other release assets:
+
+| Asset | Content |
+|-------|---------|
+| `dbflux-server-linux-x86_64`, `dbflux-server-linux-aarch64` | the daemon |
+| `dbflux-agent-linux-x86_64`, `dbflux-agent-linux-aarch64` | the agent forwarder |
+| `SHA256SUMS` | `sha256sum` of the four binaries |
+| `SHA256SUMS.asc` | the detached, armored GPG signature of `SHA256SUMS` |
+
+The names carry no version, like the rolling nightly assets. The workflow imports
+the signing subkey from the `RELEASE_SIGNING_KEY` repository secret into an
+ephemeral `GNUPGHOME`, signs with `--local-user <RELEASE_SIGNING_FINGERPRINT>!`
+(exactly that subkey), wipes the home when the step ends, then verifies the result
+with `scripts/setup-headless-server.sh --verify-only` against the public key
+committed in `packaging/keys/dbflux-release-signing.asc`, so a signature nobody
+can verify is never published. Users check it the same way
+([Headless server](HEADLESS_SERVER.md#install)).
+
+Missing configuration is never a silent success. On the canonical repository a tag
+release (or a manual dispatch of `release.yml`) **fails** when `RELEASE_SIGNING_KEY`
+is unset, when `RELEASE_SIGNING_FINGERPRINT` is not a fingerprint, when the
+imported key does not hold that subkey, or when the public key file is not
+committed. The nightly instead builds, warns, and publishes no server assets, so
+a missing key does not stop the desktop nightly. A fork has no such secret and
+gets the warning only.
+
+| Current signing subkey | |
+|---|---|
+| Fingerprint | `4349 5179 6B50 9651 132B  4AE4 B788 C43A 4EE5 2371` |
+| Primary key | `9128 684B D722 C1DF 5135  8B86 3B61 55AC B5D0 7E49` |
+| Public key | `packaging/keys/dbflux-release-signing.asc` |
+| Keyservers | `keyserver.ubuntu.com`, `keys.openpgp.org` (by fingerprint) |
+
+#### Creating the signing subkey and loading the CI configuration (maintainer)
+
+Do this on your own machine, never in CI or on a shared host. Nothing in the
+repository, the workflows or an agent generates, reads or stores the private key.
+
+1. Add a dedicated signing subkey to your release key. Give it an expiry you will
+   renew (one year is a good start):
+
+   ```bash
+   gpg --quick-add-key <PRIMARY_FINGERPRINT> ed25519 sign 1y
+   gpg --list-keys --with-subkey-fingerprints <PRIMARY_FINGERPRINT>   # note the new subkey's fingerprint
+   ```
+
+2. Export only that subkey (the `!` selects exactly it; the primary key is not
+   exported) and give the exported copy a passphrase of its own:
+
+   ```bash
+   scratch="$(mktemp -d)"
+   gpg --export-secret-subkeys --armor "<SUBKEY_FINGERPRINT>!" > "$scratch/subkey.asc"
+   GNUPGHOME="$scratch/home" gpg --import "$scratch/subkey.asc"
+   GNUPGHOME="$scratch/home" gpg --pinentry-mode loopback --change-passphrase "<SUBKEY_FINGERPRINT>"
+   GNUPGHOME="$scratch/home" gpg --export-secret-subkeys --armor "<SUBKEY_FINGERPRINT>!" > "$scratch/ci-subkey.asc"
+   ```
+
+3. Load the two repository secrets and the repository variable (settings page, or
+   `gh`; follow the repository's `gh` conventions for the account), then delete
+   the scratch directory:
+
+   - secret `RELEASE_SIGNING_KEY`: the content of `ci-subkey.asc`;
+   - secret `RELEASE_SIGNING_KEY_PASSPHRASE`: the passphrase from step 2;
+   - variable `RELEASE_SIGNING_FINGERPRINT`: the subkey's fingerprint.
+
+4. Export the public key with only that subkey, commit it, and put the
+   fingerprint in the table above, in the same pull request:
+
+   ```bash
+   gpg --armor --export "<SUBKEY_FINGERPRINT>!" > packaging/keys/dbflux-release-signing.asc
+   gpg --show-keys --fingerprint packaging/keys/dbflux-release-signing.asc
+   ```
+
+   Also publish the fingerprint somewhere a download cannot alter it (the release
+   notes and the website), so users can compare it with the committed file.
+
+Until step 4 lands, a tag release fails by design and the setup script refuses a
+signed release with a message saying where the key belongs.
+
+#### Rotation and revocation
+
+- **Routine rotation (expiry, a new subkey).** Create the new subkey (steps 1-3),
+  commit a public key file holding **both** subkeys, then update
+  `RELEASE_SIGNING_FINGERPRINT` to the new one. Releases signed by the old subkey
+  stay verifiable from the committed file. Remove the old subkey from the file
+  only when no release you still support was signed by it.
+- **Compromise.** Revoke the subkey (`gpg --edit-key <PRIMARY_FINGERPRINT>`, then
+  `key N` and `revkey`), export the public key again so it carries the
+  revocation, commit it, delete the repository secret, and create a new subkey.
+  A revoked subkey makes `gpgv` reject its signatures, those of older releases
+  included, so re-sign the `SHA256SUMS` of any release that must stay installable
+  with the new subkey and say so in the advisory. A server that is already
+  installed keeps the digest file the unit checks at every start; compare it with
+  the new signed `SHA256SUMS`.
+- Anyone who pinned the old fingerprint with `--signing-key-fingerprint` must pin
+  the new one.
+
 ## Cut Procedure: `main` → `release/vX.Y`
 
 1. Verify you are on `main`, clean tree, up to date with `origin/main`.
@@ -318,7 +439,7 @@ The Homebrew cask lives in the external tap `0xErwin1/homebrew-dbflux`. The `hom
 2. Calls `build.yml` with `channel: nightly`.
 3. Computes the SHA256 SRI hash of each Linux tarball and regenerates `nix/nightly-info.nix` with the real hashes and the rolling release URLs.
 4. Commits the updated `nix/nightly-info.nix` on top of the current `main` HEAD. This commit is **not pushed to `main`** — it becomes the sole target of the `nightly` tag.
-5. Force-moves the `nightly` tag to the pin commit and pushes the tag. Pushing the tag is sufficient to make the commit reachable on the remote; no branch push is required.
+5. Force-moves the `nightly` tag to the pin commit and pushes the tag with `CHANNEL_PR_TOKEN`, because `GITHUB_TOKEN` cannot push a ref whose workflow files differ from `main` HEAD, as happens when a workflow change merges during the build. Pushing the tag is sufficient to make the commit reachable on the remote; no branch push is required.
 6. Publishes or updates the rolling `nightly` GitHub prerelease with the new artifacts and a git-cliff-generated body covering commits since the last stable tag. The release's tag points at the pin commit, so `nix/nightly-info.nix` at `nightly` ref always matches the published artifacts.
 
 The nightly tag is force-pushed and the release is replaced on every run. Only the canonical repository (`0xErwin1/dbflux`) runs the schedule.

@@ -8,9 +8,9 @@
 # Downloads that commit of themixednuts/gpui-mcp, keeps the gpui-mcp,
 # gpui-mcp-protocol, gpui-mcp-server and gpui-mcp-capture crates and the
 # license, re-applies dbflux-port.patch, text-input-automation.patch,
-# screenshot-freshness.patch and text-input-read-only-focus.patch in that order
-# and leaves .rej files for hunks that no longer apply. See VENDOR.md for what to
-# check afterwards.
+# screenshot-freshness.patch, text-input-read-only-focus.patch,
+# gpui-0.3.16-port.patch and snapshot-delete.patch in that order and leaves .rej
+# files for hunks that no longer apply. See VENDOR.md for what to check afterwards.
 
 set -euo pipefail
 
@@ -54,6 +54,8 @@ patches=(
     text-input-automation.patch
     screenshot-freshness.patch
     text-input-read-only-focus.patch
+    gpui-0.3.16-port.patch
+    snapshot-delete.patch
 )
 
 cd "$repo_root"

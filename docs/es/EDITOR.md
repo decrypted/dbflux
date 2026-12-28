@@ -263,6 +263,12 @@ pregunta por sí solo, como en `DELETE FROM t WHERE id = 1 DELETE FROM u`. En In
 `DROP`, `ALTER` y un `DELETE` sin `WHERE` detrás de comentarios y en cualquier
 sentencia de un lote.
 
+El entorno de una conexión puede añadir su propia regla encima de esta: rechazar
+todo cambio, rechazar las sentencias destructivas, pedirte que escribas el nombre
+de la conexión, o poner la sentencia en cola para su aprobación. Esas reglas se
+aplican incluso con la confirmación de queries peligrosas desactivada. Ver
+[Entornos y reglas de seguridad](ENVIRONMENTS.md).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/editor/dangerous-query-dark.webp">
   <img src="../images/editor/dangerous-query-light.webp" alt="La confirmación de query peligrosa para un DELETE sin cláusula WHERE">

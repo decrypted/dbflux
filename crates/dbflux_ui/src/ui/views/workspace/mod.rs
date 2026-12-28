@@ -9,13 +9,15 @@ mod notifications;
 mod palette_resources;
 mod pane_actions;
 pub mod pipeline;
+mod remote_admin;
 mod render;
 mod shell;
-use actions::TabPlacement;
+use actions::{ConnectionEditorEntry, TabPlacement};
 
 pub use inspector::{WorkspaceInspector, WorkspaceInspectorEvent};
 
 use crate::app::{AppStateChanged, AppStateEntity};
+use bolt::key_hints::{KeyHintSlot, KeyHints, KeyHintsView};
 use dbflux_components;
 use dbflux_core::observability::actions::CONFIG_CHANGE;
 use dbflux_ui_base::app_state_entity::{
@@ -60,7 +62,11 @@ use dbflux_components::tokens::Spacing;
 use dbflux_core::{CollectionRef, TableRef};
 use dbflux_core::{ExecutionContext, QueryLanguage};
 use dbflux_ui_base::toast::{Toast, ToastGlobal, ToastHost, copy_action, now_hms};
-use dbflux_ui_sidebar::{Sidebar, SidebarEvent, SidebarTab};
+use dbflux_ui_sidebar::{
+    CopyConnectionDialog, CopyMachineEvent, LinkMachineDialog, MachinesPanelEvent,
+    PinProblemDialog, RemoteAdminEvent, RemoveRemoteProfileDialog, ReplaceRemoteSecretDialog,
+    Sidebar, SidebarEvent, SidebarTab, UnlinkMachineDialog, UnlockMachineDialog,
+};
 use dbflux_ui_windows::connection_manager::ConnectionManagerWindow;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -72,6 +78,29 @@ use std::path::PathBuf;
 use palette_resources::build_resource_items_for_connection;
 #[cfg(test)]
 use palette_resources::build_resource_items_from_schema;
+
+/// Whether a default palette command is listed now. The Schema entries
+/// follow the active diagram (06: the edit commands are hidden in View mode);
+/// Design schema… needs a connection whose database can be designed.
+fn palette_command_applies(
+    id: &str,
+    diagram: Option<&dbflux_ui_document::schema_viz::palette::SchemaPaletteContext>,
+    can_design: bool,
+) -> bool {
+    match id {
+        "schema_design" => can_design,
+        "schema_toggle_edit"
+        | "schema_find_table"
+        | "schema_add_table"
+        | "schema_add_column"
+        | "schema_foreign_key"
+        | "schema_rename_table"
+        | "schema_review_changes"
+        | "schema_apply_changes"
+        | "schema_discard_changes" => diagram.is_some_and(|diagram| diagram.shows(id)),
+        _ => true,
+    }
+}
 
 /// Map a `PaletteItem` to its corresponding `PaletteSelection`.
 ///
@@ -272,8 +301,15 @@ pub struct Workspace {
     workspace_inspector: Entity<inspector::WorkspaceInspector>,
     _workspace_inspector_subscription: Subscription,
 
+    /// The window's key hints (which-key), observed so every visibility
+    /// change re-renders the workspace.
+    key_hints_document_slot: Entity<KeyHintsView>,
+    key_hints_bar_slot: Entity<KeyHintsView>,
+
     /// S8 modals — rendered as full-screen overlays via `Modal`.
     modal_delete_connection: Entity<crate::ui::overlays::modals::ModalDeleteConnection>,
+    /// Where a linked machine's confirmation is asked.
+    remote_confirmation: Entity<crate::ui::overlays::remote_confirmation::RemoteConfirmationModal>,
     /// "Active query running" prompt shown before a disconnect or quit that
     /// would abandon a running query.
     modal_active_query: Entity<crate::ui::overlays::modals::ModalActiveQuery>,
@@ -288,12 +324,18 @@ pub struct Workspace {
     modal_drop_table: Entity<crate::ui::overlays::modals::ModalDropTable>,
     /// Item ID of the drop-table pending delete, consumed when modal confirms.
     pending_drop_table_item_id: Option<String>,
+    /// The linked machines dialogs: link wizard, unlink confirmation and the
+    /// hard-stop details of a pin problem. The sidebar's machines section
+    /// asks for them through `MachinesPanelEvent`.
+    link_machine_dialog: Entity<LinkMachineDialog>,
+    unlink_machine_dialog: Entity<UnlinkMachineDialog>,
+    copy_machine_dialog: Entity<CopyConnectionDialog>,
+    unlock_machine_dialog: Entity<UnlockMachineDialog>,
+    remove_remote_profile_dialog: Entity<RemoveRemoteProfileDialog>,
+    replace_remote_secret_dialog: Entity<ReplaceRemoteSecretDialog>,
+    pin_problem_dialog: Entity<PinProblemDialog>,
     /// SSH tunnel passphrase modal.
     modal_tunnel_auth: Entity<crate::ui::overlays::modals::ModalTunnelAuth>,
-    /// Asks whether to trust an SSH host key seen for the first time.
-    modal_host_key: Entity<crate::ui::overlays::modals::ModalHostKeyConfirm>,
-    /// The refused connect the host key modal is about.
-    pending_host_key: Option<(uuid::Uuid, dbflux_ssh::UnknownHostKey)>,
     /// Import Dashboard from JSON modal.
     modal_import_dashboard: Entity<crate::ui::overlays::modals::ModalImportDashboard>,
 
@@ -347,9 +389,19 @@ pub struct Workspace {
     /// Requests already announced by the MCP approval alerts.
     #[cfg(feature = "mcp")]
     approval_alerts: approval_alerts::ApprovalAlertTracker,
+    /// Keeps the linked machines' pending calls counted for the bell and the
+    /// status bar while the approvals tab is closed.
+    #[cfg(feature = "mcp")]
+    _machine_approvals: gpui::AnyEntity,
     /// Poll of the approval queue that raises those alerts.
     #[cfg(feature = "mcp")]
     _approval_alert_task: Option<Task<()>>,
+    /// The poll's queue read while one is in flight, which makes the next
+    /// tick skip instead of queueing a second read.
+    #[cfg(feature = "mcp")]
+    approval_poll_read: Option<Task<()>>,
+    #[cfg(feature = "mcp")]
+    approval_poll_in_flight: bool,
     #[cfg(feature = "telemetry")]
     _telemetry_task: Option<Task<()>>,
     #[cfg(feature = "telemetry")]
@@ -360,6 +412,11 @@ pub struct Workspace {
     ///
     /// Fields: `(provider_name, profile_name, url)`.
     pending_login_modal_open: Option<(String, String, Option<String>)>,
+
+    /// Metric panels whose chart and panel writes have not settled, keyed by
+    /// dashboard and metric identity. A second request for the same metric
+    /// is refused like one the dashboard already shows.
+    pending_metric_panels: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
 
 /// The operation the active-query prompt interrupted.
@@ -410,6 +467,10 @@ impl Workspace {
         &self.app_state
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -422,6 +483,11 @@ impl Workspace {
         cx.set_global(AppStateGlobal {
             entity: app_state.clone(),
         });
+        // The access writer starts first so its quit flush runs first: a stored
+        // connection profile hands the tree to the tree writer again, and the
+        // tree writer's own flush then stores it with the new profile in it.
+        dbflux_ui_base::access_writer::persist_access_writes_in_background(&app_state, cx);
+        dbflux_ui_base::tree_writer::persist_connection_tree_in_background(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_vim_setting(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_font_settings(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_grid_settings(&app_state, cx);
@@ -467,8 +533,90 @@ impl Workspace {
         // slow or unmounted folder never delays the window.
         rescan_scripts_in_background(&app_state, cx);
 
+        // Fills the saved document queries cache once, in the background; the
+        // rail lists it as empty until then. Later windows find it requested.
+        dbflux_ui_base::saved_document_queries::warm(&app_state, cx);
+
+        // Same for the snippets: completion and the picker read an empty list
+        // until the cache lands, and a failure is only logged here because
+        // nothing the user did asked for it.
+        dbflux_ui_base::snippets::warm(&app_state, cx, |error, _| {
+            log::warn!("snippets could not be loaded at startup: {error}");
+        });
+
         let sidebar = cx.new(|cx| Sidebar::new(app_state.clone(), window, cx));
         let sidebar_dock = cx.new(|cx| SidebarDock::new(sidebar.clone(), cx));
+        let machines_panel = sidebar.read(cx).machines().clone();
+        let link_machine_dialog =
+            cx.new(|cx| LinkMachineDialog::new(machines_panel.clone(), window, cx));
+        let unlink_machine_dialog =
+            cx.new(|cx| UnlinkMachineDialog::new(machines_panel.clone(), cx));
+        let pin_problem_dialog = cx.new(|cx| PinProblemDialog::new(machines_panel.clone(), cx));
+        let unlock_machine_dialog =
+            cx.new(|cx| UnlockMachineDialog::new(machines_panel.clone(), window, cx));
+        let remove_remote_profile_dialog =
+            cx.new(|cx| RemoveRemoteProfileDialog::new(machines_panel.clone(), window, cx));
+        let replace_remote_secret_dialog =
+            cx.new(|cx| ReplaceRemoteSecretDialog::new(machines_panel.clone(), window, cx));
+        cx.subscribe_in(
+            &remove_remote_profile_dialog,
+            window,
+            |this, _, event: &RemoteAdminEvent, window, cx| {
+                this.follow_remote_admin(event, window, cx)
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &replace_remote_secret_dialog,
+            window,
+            |this, _, event: &RemoteAdminEvent, window, cx| {
+                this.follow_remote_admin(event, window, cx)
+            },
+        )
+        .detach();
+        let copy_machine_dialog = cx.new(|cx| {
+            CopyConnectionDialog::new(machines_panel.clone(), app_state.clone(), window, cx)
+        });
+        cx.subscribe(
+            &copy_machine_dialog,
+            |this, _, event: &CopyMachineEvent, cx| {
+                if let CopyMachineEvent::OpenSettings { profile_id } = event {
+                    this.open_connection_manager_for_edit(
+                        *profile_id,
+                        ConnectionEditorEntry::Form,
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &machines_panel,
+            window,
+            |this, _, event: &MachinesPanelEvent, window, cx| match event {
+                MachinesPanelEvent::LinkRequested => {
+                    this.link_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open_new(window, cx));
+                }
+                MachinesPanelEvent::EnrollRequested { machine_id } => {
+                    this.link_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open_enroll(machine_id, window, cx));
+                }
+                MachinesPanelEvent::DetailsRequested { machine_id } => {
+                    this.pin_problem_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, cx));
+                }
+                MachinesPanelEvent::UnlinkRequested { machine_id } => {
+                    this.unlink_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, cx));
+                }
+                MachinesPanelEvent::UnlockRequested { machine_id } => {
+                    this.unlock_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(machine_id, window, cx));
+                }
+            },
+        )
+        .detach();
         let tasks_panel = cx.new(|cx| TasksPanel::new(app_state.clone(), window, cx));
 
         let tab_manager = cx.new(|_cx| TabManager::new());
@@ -489,6 +637,16 @@ impl Workspace {
             cx.new(|cx| crate::ui::overlays::updates::WhatsNewDialog::new(app_state.clone(), cx));
         let welcome_dialog =
             cx.new(|cx| crate::ui::overlays::updates::WelcomeDialog::new(app_state.clone(), cx));
+
+        let key_hints = cx.new(|cx| KeyHints::new(window, cx));
+        let key_hints_document_slot = {
+            let hints = key_hints.clone();
+            cx.new(|cx| KeyHintsView::new(hints, KeyHintSlot::Document, cx))
+        };
+        let key_hints_bar_slot = {
+            let hints = key_hints.clone();
+            cx.new(|cx| KeyHintsView::new(hints, KeyHintSlot::Bar, cx))
+        };
 
         #[cfg(feature = "telemetry")]
         cx.subscribe(
@@ -513,13 +671,24 @@ impl Workspace {
 
         let modal_delete_connection =
             cx.new(crate::ui::overlays::modals::ModalDeleteConnection::new);
+        let remote_confirmation = cx.new({
+            let app_state = app_state.clone();
+            |cx| {
+                crate::ui::overlays::remote_confirmation::RemoteConfirmationModal::new(
+                    app_state, cx,
+                )
+            }
+        });
+        let confirmations = app_state.read(cx).remote_confirmations().clone();
+        remote_confirmation.update(cx, |modal, cx| modal.listen(&confirmations, window, cx));
+        let audit_notices = app_state.read(cx).remote_audit_notices().clone();
+        dbflux_ui_base::user_error::show_unaudited_actions(&audit_notices, cx);
         let modal_active_query = cx.new(crate::ui::overlays::modals::ModalActiveQuery::new);
         let modal_unsaved_changes = cx.new(crate::ui::overlays::modals::ModalUnsavedChanges::new);
         let modal_drop_table =
             cx.new(|cx| crate::ui::overlays::modals::ModalDropTable::new(window, cx));
         let modal_tunnel_auth =
             cx.new(|cx| crate::ui::overlays::modals::ModalTunnelAuth::new(window, cx));
-        let modal_host_key = cx.new(crate::ui::overlays::modals::ModalHostKeyConfirm::new);
         let modal_import_dashboard =
             cx.new(|cx| crate::ui::overlays::modals::ModalImportDashboard::new(window, cx));
 
@@ -653,47 +822,6 @@ impl Workspace {
         )
         .detach();
 
-        // Subscribe: ModalHostKeyConfirm. Pin the key and connect again, or
-        // leave the profile disconnected.
-        cx.subscribe_in(
-            &modal_host_key,
-            window,
-            |this, _, outcome: &crate::ui::overlays::modals::HostKeyConfirmOutcome, _window, cx| {
-                use crate::ui::overlays::modals::HostKeyConfirmOutcome;
-
-                let Some((_, key)) = this.pending_host_key.take() else {
-                    return;
-                };
-                // The sidebar retries the answered profile and shows the next
-                // refusal that waited behind this prompt.
-                match outcome {
-                    HostKeyConfirmOutcome::Trusted => match key.trust() {
-                        Ok(()) => this.sidebar.update(cx, |sidebar, cx| {
-                            sidebar.resolve_host_key_prompt(true, cx);
-                        }),
-                        Err(error) => {
-                            this.sidebar.update(cx, |sidebar, cx| {
-                                sidebar.resolve_host_key_prompt(false, cx)
-                            });
-                            dbflux_ui_base::user_error::report_error(
-                                dbflux_ui_base::user_error::UserFacingError::new(
-                                    dbflux_ui_base::user_error::ErrorKind::Storage,
-                                    error.to_string(),
-                                ),
-                                cx,
-                            );
-                        }
-                    },
-                    HostKeyConfirmOutcome::Cancelled => {
-                        key.dismiss();
-                        this.sidebar
-                            .update(cx, |sidebar, cx| sidebar.resolve_host_key_prompt(false, cx));
-                    }
-                }
-            },
-        )
-        .detach();
-
         // Subscribe: ModalUnsavedChanges — handle save / discard / cancel outcomes.
         cx.subscribe_in(
             &modal_unsaved_changes,
@@ -802,6 +930,18 @@ impl Workspace {
             window,
             |this, _, event: &OpenAuditRequested, window, cx| {
                 this.open_audit_viewer_with_correlation(event.0, window, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &app_state,
+            |this, _, event: &dbflux_ui_base::OpenDiagnosticsRequested, cx| {
+                this.open_connection_manager_for_edit(
+                    event.profile_id,
+                    ConnectionEditorEntry::Diagnostics,
+                    cx,
+                );
             },
         )
         .detach();
@@ -1170,6 +1310,34 @@ impl Workspace {
                 } => {
                     this.open_global_schema_viz_document(*profile_id, database.clone(), window, cx);
                 }
+                SidebarEvent::EditTableStructure {
+                    profile_id,
+                    database,
+                    schema,
+                    table,
+                } => {
+                    this.open_schema_designer(
+                        *profile_id,
+                        database.clone(),
+                        Some(schema.clone()),
+                        Some(table.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                SidebarEvent::DesignSchema {
+                    profile_id,
+                    database,
+                } => {
+                    this.open_schema_designer(
+                        *profile_id,
+                        Some(database.clone()),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
                 SidebarEvent::OpenConsole {
                     profile_id,
                     database,
@@ -1462,14 +1630,6 @@ impl Workspace {
                         modal.open(req, window, cx);
                     });
                 }
-                SidebarEvent::RequestHostKeyTrust { profile_id, key } => {
-                    // The sidebar sends one request at a time and queues the
-                    // rest, so this never swaps the key under an open prompt.
-                    let request = dbflux_ui_windows::ssh_shared::host_key_confirm_request(key);
-                    this.pending_host_key = Some((*profile_id, key.clone()));
-                    this.modal_host_key
-                        .update(cx, |modal, cx| modal.open(request, cx));
-                }
                 SidebarEvent::RequestConnectionPassword { prompt } => {
                     use crate::ui::overlays::modals::ConnectionPasswordRequest;
                     let request = ConnectionPasswordRequest {
@@ -1480,6 +1640,22 @@ impl Workspace {
                     this.modal_tunnel_auth.update(cx, |modal, cx| {
                         modal.open_connection_password(request, window, cx);
                     });
+                }
+                SidebarEvent::RequestCopyToMachine { profile_id } => {
+                    this.copy_machine_dialog
+                        .update(cx, |dialog, cx| dialog.open(*profile_id, window, cx));
+                }
+                SidebarEvent::RequestRemoveRemoteProfile { profile_id } => {
+                    if let Some(target) = this.remote_admin_target(*profile_id, cx) {
+                        this.remove_remote_profile_dialog
+                            .update(cx, |dialog, cx| dialog.open(target, window, cx));
+                    }
+                }
+                SidebarEvent::RequestReplaceRemoteSecret { profile_id } => {
+                    if let Some(target) = this.remote_admin_target(*profile_id, cx) {
+                        this.replace_remote_secret_dialog
+                            .update(cx, |dialog, cx| dialog.open(target, window, cx));
+                    }
                 }
                 SidebarEvent::RequestExportConnection { profile_id } => {
                     this.open_export_connection_modal(*profile_id, window, cx);
@@ -1532,7 +1708,18 @@ impl Workspace {
                     this.open_connection_manager(cx);
                 }
                 SidebarEvent::RequestEditConnection { profile_id } => {
-                    this.open_connection_manager_for_edit(*profile_id, cx);
+                    this.open_connection_manager_for_edit(
+                        *profile_id,
+                        ConnectionEditorEntry::Form,
+                        cx,
+                    );
+                }
+                SidebarEvent::RequestReviewHostKey { profile_id } => {
+                    this.open_connection_manager_for_edit(
+                        *profile_id,
+                        ConnectionEditorEntry::HostKeyReview,
+                        cx,
+                    );
                 }
                 SidebarEvent::RequestOpenConnectionManagerInFolder { folder_id } => {
                     this.open_connection_manager_in_folder(*folder_id, cx);
@@ -1663,7 +1850,9 @@ impl Workspace {
                         this.workspace_inspector.update(cx, |insp, cx| {
                             insp.open_with(content.clone(), title.clone(), *content_has_header, cx);
                             insp.set_content_min_width(
-                                dbflux_ui_document::inspector_min_width(content),
+                                dbflux_ui_document::inspector_min_width(content).or_else(|| {
+                                    dbflux_ui_document::schema_viz::inspector_min_width(content)
+                                }),
                                 cx,
                             );
                         });
@@ -1734,6 +1923,12 @@ impl Workspace {
                             window,
                             cx,
                         );
+                    }
+                    TabManagerEvent::SchemaChanged {
+                        profile_id,
+                        database,
+                    } => {
+                        this.refresh_schema_after_change(*profile_id, database.clone(), cx);
                     }
                     TabManagerEvent::OpenReferencedRow { target } => {
                         this.open_table_at_referenced_row(target.clone(), window, cx);
@@ -1817,6 +2012,9 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        #[cfg(feature = "mcp")]
+        let machine_approvals_state = app_state.clone();
+
         let mut workspace = Self {
             app_state,
             sidebar,
@@ -1836,16 +2034,24 @@ impl Workspace {
             tab_bar,
             workspace_inspector,
             _workspace_inspector_subscription: workspace_inspector_subscription,
+            key_hints_document_slot,
+            key_hints_bar_slot,
             modal_delete_connection,
+            remote_confirmation,
             modal_active_query,
             pending_active_query: None,
             modal_unsaved_changes,
             pending_quit: None,
             modal_drop_table,
             pending_drop_table_item_id: None,
+            link_machine_dialog,
+            unlink_machine_dialog,
+            copy_machine_dialog,
+            unlock_machine_dialog,
+            remove_remote_profile_dialog,
+            replace_remote_secret_dialog,
+            pin_problem_dialog,
             modal_tunnel_auth,
-            modal_host_key,
-            pending_host_key: None,
             modal_import_dashboard,
             modal_create_dashboard,
             modal_rename_item,
@@ -1875,12 +2081,22 @@ impl Workspace {
             #[cfg(feature = "mcp")]
             approval_alerts: approval_alerts::ApprovalAlertTracker::default(),
             #[cfg(feature = "mcp")]
+            _machine_approvals: crate::ui::document::McpApprovalsView::follow_machine_approvals(
+                machine_approvals_state,
+                cx,
+            ),
+            #[cfg(feature = "mcp")]
             _approval_alert_task: None,
+            #[cfg(feature = "mcp")]
+            approval_poll_read: None,
+            #[cfg(feature = "mcp")]
+            approval_poll_in_flight: false,
             #[cfg(feature = "telemetry")]
             _telemetry_task: None,
             #[cfg(feature = "telemetry")]
             telemetry_wake: std::rc::Rc::new(TelemetryWake::default()),
             pending_login_modal_open: None,
+            pending_metric_panels: Default::default(),
         };
 
         {
@@ -1946,11 +2162,17 @@ impl Workspace {
                                     .unwrap_or(30)
                             });
 
-                        // Get audit_service for purge and emit from foreground update.
-                        let purge_result = cx.update(|cx| {
-                            let audit_service = app_state.read(cx).audit_service().clone();
-                            audit_service.purge_old_events(retention_days, 500)
-                        });
+                        // The purge and the rows it records wait on the database lock,
+                        // so they run on the background executor, never the UI thread.
+                        let audit_service =
+                            cx.update(|cx| app_state.read(cx).audit_service().clone());
+                        let purge_result = cx
+                            .background_executor()
+                            .spawn({
+                                let audit_service = audit_service.clone();
+                                async move { audit_service.purge_old_events(retention_days, 500) }
+                            })
+                            .await;
 
                         match purge_result {
                             Ok(stats) => {
@@ -1974,12 +2196,16 @@ impl Workspace {
                                     stats.deleted_count
                                 ))
                                 .with_duration_ms(stats.duration_ms as i64);
-                                cx.update(|cx| {
-                                    let audit_service = app_state.read(cx).audit_service().clone();
-                                    if let Err(rec_err) = audit_service.record(event) {
-                                        log::warn!("Failed to record purge success audit event: {}", rec_err);
-                                    }
-                                });
+                                let recorded = cx
+                                    .background_executor()
+                                    .spawn({
+                                        let audit_service = audit_service.clone();
+                                        async move { audit_service.record(event) }
+                                    })
+                                    .await;
+                                if let Err(rec_err) = recorded {
+                                    log::warn!("Failed to record purge success audit event: {}", rec_err);
+                                }
                             }
                             Err(e) => {
                                 log::warn!("Periodic audit purge failed: {}", e);
@@ -1996,13 +2222,16 @@ impl Workspace {
                                     "Periodic audit purge failed: {}",
                                     e
                                 ));
-                                // Emit through a foreground update so we have proper context.
-                                cx.update(|cx| {
-                                    let audit_service = app_state.read(cx).audit_service().clone();
-                                    if let Err(rec_err) = audit_service.record(event) {
-                                        log::warn!("Failed to record purge failure audit event: {}", rec_err);
-                                    }
-                                });
+                                let recorded = cx
+                                    .background_executor()
+                                    .spawn({
+                                        let audit_service = audit_service.clone();
+                                        async move { audit_service.record(event) }
+                                    })
+                                    .await;
+                                if let Err(rec_err) = recorded {
+                                    log::warn!("Failed to record purge failure audit event: {}", rec_err);
+                                }
                             }
                         }
                     }
@@ -2014,6 +2243,10 @@ impl Workspace {
         workspace
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn default_commands() -> Vec<PaletteCommand> {
         // Keycaps come from the effective keymap for every command it binds
         // (see `palette_command_keycaps`). An explicit shortcut is only
@@ -2064,6 +2297,56 @@ impl Workspace {
                 "format_query",
                 dbflux_i18n::t!("palette.command.format_query.name"),
                 dbflux_i18n::t!("palette.category.editor"),
+            ),
+            PaletteCommand::new(
+                "schema_design",
+                dbflux_i18n::t!("palette.command.schema_design.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_toggle_edit",
+                dbflux_i18n::t!("palette.command.schema_toggle_edit.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_add_table",
+                dbflux_i18n::t!("palette.command.schema_add_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_add_column",
+                dbflux_i18n::t!("palette.command.schema_add_column.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_foreign_key",
+                dbflux_i18n::t!("palette.command.schema_foreign_key.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_rename_table",
+                dbflux_i18n::t!("palette.command.schema_rename_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_find_table",
+                dbflux_i18n::t!("palette.command.schema_find_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_review_changes",
+                dbflux_i18n::t!("palette.command.schema_review_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_apply_changes",
+                dbflux_i18n::t!("palette.command.schema_apply_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_discard_changes",
+                dbflux_i18n::t!("palette.command.schema_discard_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
             ),
             PaletteCommand::new(
                 "insert_snippet",
@@ -2414,6 +2697,13 @@ impl Workspace {
             || self.modal_add_panel.read(cx).is_visible()
             || self.modal_drop_table.read(cx).is_visible()
             || self.modal_tunnel_auth.read(cx).is_visible()
+            || self.link_machine_dialog.read(cx).is_visible()
+            || self.unlink_machine_dialog.read(cx).is_visible()
+            || self.copy_machine_dialog.read(cx).is_visible()
+            || self.unlock_machine_dialog.read(cx).is_visible()
+            || self.remove_remote_profile_dialog.read(cx).is_visible()
+            || self.replace_remote_secret_dialog.read(cx).is_visible()
+            || self.pin_problem_dialog.read(cx).is_visible()
         {
             return Some(ContextId::TextInput);
         }
@@ -2422,7 +2712,6 @@ impl Workspace {
         // global shortcuts do not run while the user is reading a confirmation
         // dialog.
         if self.modal_delete_connection.read(cx).is_visible()
-            || self.modal_host_key.read(cx).is_visible()
             || self.modal_unsaved_changes.read(cx).is_visible()
             || self.modal_delete_dashboard.read(cx).is_visible()
             || self.modal_delete_saved_chart.read(cx).is_visible()
@@ -2534,6 +2823,16 @@ impl Workspace {
         }
     }
 
+    /// What the palette reads from the active tab when it is a schema diagram.
+    fn active_schema_palette_context(
+        &self,
+        cx: &App,
+    ) -> Option<dbflux_ui_document::schema_viz::palette::SchemaPaletteContext> {
+        let id = self.tab_manager.read(cx).active_id()?;
+        let document = dbflux_ui_document::schema_viz::schema_viz_document(id, cx)?;
+        Some(document.read(cx).palette_context())
+    }
+
     /// Build the palette item list from current app state, with the databases
     /// it could list once they are fetched.
     fn build_palette_items(
@@ -2545,8 +2844,11 @@ impl Workspace {
             self.palette_sync.full_listings += 1;
         }
 
+        let schema_context = self.active_schema_palette_context(cx);
+        let can_design = self.schema_design_target(cx).is_some();
         let mut items: Vec<PaletteItem> = Self::default_commands()
             .into_iter()
+            .filter(|cmd| palette_command_applies(cmd.id, schema_context.as_ref(), can_design))
             .map(|cmd| cmd.into())
             .collect();
 

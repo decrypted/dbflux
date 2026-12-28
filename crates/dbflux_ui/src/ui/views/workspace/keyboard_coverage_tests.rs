@@ -121,6 +121,95 @@ const SIDEBAR_HEADER: SurfaceRegistry = SurfaceRegistry {
         // The add menu offers new folders, connections and scripts; the item
         // menu (`m`) lists the same entries for the selected folder.
         ("sidebar-add", KeyboardPath::Command(Command::OpenItemMenu)),
+        // Only the pointer reaches the add menu, and the item menu opens for
+        // the selected row, so this button is itself a tab stop that Enter
+        // and Space activate.
+        ("sidebar-link-machine", KeyboardPath::TabStop),
+    ],
+};
+
+/// The connections tree rows. Rows are walked with `j`/`k` and the arrows,
+/// and the selected row takes the same actions as its controls.
+const SIDEBAR_TREE: SurfaceRegistry = SurfaceRegistry {
+    name: "sidebar connections tree",
+    contexts: &[ContextId::Sidebar],
+    entries: &[
+        ("row-*", KeyboardPath::Command(Command::SelectNext)),
+        // The row wrapper the tree widget makes clickable: a click selects the
+        // entry and toggles a folder, which `j`/`k` and the expand command do.
+        ("entries.*", KeyboardPath::Command(Command::SelectNext)),
+        ("chevron-*", KeyboardPath::Command(Command::ExpandCollapse)),
+        ("menu-btn-*", KeyboardPath::Command(Command::OpenItemMenu)),
+        // The inline Retry of a failed profile: the item menu lists Retry.
+        (
+            "connect-error-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+    ],
+};
+
+/// The error block under a profile whose last connect failed. Its rows are
+/// not selectable, so its buttons are reached from the profile row: the item
+/// menu (`m`) lists Retry, Review host key, Edit and Dismiss error, and the audit viewer has
+/// its own command.
+const SIDEBAR_CONNECT_FAILURE: SurfaceRegistry = SurfaceRegistry {
+    name: "sidebar connect failure block",
+    contexts: &[ContextId::Sidebar],
+    entries: &[
+        (
+            "connect-failure-retry-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "connect-failure-edit-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "connect-failure-dismiss-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "connect-failure-review-host-key-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "connect-failure-audit-*",
+            KeyboardPath::Command(Command::OpenAuditViewer),
+        ),
+    ],
+};
+
+/// The block under a linked machine's row in the connections tree. Its
+/// buttons run the actions of the machine's item menu (`m`), which lists the
+/// same entries for the selected row.
+const SIDEBAR_MACHINES: SurfaceRegistry = SurfaceRegistry {
+    name: "sidebar linked machine block",
+    contexts: &[ContextId::Sidebar],
+    entries: &[
+        (
+            "machine-enroll-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-connect-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-details-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-check-again-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-unlock-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "machine-unlink-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
     ],
 };
 
@@ -206,6 +295,23 @@ const ROOT_SECTION_ACTION_CONFIRM: SurfaceRegistry = SurfaceRegistry {
         ),
         (
             "root-section-action-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+    ],
+};
+
+/// The dialog a linked machine's confirmation is asked in: Enter runs the
+/// request once the phrase matches, Escape declines.
+const REMOTE_CONFIRMATION: SurfaceRegistry = SurfaceRegistry {
+    name: "remote confirmation dialog",
+    contexts: &[ContextId::ConfirmModal],
+    entries: &[
+        (
+            "remote-confirm-run",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "remote-confirm-cancel",
             KeyboardPath::Command(Command::Cancel),
         ),
     ],
@@ -315,6 +421,39 @@ impl Harness<'_> {
         self.window.run_until_parked();
     }
 
+    /// Adds a profile to the connections tree and records a failed connect
+    /// for it, which shows the error block under its row.
+    fn add_profile_with_connect_failure(&mut self) {
+        let app_state = self
+            .window
+            .update(|_, cx| self.workspace.read(cx).app_state.clone());
+
+        app_state.update(self.window, |state, cx| {
+            let profile = dbflux_core::ConnectionProfile::new(
+                "failing",
+                dbflux_core::DbConfig::default_postgres(),
+            );
+            let profile_id = profile.id;
+            state.profiles_mut().push(profile);
+            state.connection_tree_mut().add_node(
+                dbflux_core::ConnectionTreeNode::new_connection_ref(profile_id, None, 1000),
+            );
+            // A host-key refusal, so the block draws every one of its buttons.
+            state.record_connect_failure(
+                profile_id,
+                dbflux_core::DbError::from(dbflux_ssh::SshHostKeyError::Unknown {
+                    host: "bastion.example.test".to_string(),
+                    port: 22,
+                    presented: "SHA256:presented".to_string(),
+                })
+                .to_string(),
+            );
+            cx.emit(AppStateChanged);
+        });
+        self.window.update(|window, _| window.refresh());
+        self.window.run_until_parked();
+    }
+
     fn pane_actions_menu_entries(&mut self) -> Vec<String> {
         let workspace = self.workspace.clone();
         self.window.update(|_, cx| {
@@ -357,6 +496,9 @@ fn shell_coverage() -> Coverage {
 
     Coverage::new(SHELL)
         .with_surface(SIDEBAR_HEADER)
+        .with_surface(SIDEBAR_TREE)
+        .with_surface(SIDEBAR_CONNECT_FAILURE)
+        .with_surface(SIDEBAR_MACHINES)
         .with_surface(TASKS_PANEL)
         .with_surface(NOTIFICATIONS)
         .with_surface(TOASTS)
@@ -445,12 +587,117 @@ fn the_root_section_action_confirmation_is_covered(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_remote_confirmation_dialog_is_covered(cx: &mut TestAppContext) {
+    let mut harness = open_workspace(cx);
+    let modal = harness
+        .window
+        .update(|_, cx| harness.workspace.read(cx).remote_confirmation.clone());
+
+    // The question comes from a queue of its own: the test scheduler does not
+    // let another thread wake the workspace's listener, and what is under test
+    // is the dialog the workspace draws for a question, not the wake-up.
+    let confirmations = dbflux_app::machine_links::RemoteConfirmations::new();
+    let mut questions = confirmations.take_questions().expect("the questions");
+    let asking = std::thread::spawn({
+        let confirmations = confirmations.clone();
+        move || {
+            use dbflux_driver_remote::ConfirmationPrompter as _;
+            confirmations.confirm(dbflux_driver_remote::ConfirmationRequest {
+                machine: "vps-agents".to_string(),
+                profile_name: "shop-eu".to_string(),
+                environment: Some(dbflux_core::ConnectionEnvironment::Production),
+                operation: "DELETE FROM sessions".to_string(),
+                phrase: "shop-eu".to_string(),
+                reasons: vec!["environment_confirm_typed".to_string()],
+                expires_in: std::time::Duration::from_secs(30),
+            })
+        }
+    });
+    let pending = {
+        use futures::StreamExt as _;
+        futures::executor::block_on(questions.next()).expect("a question")
+    };
+    harness.window.update(|window, cx| {
+        modal.update(cx, |modal, cx| modal.ask(pending, window, cx));
+    });
+    harness.window.run_until_parked();
+    assert!(
+        harness.window.update(|_, cx| modal.read(cx).is_visible()),
+        "the workspace shows the machine's question"
+    );
+    // Run anyway is enabled by the phrase, and a disabled button is not
+    // something to click.
+    harness.window.update(|window, cx| {
+        modal.update(cx, |modal, cx| modal.type_for_test("shop-eu", window, cx));
+    });
+    harness.window.update(|window, _| window.refresh());
+    harness.window.run_until_parked();
+
+    let frame = harness.capture.frame(harness.window);
+    let covered = shell_coverage()
+        .with_surface(dbflux_ui_base::keyboard_coverage::MODAL_CHROME)
+        .with_surface(REMOTE_CONFIRMATION)
+        .assert_covered(&frame);
+    assert!(
+        covered.iter().any(|id| id == "remote-confirm-run"),
+        "{covered:?}"
+    );
+    assert!(
+        covered.iter().any(|id| id == "remote-confirm-cancel"),
+        "{covered:?}"
+    );
+
+    harness.keys("escape");
+    assert!(
+        !harness.window.update(|_, cx| modal.read(cx).is_visible()),
+        "Escape declines"
+    );
+    assert_eq!(asking.join().unwrap(), None);
+}
+
+#[gpui::test]
+fn the_workspace_tells_the_operator_of_an_action_a_machine_did_not_audit(cx: &mut TestAppContext) {
+    let harness = open_workspace(cx);
+    let audit_notices = harness.window.update(|_, cx| {
+        harness
+            .workspace
+            .read(cx)
+            .app_state
+            .read(cx)
+            .remote_audit_notices()
+            .clone()
+    });
+
+    assert!(
+        audit_notices.take().is_none(),
+        "the workspace already shows the notices a machine sends"
+    );
+}
+
+#[gpui::test]
 fn the_tab_bar_is_covered(cx: &mut TestAppContext) {
     let mut harness = open_workspace(cx);
     harness.open_query_tab();
     harness.open_query_tab();
 
     harness.assert_covered(&[]);
+}
+
+#[gpui::test]
+fn the_sidebar_connect_failure_block_is_covered(cx: &mut TestAppContext) {
+    let mut harness = open_workspace(cx);
+    harness.add_profile_with_connect_failure();
+
+    let frame = harness.capture.frame(harness.window);
+    let checked = shell_coverage().assert_covered(&frame);
+
+    for button in ["review-host-key", "retry", "edit", "audit", "dismiss"] {
+        let prefix = format!("connect-failure-{button}-");
+        assert!(
+            checked.iter().any(|id| id.starts_with(&prefix)),
+            "the error block must draw its {button} button, checked: {checked:?}"
+        );
+    }
 }
 
 #[gpui::test]

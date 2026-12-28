@@ -11,6 +11,7 @@ use crate::instance_inspector::InspectorPanel;
 use crate::keyboard_test_support::init_keyboard_runtime;
 use crate::types::DocumentState;
 use dbflux_components::chart::{BindingSpec, ChartSpec, InstanceMetricSource};
+use dbflux_components::common::date::from_naive_date;
 use dbflux_components::common::time_range::view::TimeRangePanel;
 use dbflux_components::saved_chart::{SavedChart, SavedChartRefreshPolicy};
 use dbflux_core::chrono::NaiveDate;
@@ -536,7 +537,11 @@ impl Rig<'_> {
                 let start = NaiveDate::from_ymd_opt(2026, 1, 1).expect("a date");
                 let end = NaiveDate::from_ymd_opt(2026, 1, 2).expect("a date");
                 panel.custom_date_range_picker.update(cx, |picker, cx| {
-                    picker.set_date(Date::Range(Some(start), Some(end)), window, cx);
+                    picker.set_date(
+                        Date::Range(from_naive_date(start), from_naive_date(end)),
+                        window,
+                        cx,
+                    );
                 });
             });
             chart.update(cx, |chart, cx| chart.apply_custom_range(cx));
@@ -1319,7 +1324,7 @@ fn a_run_whose_cancel_the_driver_never_took_is_not_cleaned_up(cx: &mut TestAppCo
 }
 
 /// A removed panel's run may still be on the server, so its slot stays taken until
-/// the run ends. Its run is cancelled, as nobody wants it any more.
+/// the run ends.
 #[gpui::test]
 fn a_removed_panel_holds_its_slot_until_its_run_ends(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
@@ -1329,7 +1334,6 @@ fn a_removed_panel_holds_its_slot_until_its_run_ends(cx: &mut TestAppContext) {
 
     let removed = panels[0].clone();
     drop(panels);
-    let statements = rig.statements();
     rig.on_dashboard(&dashboard, |dashboard, cx| {
         dashboard.request_reexec_for_slot(0, cx);
     });
@@ -1344,7 +1348,6 @@ fn a_removed_panel_holds_its_slot_until_its_run_ends(cx: &mut TestAppContext) {
 
     rig.settle();
     assert_eq!(rig.inflight(&dashboard), 0, "and now it has");
-    assert_eq!(rig.statements(), statements, "cancelled before it started");
 }
 
 /// The same for an inspector.

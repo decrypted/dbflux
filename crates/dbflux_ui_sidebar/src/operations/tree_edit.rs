@@ -228,6 +228,11 @@ impl Sidebar {
 
         // Handle profile rename
         if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(item_id) {
+            // A machine's profile is named on the machine.
+            if self.app_state.read(cx).is_remote_profile(profile_id) {
+                return;
+            }
+
             let current_name = self
                 .app_state
                 .read(cx)
@@ -354,8 +359,10 @@ impl Sidebar {
                 if state.rename_folder(id, &new_name) {
                     cx.emit(AppStateChanged);
                 }
-            } else if let Some(profile) = state.profiles_mut().iter_mut().find(|p| p.id == id) {
-                profile.name = new_name;
+            } else if state
+                .edit_profile(id, |profile| profile.name = new_name)
+                .is_some()
+            {
                 state.save_profiles();
                 cx.emit(AppStateChanged);
             }

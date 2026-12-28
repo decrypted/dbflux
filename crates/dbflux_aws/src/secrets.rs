@@ -56,6 +56,10 @@ impl dbflux_core::values::SecretProvider for AwsSecretsManagerProvider {
                     }
                 };
 
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = result_tx.send(result);
             });
 
@@ -81,6 +85,7 @@ impl dbflux_core::values::SecretProvider for AwsSecretsManagerProvider {
 /// Inner async implementation of secret fetching, called from within a
 /// dedicated Tokio runtime. Separated so the outer `get_secret` can safely
 /// dispatch this through `std::thread::spawn` from any async executor.
+#[allow(clippy::result_large_err)]
 async fn get_secret_inner(
     sdk_config: &SdkConfig,
     locator: &str,
@@ -99,11 +104,15 @@ async fn get_secret_inner(
                 })?
                 .clone();
 
-            aws_config::defaults(aws_config::BehaviorVersion::latest())
+            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
                 .credentials_provider(creds_provider)
-                .region(aws_config::Region::new(region.to_string()))
-                .load()
-                .await
+                .region(aws_config::Region::new(region.to_string()));
+            if let Some(client) = sdk_config.http_client() {
+                loader = loader.http_client(client);
+            }
+            crate::egress::process_egress()
+                .load_configured(loader, None)
+                .await?
         }
         None => sdk_config.clone(),
     };

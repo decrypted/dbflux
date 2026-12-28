@@ -10,6 +10,10 @@ use dbflux_policy::{
 
 fn audit_service_for_test(file_name: &str) -> AuditService {
     let path = dbflux_audit::temp_sqlite_path(file_name);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy discard; handle the Result with ?, log_err or report_error"
+    )]
     let _ = std::fs::remove_file(&path);
     #[expect(
         clippy::expect_used,
@@ -68,6 +72,8 @@ fn trusted_client_policy_and_mcp_connection_gate_are_enforced() {
             classification: ExecutionClassification::Read,
             mcp_enabled_for_connection: true,
             read_only_connection: false,
+            environment_decision: dbflux_core::EnvironmentDecision::Allow,
+            environment: None,
             correlation_id: None,
         },
         1,
@@ -91,6 +97,8 @@ fn trusted_client_policy_and_mcp_connection_gate_are_enforced() {
             classification: ExecutionClassification::Read,
             mcp_enabled_for_connection: false,
             read_only_connection: false,
+            environment_decision: dbflux_core::EnvironmentDecision::Allow,
+            environment: None,
             correlation_id: None,
         },
         2,
@@ -142,6 +150,8 @@ fn untrusted_and_deny_by_default_requests_are_rejected_and_audited() {
             classification: ExecutionClassification::Read,
             mcp_enabled_for_connection: true,
             read_only_connection: false,
+            environment_decision: dbflux_core::EnvironmentDecision::Allow,
+            environment: None,
             correlation_id: None,
         },
         10,
@@ -165,6 +175,8 @@ fn untrusted_and_deny_by_default_requests_are_rejected_and_audited() {
             classification: ExecutionClassification::Read,
             mcp_enabled_for_connection: true,
             read_only_connection: false,
+            environment_decision: dbflux_core::EnvironmentDecision::Allow,
+            environment: None,
             correlation_id: None,
         },
         11,

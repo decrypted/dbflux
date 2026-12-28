@@ -2,7 +2,10 @@ mod accounts;
 mod auth;
 mod config;
 mod edit;
+pub mod egress;
 mod parameters;
+#[cfg(feature = "rds-iam")]
+pub mod rds_iam;
 mod secrets;
 mod sso_refresh;
 
@@ -12,7 +15,8 @@ pub use accounts::{
 };
 pub use auth::{
     AwsSharedCredentialsAuthProvider, AwsSsoAuthProvider, AwsSsoSessionAuthProvider,
-    SsoLoginHandle, abort_sso_login, login_sso_blocking, start_sso_login_blocking,
+    SsoLoginHandle, abort_sso_login, aws_profile_name, default_chain_credentials,
+    login_sso_blocking, named_profile_credentials, start_sso_login_blocking,
     wait_for_sso_session_blocking,
 };
 pub use config::{
@@ -21,3 +25,9 @@ pub use config::{
 };
 pub use parameters::AwsSsmParameterProvider;
 pub use secrets::AwsSecretsManagerProvider;
+
+/// Serializes the tests of this crate that bind a listening TCP socket or
+/// compare the process's listening sockets: the count is process-wide, so a
+/// listener another test holds would change it between two reads.
+#[cfg(test)]
+pub(crate) static SOCKET_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

@@ -334,6 +334,168 @@ fn recording_keys_for_an_unbound_row_binds_them_and_reset_unbinds(cx: &mut TestA
     assert_eq!(effective_keymap().resolve(ContextId::Results, &chord), None);
 }
 
+/// The Key hints group applies at once: toggling "Show key hints" updates
+/// the live and stored general settings without arming the unsaved-changes
+/// guard, and the group's rows disable with the hints.
+#[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
+fn key_hints_changes_apply_at_once_and_disable_the_other_rows(cx: &mut TestAppContext) {
+    use dbflux_core::{KeyHintScopeSetting, KeyHintStyleSetting};
+    use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::Keybindings);
+    let capture = FrameCapture::observe(window);
+
+    let keybindings = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::Keybindings(section) => section.clone(),
+        _ => unreachable!("the keybindings section is open"),
+    });
+
+    let live_settings = |window: &mut VisualTestContext| {
+        window.update(|_, cx| {
+            keybindings
+                .read(cx)
+                .app_state
+                .read(cx)
+                .general_settings()
+                .clone()
+        })
+    };
+
+    assert!(
+        live_settings(window).key_hints_enabled,
+        "the hints start enabled"
+    );
+
+    // The checkbox's click handler path.
+    window.update(|_, cx| {
+        keybindings.update(cx, |section, cx| section.set_key_hints_enabled(false, cx))
+    });
+
+    assert!(
+        !live_settings(window).key_hints_enabled,
+        "the toggle applies to the live settings at once"
+    );
+    assert_eq!(
+        window.update(|_, cx| settings
+            .read(cx)
+            .active_section_entity
+            .unsaved_change_count(cx)),
+        0,
+        "an applied change never counts as unsaved"
+    );
+
+    window.run_until_parked();
+    let stored_enabled = window.update(|_, cx| {
+        keybindings
+            .read(cx)
+            .app_state
+            .read(cx)
+            .storage_runtime()
+            .general_settings()
+            .get()
+            .expect("stored general settings readable")
+            .map(|dto| dto.key_hints_enabled)
+    });
+    assert_eq!(
+        stored_enabled,
+        Some(0),
+        "the toggle reached the database without a save"
+    );
+
+    // The other rows are disabled while the hints are off.
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+    let frame = capture.frame(window);
+    let node_disabled =
+        |id: &str| control_accessibility_node(&frame, id).is_some_and(|node| node.is_disabled());
+    for id in [
+        "key-hints-style",
+        "key-hints-order",
+        "key-hints-scope",
+        "key-hints-delay",
+    ] {
+        assert!(
+            node_disabled(id),
+            "{id} must be disabled while the hints are off"
+        );
+    }
+
+    // A style change and a delay change take the same immediate path, and
+    // turning the hints back on enables the rows again.
+    window.update(|_, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.set_key_hints_enabled(true, cx);
+            section.set_key_hints_style(KeyHintStyleSetting::Corner, cx);
+            section.set_key_hints_scope(KeyHintScopeSetting::AnyPending, cx);
+        })
+    });
+    window.update(|window, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.key_hints_delay.update(cx, |input, cx| {
+                input.set_value("5000".to_string(), window, cx)
+            });
+            section.apply_key_hints_delay(window, cx);
+        })
+    });
+    window.run_until_parked();
+    assert_eq!(
+        window.update(|_, cx| keybindings
+            .read(cx)
+            .key_hints_delay
+            .read(cx)
+            .value()
+            .to_string()),
+        "2000",
+        "an out-of-range delay is saved clamped and the field shows the saved value"
+    );
+    assert_eq!(live_settings(window).key_hints_delay_ms, 2000);
+
+    window.update(|window, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.key_hints_delay.update(cx, |input, cx| {
+                input.set_value("1500".to_string(), window, cx)
+            });
+            section.apply_key_hints_delay(window, cx);
+        })
+    });
+    window.run_until_parked();
+
+    let live = live_settings(window);
+    assert!(live.key_hints_enabled);
+    assert_eq!(live.key_hints_style, KeyHintStyleSetting::Corner);
+    assert_eq!(live.key_hints_delay_ms, 1500);
+    assert_eq!(live.key_hints_scope, KeyHintScopeSetting::AnyPending);
+    assert_eq!(
+        window.update(|_, cx| settings
+            .read(cx)
+            .active_section_entity
+            .unsaved_change_count(cx)),
+        0,
+        "no change of the group counts as unsaved"
+    );
+
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+    let frame = capture.frame(window);
+    for id in [
+        "key-hints-style",
+        "key-hints-order",
+        "key-hints-scope",
+        "key-hints-delay",
+    ] {
+        let node = control_accessibility_node(&frame, id);
+        assert!(node.is_some(), "{id} is an accessible control");
+        assert!(
+            !node.is_some_and(|node| node.is_disabled()),
+            "{id} must be enabled again once the hints are on"
+        );
+    }
+}
+
 fn proxies_focus(
     settings: &Entity<SettingsCoordinator>,
     window: &mut VisualTestContext,
@@ -809,6 +971,7 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
         SettingsSectionId::SshTunnels,
         SettingsSectionId::AuthProfiles,
         SettingsSectionId::Services,
+        SettingsSectionId::Environments,
         SettingsSectionId::Hooks,
         SettingsSectionId::Drivers,
         SettingsSectionId::About,
@@ -877,6 +1040,175 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
             "the confirmation's {button} button is checked: {checked:?}"
         );
     }
+}
+
+/// The SSH tunnels section's host-key states: the unknown-host banner's
+/// Trust this host button and the recorded-host-key rows' Remove buttons
+/// each have a keyboard path.
+#[gpui::test]
+fn the_ssh_host_key_states_are_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_ssh::RecordedHostKey;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::SshTunnels);
+    let capture = FrameCapture::observe(window);
+
+    let section = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::SshTunnels(section) => section.clone(),
+        _ => unreachable!("the SSH section is open"),
+    });
+
+    window.update(|_, cx| {
+        section.update(cx, |section, cx| {
+            section.ssh_test_status = super::ssh_tunnels_section::SshTestStatus::UnknownHostKey;
+            section.ssh_host_key_refusal = Some(crate::ssh_host_key_banner::HostKeyRefusal {
+                host: "bastion-lab.example.com".to_string(),
+                port: 22,
+                recorded: None,
+                presented: "SHA256:nK5wR8tY3uJm7xQzP2vBc9dF1hG4eA6sL0oZiXwCqVb".to_string(),
+            });
+            section.ssh_host_keys = vec![
+                RecordedHostKey {
+                    host: "bastion.example.com".to_string(),
+                    port: 22,
+                    fingerprint: "SHA256:q3n7Wc2vJm8pLxT4bR6sYd1kHf5aEgUoZ9rPiNv0XwQ".to_string(),
+                },
+                RecordedHostKey {
+                    host: "jump.us.example.com".to_string(),
+                    port: 2222,
+                    fingerprint: "SHA256:tR8x2mWq5nB7cJd4Kf9gHs1eL6pZa3vXyCu0MoNwQzI".to_string(),
+                },
+            ];
+            cx.notify();
+        })
+    });
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let covered = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+    // Both recorded hosts' Remove controls and the Trust action must be in
+    // the checked set — a single prefix match would pass with one control
+    // silently missing from the frame.
+    for expected in [
+        "trust-ssh-host-key",
+        "ssh-host-key-remove-bastion__2eexample__2ecom-22",
+        "ssh-host-key-remove-jump__2eus__2eexample__2ecom-2222",
+    ] {
+        assert!(
+            covered.iter().any(|id| id == expected),
+            "{expected} in {covered:?}"
+        );
+    }
+
+    // An arrival from the Connection Manager adds the field's clear button
+    // and the note's Clear filter; a query nothing matches adds the empty
+    // state's.
+    for (query, arrival, expected) in [
+        (
+            "example",
+            true,
+            ["ssh-host-keys-clear-filter", "ssh-host-keys-arrival-clear"],
+        ),
+        (
+            "gateway-7",
+            false,
+            ["ssh-host-keys-clear-filter", "ssh-host-keys-no-match-clear"],
+        ),
+    ] {
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.set_host_key_query(query.to_string(), arrival);
+                cx.notify();
+            })
+        });
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+
+        let covered = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+        for expected in expected {
+            assert!(
+                covered.iter().any(|id| id == expected),
+                "{expected} with the query {query:?} in {covered:?}"
+            );
+        }
+    }
+}
+
+/// The Environments page with a custom environment adds its name field, tone
+/// and rule dropdowns and the delete button to the built-in rows, the add
+/// form's tone chips and its button; each has a keyboard path.
+#[gpui::test]
+fn the_environments_page_with_a_custom_environment_is_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::General);
+    let capture = FrameCapture::observe(window);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.app_state.update(cx, |state, _| {
+                state
+                    .save_custom_environment(
+                        uuid::Uuid::new_v4(),
+                        "QA".to_string(),
+                        dbflux_core::EnvironmentTone::Success,
+                        dbflux_core::EnvironmentRule::None,
+                    )
+                    .expect("add a custom environment");
+            });
+            settings.set_active_section(SettingsSectionId::Environments, window, cx)
+        })
+    });
+    window.run_until_parked();
+
+    let checked = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+    for expected in [
+        "env-rule-production",
+        "env-tone-",
+        "env-delete-",
+        "env-new-tone-",
+        "env-new-rule",
+        "env-add",
+    ] {
+        assert!(
+            checked.iter().any(|id| id.starts_with(expected)),
+            "{expected} in {checked:?}"
+        );
+    }
+}
+
+/// Keys on the Environments page: J walks the ring, Enter opens a rule
+/// dropdown and picks from it, D deletes the custom environment under the
+/// cursor, and Escape gives the keys back to the navigation.
+#[gpui::test]
+fn the_environments_page_answers_the_form_keys(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx, SettingsSectionId::Environments);
+    focus_content(&settings, window);
+
+    let rule_of_production = |window: &mut VisualTestContext| {
+        window.update(|_, cx| {
+            settings
+                .read(cx)
+                .app_state
+                .read(cx)
+                .environment_catalog()
+                .rule_for(dbflux_core::EnvironmentRef::BuiltIn(
+                    dbflux_core::ConnectionEnvironment::Production,
+                ))
+        })
+    };
+
+    // Development, Staging, then Production.
+    window.simulate_keystrokes("j j");
+    window.simulate_keystrokes("enter j j enter");
+
+    assert_eq!(
+        rule_of_production(window),
+        dbflux_core::EnvironmentRule::TypedConfirmation,
+        "Enter opens the dropdown, J moves twice and Enter picks Require typed confirmation"
+    );
 }
 
 /// A new snippet's form adds the Cancel button, and each key it answers is
@@ -1012,4 +1344,23 @@ fn the_accent_reset_buttons_are_covered(cx: &mut TestAppContext) {
         checked.iter().any(|id| id == "accent-reset-dark"),
         "{checked:?}"
     );
+}
+
+/// The accessible node of the control `id` names: the element itself when it
+/// carries a role, otherwise its first child that does (a dropdown's root has
+/// no role; its trigger button does).
+fn control_accessibility_node<'a>(
+    frame: &'a gpui::AccessibilityFrame,
+    id: &str,
+) -> Option<&'a gpui::accesskit::Node> {
+    let own = frame
+        .nodes()
+        .find(|(_, node)| node.id() == id)
+        .and_then(|(_, node)| frame.accessibility_node(node));
+    own.or_else(|| {
+        frame
+            .nodes()
+            .filter(|(_, node)| node.parent() == Some(id))
+            .find_map(|(_, node)| frame.accessibility_node(node))
+    })
 }

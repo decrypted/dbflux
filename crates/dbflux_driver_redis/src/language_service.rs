@@ -1,6 +1,6 @@
 use dbflux_core::{
-    DangerousQueryKind, DiagnosticSeverity, EditorDiagnostic, LanguageService, QueryLanguage,
-    ValidationResult,
+    DangerousQueryKind, DiagnosticSeverity, EditorDiagnostic, ExecutionClassification,
+    LanguageService, QueryLanguage, ValidationResult, classify_query_for_language,
 };
 
 /// Redis language service with lightweight syntax/language checks.
@@ -40,6 +40,16 @@ impl LanguageService for RedisLanguageService {
         detect_dangerous_redis(query)
     }
 
+    /// Rates the command name exactly as `execute` will send it.
+    fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
+        match crate::driver::parse_command(query) {
+            Ok(tokens) => tokens
+                .first()
+                .map(|name| classify_query_for_language(&QueryLanguage::RedisCommands, name)),
+            Err(_) => Some(ExecutionClassification::Write),
+        }
+    }
+
     fn editor_diagnostics(&self, query: &str) -> Vec<EditorDiagnostic> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -72,11 +82,17 @@ impl LanguageService for RedisLanguageService {
     }
 }
 
-/// Detect dangerous Redis commands using keyword matching.
+/// Detect dangerous Redis commands.
+///
+/// Reads the command exactly as the driver executes it (comment lines and the
+/// trailing `;` removed, quotes honoured), so a leading `# note` line cannot
+/// hide a command. Text the driver cannot parse is never sent, so it is not
+/// dangerous.
 pub(crate) fn detect_dangerous_redis(query: &str) -> Option<DangerousQueryKind> {
-    let normalized = query.trim().to_lowercase();
-
-    let first_word = normalized.split_whitespace().next().unwrap_or("");
+    let tokens = crate::driver::parse_command(query).ok()?;
+    let (first, arguments) = tokens.split_first()?;
+    let first_word = first.to_lowercase();
+    let first_word = first_word.as_str();
 
     if first_word == "flushall" {
         return Some(DangerousQueryKind::RedisFlushAll);
@@ -86,11 +102,8 @@ pub(crate) fn detect_dangerous_redis(query: &str) -> Option<DangerousQueryKind> 
         return Some(DangerousQueryKind::RedisFlushDb);
     }
 
-    if first_word == "del" {
-        let args: Vec<&str> = normalized.split_whitespace().skip(1).collect();
-        if args.len() > 1 {
-            return Some(DangerousQueryKind::RedisMultiDelete);
-        }
+    if first_word == "del" && arguments.len() > 1 {
+        return Some(DangerousQueryKind::RedisMultiDelete);
     }
 
     if first_word == "keys" {
@@ -103,6 +116,34 @@ pub(crate) fn detect_dangerous_redis(query: &str) -> Option<DangerousQueryKind> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_lines_do_not_hide_a_dangerous_command() {
+        assert_eq!(
+            RedisLanguageService.detect_dangerous("# note\nFLUSHALL"),
+            Some(DangerousQueryKind::RedisFlushAll)
+        );
+        assert_eq!(
+            RedisLanguageService.detect_dangerous("  # note\n# more\nflushdb"),
+            Some(DangerousQueryKind::RedisFlushDb)
+        );
+        assert_eq!(
+            RedisLanguageService.detect_dangerous("# cleanup\nDEL a b"),
+            Some(DangerousQueryKind::RedisMultiDelete)
+        );
+    }
+
+    #[test]
+    fn a_comment_prefixed_read_is_not_dangerous() {
+        assert_eq!(
+            RedisLanguageService.detect_dangerous("# note\nGET key"),
+            None
+        );
+        assert_eq!(
+            RedisLanguageService.detect_dangerous("# FLUSHALL is not run\nPING"),
+            None
+        );
+    }
 
     #[test]
     fn redis_flushall_is_dangerous() {

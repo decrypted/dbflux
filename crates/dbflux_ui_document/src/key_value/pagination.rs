@@ -204,6 +204,10 @@ impl super::KeyValueDocument {
         !self.runner.is_primary_active() && self.scan_started && self.scan_cursor.is_some()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn scan_next_page(&mut self, cx: &mut Context<Self>) {
         let Some(connection) = self.get_connection(cx) else {
             self.last_error = Some(dbflux_i18n::t!(
@@ -365,6 +369,10 @@ impl super::KeyValueDocument {
 
     /// Loads the selected key: through its ranged pane for sorted sets and
     /// streams when the driver supports it, otherwise with one `get_key`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn reload_selected_value(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.selected_key() else {
             self.selected_value = None;

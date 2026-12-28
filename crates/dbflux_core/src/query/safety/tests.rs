@@ -652,6 +652,10 @@ fn the_shared_rating_of_an_explain_is_untouched_by_the_tsql_one() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn side_effecting_functions_are_not_reads() {
     let cases = [
         // PostgreSQL
@@ -724,7 +728,7 @@ fn side_effecting_functions_are_not_reads() {
         ("SELECT lo_unlink(16409)", ExecutionClassification::Admin),
         (
             "SELECT query_to_xml('DELETE FROM t RETURNING *', true, false, '')",
-            ExecutionClassification::Write,
+            ExecutionClassification::Admin,
         ),
         // Schema-qualified, mixed case and inside other expressions.
         (
@@ -845,6 +849,169 @@ fn explain_analyze_of_a_write_is_classified_by_the_explained_statement() {
                 ExecutionClassification::Read | ExecutionClassification::Metadata
             ),
             "must not pass as a read: {query}"
+        );
+    }
+}
+
+#[test]
+fn calls_through_unicode_escaped_identifiers_are_admin() {
+    assert_classified(
+        &[
+            r#"SELECT U&"pg\005Fread_file"('/etc/passwd')"#,
+            r#"SELECT u&"pg\005Fread_file" ('/etc/passwd')"#,
+            r#"SELECT U&"pg!005Fread_file" UESCAPE '!' ('/etc/passwd')"#,
+            r#"SELECT pg_catalog.U&"pg\005Fread_file"('/etc/passwd')"#,
+            r#"SELECT U&"pg\005Fread_file" /* c */ ('/etc/passwd')"#,
+        ],
+        ExecutionClassification::Admin,
+    );
+}
+
+#[test]
+fn a_unicode_escaped_name_with_uescape_is_admin_in_any_spelling() {
+    assert_classified(
+        &[
+            r#"SELECT U&"pg!005Fread_file" UESCAPE E'!' ('/etc/passwd')"#,
+            "SELECT U&\"pg!005Fread_file\" UESCAPE '!'\n'' ('/etc/passwd')",
+            r#"SELECT U&"d!0061ta" UESCAPE '!' FROM t"#,
+        ],
+        ExecutionClassification::Admin,
+    );
+}
+
+#[test]
+fn extension_and_table_functions_that_run_sql_text_are_admin() {
+    assert_classified(
+        &[
+            "SELECT * FROM ts_stat('SELECT v FROM t')",
+            "SELECT ts_rewrite('a'::tsquery, 'SELECT t, s FROM aliases')",
+            "SELECT * FROM crosstab('SELECT 1') AS c(a int)",
+            "SELECT * FROM crosstab2('SELECT 1')",
+            "SELECT * FROM crosstab3('SELECT 1')",
+            "SELECT * FROM crosstab4('SELECT 1')",
+            "SELECT * FROM crosstabn('SELECT 1')",
+            "SELECT * FROM connectby('t', 'id', 'parent', '1', 0) AS c(a int)",
+            "SELECT * FROM xpath_table('id', 'xml', 't', '/a', 'true') AS x(id int)",
+            "SELECT table_to_xml('t', true, false, '')",
+            "SELECT table_to_xmlschema('t', true, false, '')",
+            "SELECT table_to_xml_and_xmlschema('t', true, false, '')",
+        ],
+        ExecutionClassification::Admin,
+    );
+}
+
+#[test]
+fn functions_that_run_sql_held_in_a_string_are_admin() {
+    assert_classified(
+        &[
+            "SELECT query_to_xml('DELETE FROM t', true, false, '')",
+            "SELECT pg_catalog.query_to_xmlschema('SELECT 1', true, false, '')",
+            "SELECT \"query_to_xml_and_xmlschema\"('SELECT 1', true, false, '')",
+            "SELECT cursor_to_xml('c', 10, true, false, '')",
+            "SELECT cursor_to_xmlschema('c', true, false, '')",
+        ],
+        ExecutionClassification::Admin,
+    );
+}
+
+#[test]
+fn ordinary_statements_keep_their_rating_next_to_escaped_names() {
+    assert_safe_reads(&[
+        r#"SELECT U&"d\0061ta" FROM t"#,
+        r#"SELECT count(*) FROM U&"d\0061ta""#,
+        r#"SELECT U&'d\0061ta', lower(name) FROM t"#,
+        "SELECT u & 1, u & (flags) FROM t",
+        "SELECT query_to_xml, 'query_to_xml(' FROM t",
+        "SELECT \"lower\"(name) FROM t",
+    ]);
+    assert_eq!(
+        classify_sql_execution("INSERT INTO t (a) VALUES (1)"),
+        ExecutionClassification::Write
+    );
+    assert_eq!(
+        classify_sql_execution("UPDATE t SET a = 1 WHERE b = 2"),
+        ExecutionClassification::Write
+    );
+}
+
+/// PostgreSQL, DuckDB, Trino and Presto end a line comment at a carriage return
+/// too; MySQL, SQLite and ClickHouse only at a line feed. Neither reading may
+/// hide a statement that the other one runs.
+#[test]
+fn a_carriage_return_in_a_line_comment_hides_nothing() {
+    for (sql, visible) in [
+        ("-- c\rDELETE FROM t", "DELETE FROM t"),
+        ("SELECT 1 -- c\r; DELETE FROM t", "SELECT 1; DELETE FROM t"),
+        ("SELECT 1 -- c\r; DROP TABLE t", "SELECT 1; DROP TABLE t"),
+        ("# c\rDROP TABLE t", "DROP TABLE t"),
+        (
+            "SELECT 1 -- c\r/*\n; DROP TABLE t -- */",
+            "SELECT 1; DROP TABLE t",
+        ),
+    ] {
+        let rated = classify_sql_execution(sql);
+        assert_eq!(rated.max(classify_sql_execution(visible)), rated, "{sql:?}");
+        assert!(!is_safe_read_query(sql), "{sql:?}");
+    }
+
+    for sql in [
+        "SELECT 1 -- note\r\nFROM t",
+        "SELECT 1\rFROM t",
+        "SELECT 'a\rDELETE FROM t'",
+    ] {
+        assert_eq!(
+            classify_sql_execution(sql),
+            ExecutionClassification::Read,
+            "{sql:?}"
+        );
+        assert!(is_safe_read_query(sql), "{sql:?}");
+    }
+}
+
+#[test]
+fn continued_escape_strings_keep_their_backslash_escapes() {
+    for (sql, expected) in [
+        (
+            "SELECT 1 AS \"\\\", E'a'\n'\\' ', dblink_exec('x','y') --'",
+            ExecutionClassification::Admin,
+        ),
+        (
+            "SELECT 1 AS \"\\\", E'a' -- c\r\n'\\' '; DROP TABLE t; --'",
+            ExecutionClassification::Destructive,
+        ),
+    ] {
+        assert_eq!(classify_sql_execution(sql), expected, "{sql:?}");
+    }
+}
+
+#[test]
+fn dollar_quote_tags_may_hold_non_ascii_characters() {
+    for sql in [
+        "SELECT $\u{a0}$ ' $\u{a0}$; DROP TABLE t; --'",
+        "SELECT $a\u{3000}$ ' $a\u{3000}$; DROP TABLE t; --'",
+        "SELECT 1 AS a\u{a0}$$, $$ ' $$; DROP TABLE t; --'",
+    ] {
+        assert_eq!(
+            classify_sql_execution(sql),
+            ExecutionClassification::Destructive,
+            "{sql:?}"
+        );
+    }
+}
+
+#[test]
+fn a_dash_pair_before_a_non_ascii_space_is_code_inside_a_statement() {
+    assert_eq!(
+        classify_sql_execution("SELECT 2 --\u{3000}a INTO OUTFILE '/tmp/x' FROM t"),
+        ExecutionClassification::Admin
+    );
+
+    // MySQL rejects such a line where a statement starts, so it stays a comment there.
+    for sql in ["--\u{3000}note\nSELECT 1", "SELECT 1; --\u{3000}note"] {
+        assert_eq!(
+            classify_sql_execution(sql),
+            ExecutionClassification::Read,
+            "{sql:?}"
         );
     }
 }

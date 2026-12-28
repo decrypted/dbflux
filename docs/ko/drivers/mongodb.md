@@ -16,10 +16,11 @@ DBFlux용 MongoDB 문서 드라이버입니다.
 - `DatabaseCategory::Document`로 분류되고 `MongoQuery` 쿼리 언어를 사용하는 문서 드라이버입니다. 에디터는 SQL이 아닌 MongoDB 셸 문법을 사용합니다.
 - 연결 모드: 수동(호스트/포트/자격 증명/데이터베이스)과 URI 모드. URI 모드는 `mongodb://`와 `mongodb+srv://` 연결 문자열을 받아 들이며, 복제 세트 탐색을 위해 SRV 레코드가 파싱됩니다.
 - 여러 논리 데이터베이스(`MULTIPLE_DATABASES`)와 컬렉션 탐색, 문서 수 세기를 지원합니다.
+- MongoDB Atlas에 직접 연결할 때 URI 모드에서 `MONGODB-AWS`와 검증된 TLS를 사용할 수 있습니다. AWS SSO 프로필, 공유 자격 증명 프로필 또는 AWS SDK의 기본 자격 증명 체인을 사용합니다.
 - 인증(`AUTHENTICATION`)과 세 가지 모드(`off`, `on`, `verify`)의 TLS/SSL을 지원하며, 루트 인증서와 선택적 클라이언트 인증서를 사용할 수 있습니다.
 - `on`은 인증서를 확인하지 않고 암호화하고, `verify`는 체인과 호스트 이름을 확인하며, 새 연결은 `on`으로 시작합니다. 드라이버가 터널의 로컬 주소를 기준으로 인증서를 확인하므로, SSH 터널을 통한 연결에서는 데이터베이스 호스트가 `127.0.0.1`이 아니면 `verify`를 거부합니다.
 - 배스천 호스트를 거쳐 MongoDB에 도달하기 위한 SSH 터널을 지원합니다.
-- `db.collection.method(...)`와 `db.method(...)` 형태에 대한 셸 스타일 쿼리 파싱을 지원하며, 하위 호환을 위한 JSON 문서 폴백이 있습니다. 지원되는 메서드: `find`, `findOne`, `aggregate`, `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`. 파싱 오류는 에디터 진단을 위해 바이트 오프셋 위치를 담고 있습니다.
+- `db.collection.method(...)`와 `db.method(...)` 형태에 대한 셸 스타일 쿼리 파싱을 지원하며, 하위 호환을 위한 JSON 문서 폴백이 있습니다. 지원되는 메서드: `find`, `findOne`, `aggregate`, `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`. `updateOne`과 `updateMany`는 단일 문장과 스크립트 모두에서 업데이트 문서 또는 업데이트 스테이지로 이루어진 집계 파이프라인(MongoDB 4.2+)을 받으므로, 필드를 자기 값으로부터 갱신할 수 있습니다(`[{ $set: { name: { $trim: { input: "$name" } } } }]`). 빈 파이프라인은 서버에 도달하기 전에 거부됩니다. 필터나 문서가 JSON으로 드라이버에 전달되는 모든 곳(셸 문장, 스크립트, 쿼리 칸, MCP 문서 도구)에서 16진수 24자리 문자열은 `_id` 값(`author._id` 같은 경로와 그 아래의 `$in` 같은 연산자 포함)일 때만 `ObjectId`로 읽히고, 그 밖에서는 문자열로 남습니다. `{ "$oid": "…" }`는 어디서나 `ObjectId`를 명시적으로 쓰며, 셸 문장과 스크립트에서는 `ObjectId("…")`도 쓸 수 있습니다. 파싱 오류는 에디터 진단을 위해 바이트 오프셋 위치를 담고 있습니다.
 - 집계 파이프라인(`AGGREGATION`); 쿼리 기능은 order-by, group-by, having, limit, offset을 알립니다.
 - WHERE 연산자: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `In`, `NotIn`, 논리 `And`/`Or`/`Not`.
 - 커서 및 페이지 토큰 스타일의 페이지 나누기(`PaginationStyle::Cursor`, `PaginationStyle::PageToken`).
@@ -62,6 +63,7 @@ MongoDB `serverStatus` 명령에서 가져온 엄선된 실시간 서버 지표�
 
 ## 제한 사항
 
+- URI(또는 호스트)가 `MONGODB-AWS`, `MONGODB-OIDC` 또는 `GSSAPI` 로그인을 요청하는 가져온 연결은 가져오기 미리보기에서 허용한 경우에만 이를 유지합니다.
 - `execute()`는 Find, Aggregate, 컬렉션 목록에 `QueryRequest::limit`(`REQUEST_ROW_LIMIT`)을 적용합니다. Find와 Aggregate는 예산보다 한 문서 더 읽은 뒤 커서 읽기를 멈추고, 컬렉션 목록은 모두 읽은 뒤에, 스크립트 결과는 스크립트를 실행한 뒤에 잘라냅니다. 스크립트는 모든 문이 하나의 예산을 함께 사용하며, 쿼리 자체의 `.limit(n)`도 계속 적용됩니다. 쓰기, 개수 세기, 명령은 제한을 무시합니다. 명령문 시간 제한과 인스턴스 지표 또는 검사기 쿼리의 행 제한은 여전히 디스패치 전에 거부됩니다.
 
 - SQL은 지원되지 않습니다. 쿼리는 MongoDB 셸 스타일 문법(또는 JSON 폴백)을 사용해야 합니다.
@@ -71,6 +73,7 @@ MongoDB `serverStatus` 명령에서 가져온 엄선된 실시간 서버 지표�
 - `$currentOp`는 Atlas 클러스터에서 `inprog` 권한이나 `clusterMonitor` 역할이 필요합니다. 권한이 충분하지 않으면 `fetch_inspector_snapshot("mongo.current_op")`는 빈 결과 집합을 반환합니다.
 - 쿼리 취소는 지원되지 않습니다(`QUERY_CANCELLATION`이 설정되지 않음).
 - `RETURNING`은 지원되지 않습니다. 변경 기능도 기능 수준에서는 배치, 벌크 업데이트, 벌크 삭제가 없다고 보고합니다(`supports_batch`, `supports_bulk_update`, `supports_bulk_delete`가 모두 `false`). 생성기가 `updateMany`/`deleteMany` 텍스트를 만들어 낼 수 있음에도 그렇습니다.
+- 엄격한 egress 모드의 헤드리스 서버는 MongoDB를 서비스하지 않습니다. [완화 모드](../../HEADLESS_SERVER.md#egress-mode)에서는 서비스합니다. SSH 터널이나 프록시 뒤의 URI 프로필은 여전히 거부되며, 그 뒤의 호스트·포트 프로필은 서버의 모든 로컬 사용자가 접근할 수 있는 로컬 포트를 사용합니다.
 - 파서 범위는 전체 대화형 셸 언어가 아니라 위에 나열된 지원 메서드 집합으로 의도적으로 한정됩니다. `distinct`는 쿼리 기능으로 노출되지 않습니다(`supports_distinct: false`).
 - 쿼리 기능 수준에서 조인, 서브쿼리, 유니온, CTE, 윈도우 함수, `EXPLAIN`이 없습니다.
 - 트랜잭션은 기능 수준에서 알려집니다(`supports_transactions: true`). 하지만 격리 수준, 저장점, 중첩 트랜잭션, deferrable 지원은 없습니다.
@@ -88,6 +91,6 @@ MongoDB `serverStatus` 명령에서 가져온 엄선된 실시간 서버 지표�
 - 그리드에서 쓰는 정수는 들어가면 `Int32`, 아니면 `Int64`로 저장되며 필드의 이전 폭과 무관합니다.
 - 편집기의 셸 파서는 JSON 인수 안의 `NumberDecimal(...)`, `ISODate(...)` 같은 셸 생성자를 읽지 못합니다. 유형이 있는 쓰기는 그리드의 필드 편집을 사용하세요.
 - 서버 변경 확인은 쓰기 직전에 문서를 다시 읽어 페이지의 사본과 비교합니다. 그 읽기와 쓰기 사이에 일어난 변경은 감지되지 않습니다.
-- 쿼리 칸에서 16진수 24자리로 된 텍스트 값은 `ObjectId`로 실행되므로, 그런 문자열은 칸이나 시각적 빌더에서 텍스트로 검색할 수 없습니다.
+- 시각적 빌더에서 텍스트 조건은 16진수 24자리 값을 거부하고, ObjectId 조건은 그 값을 `ObjectId`로 보냅니다. 그런 문자열은 빌더에서 텍스트로 검색할 수 없습니다. 쿼리 칸에서는 `_id` 값일 때만 `ObjectId`가 되며, 그 밖에서는 `{"$oid": "…"}`로 쓰세요.
 - 빌더 조건의 소수 값은 double로 비교되므로 `Decimal128` 필드와 일치하지 않습니다.
 - `{"$date": ...}`는 RFC 3339 문자열만 받습니다. 확장 JSON의 숫자 형식과 `{"$numberLong": ...}` 형식은 디코딩되지 않습니다.

@@ -24,18 +24,19 @@ use dbflux_core::{
     DocumentReplaceRequest, DocumentSchema, DocumentUpdate, DriverCapabilities, DriverFormDef,
     DriverLimits, DriverMetadata, ExecutionSourceContext, FieldExportTransform, FieldInfo,
     FormFieldDef, FormFieldKind, FormSection, FormTab, FormValues, FormattedError, Icon, IndexData,
-    IndexDirection, InstanceCatalog, KeyValueConnection, LanguageService, MutationCapabilities,
-    PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities, QueryErrorFormatter,
-    QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult, RelationalConnection,
-    Row, SchemaDropTarget, SchemaLoadingStrategy, SchemaObjectKind, SchemaSampleAccumulator,
-    SchemaSnapshot, SemanticFieldRef, SemanticFilter, SemanticPlan, SemanticPlanKind,
-    SemanticRequest, SqlDialect, SshTunnelConfig, TableInfo, TransactionCapabilities,
-    TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
-    field_use_uri, sanitize_uri, ssh_tab, when_checked, when_unchecked, with_default,
+    IndexDirection, InstanceCatalog, KeyValueConnection, LanguageService, LocalAccess,
+    MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
+    QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
+    RelationalConnection, Row, SchemaDropTarget, SchemaLoadingStrategy, SchemaObjectKind,
+    SchemaSampleAccumulator, SchemaSnapshot, SemanticFieldRef, SemanticFilter, SemanticPlan,
+    SemanticPlanKind, SemanticRequest, SqlDialect, SshTunnelConfig, TableInfo,
+    TransactionCapabilities, TransferFamily, Value, ViewInfo, WhereOperator, field, field_password,
+    field_required, field_use_uri, sanitize_uri, ssh_tab, when_checked, when_unchecked,
+    with_default,
 };
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use mongodb::action::Action;
-use mongodb::options::ClientOptions;
+use mongodb::options::{ClientOptions, UpdateModifications};
 use mongodb::sync::{Client, Database};
 use uuid::Uuid;
 
@@ -262,6 +263,14 @@ impl Default for MongoDriver {
 }
 
 impl DbDriver for MongoDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::relaxed_only_refusal(self, profile, mode)
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::MongoDB
     }
@@ -323,6 +332,24 @@ impl DbDriver for MongoDriver {
         &MONGODB_FORM
     }
 
+    fn generated_password(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Option<&'static dyn dbflux_core::GeneratedPassword> {
+        crate::aws_iam::profile_uri(profile).map(|_| &crate::aws_iam::MongoIam as _)
+    }
+
+    fn uri_only_options(&self, values: &FormValues) -> Vec<&'static str> {
+        if values
+            .get("uri")
+            .is_some_and(|uri| crate::aws_iam::requested(uri))
+        {
+            vec!["authMechanism=MONGODB-AWS"]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn export_field_transform(&self, field_id: &str, values: &FormValues) -> FieldExportTransform {
         if field_id != "uri" {
             return FieldExportTransform::None;
@@ -339,6 +366,34 @@ impl DbDriver for MongoDriver {
         };
 
         split_mongodb_uri_secret(uri)
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        let mut access = Vec::new();
+
+        if values
+            .get("uri")
+            .is_some_and(|uri| crate::aws_iam::uses_machine_credentials(uri))
+        {
+            access.push(("uri", LocalAccess::MachineCredentials));
+        }
+
+        // The form mode writes the host into a URI as it is, so a host can
+        // carry URI options of its own. The other parts are encoded and cannot,
+        // so only the host is read: beside them, a URI the client refuses would
+        // list a host for what a user name says.
+        let form_uri = values
+            .get("host")
+            .filter(|host| !host.is_empty())
+            .map(|host| {
+                let port = values.get("port").and_then(|port| port.parse().ok());
+                build_mongodb_uri(host, port.unwrap_or(27017), None, None, None, "")
+            });
+        if form_uri.is_some_and(|uri| crate::aws_iam::uses_machine_credentials(&uri)) {
+            access.push(("host", LocalAccess::MachineCredentials));
+        }
+
+        access
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
@@ -373,6 +428,10 @@ impl DbDriver for MongoDriver {
 
         if !use_uri && host.is_empty() {
             return Err(DbError::InvalidProfile("Host is required".to_string()));
+        }
+
+        if use_uri && let Some(uri) = uri.as_deref().filter(|uri| crate::aws_iam::requested(uri)) {
+            crate::aws_iam::parse(uri, None)?;
         }
 
         Ok(DbConfig::MongoDB {
@@ -583,13 +642,7 @@ impl DbDriver for MongoDriver {
         };
 
         if config.use_uri {
-            self.connect_with_uri(
-                config.uri.as_deref().unwrap_or(""),
-                config.user.as_deref(),
-                password,
-                config.database,
-                schema_settings,
-            )
+            self.connect_with_uri(profile, config, password, schema_settings)
         } else if let Some(tunnel_config) = &config.ssh_tunnel {
             check_tunnel_tls(config.ssl_mode.as_deref(), &config.host)?;
             self.connect_via_ssh_tunnel(
@@ -649,19 +702,33 @@ impl MongoDriver {
 
     fn connect_with_uri(
         &self,
-        base_uri: &str,
-        user: Option<&str>,
+        profile: &ConnectionProfile,
+        config: ExtractedMongoConfig,
         password: Option<&str>,
-        database: Option<String>,
         schema_settings: MongoSchemaSettings,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let uri = inject_credentials_into_uri(base_uri, user, password);
-
         log::info!("Connecting to MongoDB with URI");
-
-        let mut options = ClientOptions::parse(&uri)
-            .run()
-            .map_err(|e| format_mongo_uri_error(&e, base_uri))?;
+        let base_uri = config.uri.as_deref().unwrap_or_default();
+        let (options, connection_uri, database) = if crate::aws_iam::requested(base_uri) {
+            let parsed = crate::aws_iam::parse(base_uri, Some(profile))?;
+            let database = config.database.or_else(|| parsed.default_database.clone());
+            (
+                ClientOptions::parse(parsed).run(),
+                sanitize_uri(base_uri),
+                database,
+            )
+        } else {
+            let uri = inject_credentials_into_uri(base_uri, config.user.as_deref(), password);
+            (
+                ClientOptions::parse(&uri).run(),
+                sanitize_uri(&uri),
+                config.database,
+            )
+        };
+        let mut options = options.map_err(|e| format_mongo_uri_error(&e, base_uri))?;
+        if let Some(credential) = options.credential.as_mut() {
+            crate::aws_iam::bind_daemon_credentials(credential);
+        }
         apply_default_app_name(&mut options);
 
         let client =
@@ -679,7 +746,7 @@ impl MongoDriver {
             default_database: database,
             schema_settings,
             ssh_tunnel: None,
-            connection_uri: sanitize_uri(&uri),
+            connection_uri,
             active_query: RwLock::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
             _tls_pem_guard: None,
@@ -1006,6 +1073,10 @@ impl CombinedPemFile {
 
 impl Drop for CombinedPemFile {
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "legacy discard; handle the Result with ?, log_err or report_error"
+        )]
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -1302,6 +1373,13 @@ impl ConnectionErrorFormatter for MongoErrorFormatter {
 static MONGO_ERROR_FORMATTER: MongoErrorFormatter = MongoErrorFormatter;
 
 fn format_mongo_uri_error(e: &mongodb::error::Error, uri: &str) -> DbError {
+    if let mongodb::error::ErrorKind::Authentication { message, .. } = e.kind.as_ref()
+        && crate::aws_iam::requested(uri)
+    {
+        return DbError::connection_failed(format!(
+            "MongoDB IAM authentication failed. Check the AWS session and its Atlas database user. {message}"
+        ));
+    }
     let sanitized = sanitize_uri(uri);
     let formatted = MONGO_ERROR_FORMATTER.format_uri_error(e, &sanitized);
     formatted.into_connection_error()
@@ -1997,7 +2075,7 @@ fn ensure_operation_within_ceiling(
 /// `ScriptMethod::classification`: an arbitrary command is rated as the worst
 /// case because its effect depends on a document the driver does not
 /// interpret, and an `aggregate` with a `$out` or `$merge` stage is a write.
-fn mongo_operation_classification(
+pub(crate) fn mongo_operation_classification(
     operation: &MongoOperation,
 ) -> dbflux_core::ExecutionClassification {
     use dbflux_core::ExecutionClassification;
@@ -3380,12 +3458,12 @@ pub enum MongoOperation {
     },
     UpdateOne {
         filter: Document,
-        update: Document,
+        update: UpdateModifications,
         upsert: bool,
     },
     UpdateMany {
         filter: Document,
-        update: Document,
+        update: UpdateModifications,
         upsert: bool,
     },
     DeleteOne {
@@ -3438,7 +3516,42 @@ pub fn json_array_to_bson_docs(val: &serde_json::Value) -> Result<Vec<Document>,
     arr.iter().map(json_to_bson_doc).collect()
 }
 
+/// Convert the update argument of `updateOne`/`updateMany`, which is either an
+/// update document or an aggregation pipeline (MongoDB 4.2+). `method` names the
+/// call in error messages.
+pub fn json_to_update_modifications(
+    val: &serde_json::Value,
+    method: &str,
+) -> Result<UpdateModifications, DbError> {
+    match val {
+        serde_json::Value::Object(_) => json_to_bson_doc(val).map(UpdateModifications::Document),
+        serde_json::Value::Array(stages) if stages.is_empty() => Err(DbError::query_failed(
+            format!("{method} requires at least one stage in the update pipeline"),
+        )),
+        serde_json::Value::Array(_) => {
+            json_array_to_bson_docs(val).map(UpdateModifications::Pipeline)
+        }
+        _ => Err(DbError::query_failed(format!(
+            "{method} requires an update document or pipeline"
+        ))),
+    }
+}
+
 fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
+    json_to_bson_in(val, false)
+}
+
+/// Whether a value stored under `key` is an `_id`, where a 24-character hex
+/// string is read as an ObjectId. Operators (`$in`, `$eq`, ...) inherit the
+/// context of the key they sit under.
+fn is_id_context(key: &str, parent_is_id: bool) -> bool {
+    key == "_id" || key.ends_with("._id") || (parent_is_id && key.starts_with('$'))
+}
+
+/// Converts JSON to BSON. A 24-character hex string becomes an ObjectId only
+/// in an `_id` context; anywhere else it stays a string, and an ObjectId is
+/// written explicitly as `ObjectId("...")` or `{"$oid": "..."}`.
+fn json_to_bson_in(val: &serde_json::Value, is_id: bool) -> Result<Bson, DbError> {
     match val {
         serde_json::Value::Null => Ok(Bson::Null),
         serde_json::Value::Bool(b) => Ok(Bson::Boolean(*b)),
@@ -3452,8 +3565,8 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
             }
         }
         serde_json::Value::String(s) => {
-            // Check for ObjectId format (24 hex chars)
-            if s.len() == 24
+            if is_id
+                && s.len() == 24
                 && s.chars().all(|c| c.is_ascii_hexdigit())
                 && let Ok(oid) = bson::oid::ObjectId::parse_str(s)
             {
@@ -3462,7 +3575,10 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
             Ok(Bson::String(s.clone()))
         }
         serde_json::Value::Array(arr) => {
-            let bson_arr: Result<Vec<Bson>, _> = arr.iter().map(json_to_bson).collect();
+            let bson_arr: Result<Vec<Bson>, _> = arr
+                .iter()
+                .map(|item| json_to_bson_in(item, is_id))
+                .collect();
             Ok(Bson::Array(bson_arr?))
         }
         serde_json::Value::Object(obj) => {
@@ -3488,7 +3604,7 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
 
             let mut doc = Document::new();
             for (k, v) in obj {
-                doc.insert(k.clone(), json_to_bson(v)?);
+                doc.insert(k.clone(), json_to_bson_in(v, is_id_context(k, is_id))?);
             }
             Ok(Bson::Document(doc))
         }
@@ -3604,6 +3720,10 @@ fn collect_cursor_documents(
     Ok(documents)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn execute_mongo_query(
     client: &Client,
     db: &Database,
@@ -3946,6 +4066,10 @@ fn execute_mongo_query(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn execute_db_operation(
     client: &Client,
     db: &Database,
@@ -5791,6 +5915,10 @@ mod tests {
 
         impl Drop for TempDir {
             fn drop(&mut self) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy discard; handle the Result with ?, log_err or report_error"
+                )]
                 let _ = std::fs::remove_dir_all(&self.path);
             }
         }

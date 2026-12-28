@@ -368,6 +368,10 @@ impl TabManager {
     }
 
     /// Opens a new document and activates it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub fn open(&mut self, doc: Tab, cx: &mut Context<Self>) {
         let id = doc.id();
 
@@ -452,6 +456,15 @@ impl TabManager {
                 DocumentEvent::OpenReferencedRow { target } => {
                     cx.emit(TabManagerEvent::OpenReferencedRow {
                         target: target.clone(),
+                    });
+                }
+                DocumentEvent::SchemaChanged {
+                    profile_id,
+                    database,
+                } => {
+                    cx.emit(TabManagerEvent::SchemaChanged {
+                        profile_id: *profile_id,
+                        database: database.clone(),
                     });
                 }
                 _ => {}
@@ -943,6 +956,11 @@ pub enum TabManagerEvent {
     /// [`ReferencedRowTarget`]).
     OpenReferencedRow {
         target: ReferencedRowTarget,
+    },
+    /// A document ran DDL; the connection's schema listing is stale.
+    SchemaChanged {
+        profile_id: uuid::Uuid,
+        database: Option<String>,
     },
 }
 

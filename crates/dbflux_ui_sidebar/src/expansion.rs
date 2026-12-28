@@ -107,6 +107,10 @@ impl Sidebar {
     /// Starts any background fetches required when a node is expanded.
     /// Returns `false` if expansion should be blocked (e.g. fetch preparation failed).
     /// Does not modify `expansion_overrides` or rebuild the tree.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn trigger_expansion_fetch(
         &mut self,
         item_id: &str,
@@ -807,7 +811,7 @@ impl Sidebar {
             .map(|entry| entry.item().id.to_string());
         self.active_databases = Self::extract_active_databases(self.app_state.read(cx));
 
-        let items = self.build_tree_items_with_overrides(cx);
+        let items = self.build_installed_tree_items(cx);
         self.fetch_visible_inline_lists(&items, cx);
         self.prune_connection_selection(&items);
         self.visible_entry_count = Self::count_visible_entries(&items);
@@ -899,7 +903,7 @@ impl Sidebar {
 
         self.cleanup_stale_overrides(cx);
 
-        let items = self.build_tree_items_with_overrides(cx);
+        let items = self.build_installed_tree_items(cx);
         self.fetch_visible_inline_lists(&items, cx);
         self.prune_connection_selection(&items);
         self.visible_entry_count = Self::count_visible_entries(&items);

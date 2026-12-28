@@ -683,6 +683,10 @@ impl DataGridPanel {
     /// One option row: a label with a segmented choice, or the header
     /// checkbox. Every segment and the checkbox act on click, and Enter on
     /// the highlighted row steps the same choice.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_export_option_row(
         &self,
         index: usize,

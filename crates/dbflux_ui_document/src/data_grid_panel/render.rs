@@ -124,11 +124,9 @@ impl DataGridPanel {
             return None;
         }
 
-        let executed = dbflux_i18n::t!("document.data.grid.status.executed");
-        Some(match self.result.affected_rows {
-            Some(count) => format!("{executed} · {}", crate::labels::affected_rows_label(count)),
-            None => executed,
-        })
+        Some(crate::labels::statement_outcome_label(
+            self.result.affected_rows,
+        ))
     }
 
     /// The footer's row figure: the rows a statement without columns
@@ -151,12 +149,22 @@ impl DataGridPanel {
     }
 
     /// The server notices the result carries, one line each, as
-    /// "WARNING: there is no transaction in progress".
+    /// "WARNING: there is no transaction in progress". A machine that could not
+    /// write the audit row of the statement says so in the operator's language:
+    /// the result carries the gap as data, never as text.
     pub(super) fn server_notice_lines(&self) -> Vec<String> {
+        let gap = self.result.audit_gap().map(|gap| {
+            format!(
+                "WARNING: {}",
+                dbflux_i18n::t!("machines.audit_unavailable.footer", machine = gap.machine)
+            )
+        });
+
         self.result
             .server_notices()
             .into_iter()
             .map(|notice| format!("{}: {}", notice.severity, notice.message))
+            .chain(gap)
             .collect()
     }
 
@@ -174,8 +182,7 @@ impl DataGridPanel {
     /// `UPDATE` or `COMMIT` that returned no result set.
     fn is_statement_without_result_set(&self) -> bool {
         matches!(self.source, DataSource::QueryResult { .. })
-            && self.result.shape == dbflux_core::QueryResultShape::Table
-            && self.result.columns.is_empty()
+            && self.result.is_statement_without_result_set()
     }
 
     /// The footer's row count. A result the row limit cut short says it holds
@@ -238,6 +245,10 @@ pub(super) fn content_mode_for_result(
 }
 
 impl Render for DataGridPanel {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.process_pending_actions(window, cx);
         self.apply_pending_neighbor_controls(window, cx);
@@ -396,6 +407,10 @@ impl DataGridPanel {
     /// Drains pending actions in the exact order the render entry expects; order
     /// is load-bearing. Must stay on `DataGridPanel` because the drain calls
     /// methods that require `&mut self` and GPUI's single-Context borrow model.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn process_pending_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending.total_count.take() {
             self.apply_total_count(pending.source_qualified, pending.total, cx);
@@ -528,10 +543,11 @@ impl DataGridPanel {
                         });
                 }
                 PendingMutationModal::Hard(req) => {
+                    let environment = self.typed_confirmation_environment(cx);
                     self.mutation_confirm
                         .mutation_confirm_hard
                         .update(cx, |modal, cx| {
-                            modal.open(req, window, cx);
+                            modal.open_in_environment(req, environment, window, cx);
                         });
                 }
             }
@@ -539,6 +555,10 @@ impl DataGridPanel {
     }
 
     /// Derives the per-frame render state from `&self`. Pure read — no mutation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn derive_render_state(&self, cx: &mut Context<Self>) -> RenderState {
         let theme = cx.theme().clone();
 
@@ -599,8 +619,8 @@ impl DataGridPanel {
                 let buffer = state.edit_buffer();
 
                 let edit_count = buffer.dirty_row_count();
-                let insert_count = buffer.pending_insert_rows().len();
-                let delete_count = buffer.pending_delete_rows().len();
+                let insert_count = buffer.pending_inserts().len();
+                let delete_count = buffer.pending_delete_count();
                 let total_count = edit_count + insert_count + delete_count;
 
                 (
@@ -984,11 +1004,25 @@ impl DataGridPanel {
             d.child(self.render_document_view(&theme, cx))
         });
 
-        content.when(matches!(content_mode, DataGridContentMode::Table), |d| {
+        let loading_rows = self.render_remote_loading_rows(cx);
+        let content = content.when(matches!(content_mode, DataGridContentMode::Table), |d| {
             d.when_some(self.grid_table.data_table.clone(), |d, data_table| {
                 d.child(data_table)
             })
-        })
+        });
+
+        match loading_rows {
+            Some(rows) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(content)
+                .child(rows)
+                .into_any_element(),
+            None => content.into_any_element(),
+        }
     }
 }
 
@@ -1224,6 +1258,10 @@ impl DataGridPanel {
     /// Filter row: WHERE filter and LIMIT in one field (flex_1) | view toggle
     /// | Builder | Refresh.
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_filter_row(
         &self,
         filter_keyword: &str,
@@ -1324,6 +1362,15 @@ impl DataGridPanel {
             )
             .capture_action(
                 cx.listener(|this, _: &gpui_component::input::Delete, window, cx| {
+                    if window.modifiers().shift && this.delete_selected_filter_history(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            // Shift+Delete is Cut on Linux and Windows text fields; while the
+            // history is open it removes the highlighted entry instead.
+            .capture_action(
+                cx.listener(|this, _: &gpui_base::input::CutOrDelete, window, cx| {
                     if window.modifiers().shift && this.delete_selected_filter_history(cx) {
                         cx.stop_propagation();
                     }
@@ -1566,6 +1613,10 @@ impl DataGridPanel {
     /// Right side of the header of an editable table: `+` and `−` for rows,
     /// the unsaved-changes status, a divider, undo and redo, then Save
     /// (primary while there are changes) and Revert.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_edit_controls(
         &self,
         controls: EditControls,
@@ -2019,6 +2070,10 @@ impl DataGridPanel {
     /// Delegates the toolbar row to the shared `render_chart_toolbar` function
     /// and assembles the AxisBar row below it. The AxisBar row is kept here and
     /// is not part of the shared toolbar.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_chart_toolbar(
         &mut self,
         theme: &gpui_component::theme::Theme,
@@ -2642,6 +2697,10 @@ impl DataGridPanel {
     ///
     /// When the picker overlay is open, `render_chart_picker_overlay` is shown below
     /// the card.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_chart_degraded(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let chart_colors = ChartColors::for_current(cx);
 
@@ -2834,6 +2893,10 @@ impl DataGridPanel {
     ///
     /// Contains the X-axis column selector, Y-axis checkboxes, and Apply button.
     /// Extracted from the old inline degraded view so the card action button can toggle it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_chart_picker_overlay(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let primary = cx.theme().primary;
         let primary_foreground = cx.theme().primary_foreground;
@@ -3168,6 +3231,10 @@ impl DataGridPanel {
     /// and Reset-to-auto + Apply footer buttons.
     ///
     /// Preserved for reference only. Replaced by `AxisBar` as of Phase E.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_rail_configure_tab(
         &mut self,
         theme: &gpui_component::theme::Theme,
@@ -3487,6 +3554,10 @@ impl DataGridPanel {
     }
 
     /// Stats tab body: focused-series descriptive statistics and window summary.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_rail_stats_tab(
         &mut self,
         theme: &gpui_component::theme::Theme,
@@ -3738,6 +3809,10 @@ impl DataGridPanel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn render_status_bar(
         &self,
         row_count: usize,
@@ -3958,9 +4033,10 @@ impl DataGridPanel {
                     self.rows_footer(row_count)
                 },
             ))
-            .when(self.limited_rows.loading_next, |d| {
-                d.child(Text::caption(crate::labels::loading_next_rows_label()))
-            })
+            .when(
+                self.limited_rows.loading_next && self.result_machine().is_none(),
+                |d| d.child(Text::caption(crate::labels::loading_next_rows_label())),
+            )
             // A result with rows has no room for the notices in its body, so
             // the footer carries them, cut to the space it has.
             .when(!self.is_statement_without_result_set(), |d| {
@@ -4100,6 +4176,12 @@ impl DataGridPanel {
             .text_color(muted)
             .child(left_group)
             .when_some(pager, |d, pager| d.child(pager.flex_shrink_0()))
+            .when_some(self.remote_next_rows_label(cx), |d, label| {
+                d.child(self.render_remote_next_rows(label, cx))
+            })
+            .when_some(self.render_remote_result_notice(), |d, notice| {
+                d.child(notice)
+            })
             .child(right_group)
     }
 
@@ -4220,7 +4302,7 @@ impl DataGridPanel {
                             ))
                             // The backdrop closes the menu on a wheel; one over
                             // a scrolling menu scrolls it instead.
-                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
                                     .id("export-menu-rows")
@@ -4322,7 +4404,7 @@ impl DataGridPanel {
                     MouseButton::Right,
                     cx.listener(move |this, _, window, cx| close(this, window, cx)),
                 )
-                .on_scroll_wheel(cx.listener(move |this, _, window, cx| close(this, window, cx))),
+                .on_scroll(cx.listener(move |this, _, window, cx| close(this, window, cx))),
         )
         .with_priority(1)
     }

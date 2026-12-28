@@ -6,36 +6,50 @@
 
 #![recursion_limit = "1024"]
 
+pub mod access_writer;
 pub mod app_state_entity;
 pub mod async_ext;
+pub mod auth_profile_writes;
 pub mod build_stamp;
 pub mod child_environment;
+pub mod connection_context;
 pub mod dashboard_manager;
+pub mod driver_settings_writer;
+pub mod environment_gate;
 pub mod file_dialog;
 pub mod hook_phase_runner;
 pub mod interface_size;
 #[cfg(any(test, feature = "test-support"))]
 pub mod keyboard_coverage;
 pub mod keymap;
+pub mod machine_approvals;
 pub mod modals;
 pub mod notifications;
 pub mod object_tree;
 pub mod open_external;
+#[cfg(feature = "mcp")]
+pub mod pending_approvals;
 pub mod platform;
+pub mod profile_writes;
 pub mod saved_chart_manager;
+pub mod saved_document_queries;
 pub mod saved_document_query_manager;
+pub mod saved_queries;
 pub mod saved_query_manager;
 pub mod schema_snapshot_manager;
 pub mod settings_writer;
 pub mod snippet_manager;
+pub mod snippets;
 pub mod sql_preview_modal;
 pub mod sso_wizard;
 pub mod toast;
+pub mod tree_writer;
 pub mod ui_automation;
 pub mod updates;
 pub mod user_error;
 pub mod window_state;
 pub mod work_queue;
+pub mod write_turn;
 
 mod style_guardrails;
 
@@ -43,8 +57,8 @@ mod style_guardrails;
 pub use app_state_entity::McpRuntimeEventRaised;
 pub use app_state_entity::{
     AppStateChanged, AppStateEntity, AppStateGlobal, AuthProfileCreated, OpenAuditRequested,
-    SaveTargetOutcome, SaveTargetProvider, SaveTargetRequest, UserErrorReported,
-    drain_hook_load_diagnostics,
+    OpenDiagnosticsRequested, SaveTargetOutcome, SaveTargetProvider, SaveTargetRequest,
+    UserErrorReported, drain_hook_load_diagnostics,
 };
 pub use async_ext::AsyncUpdateResultExt;
 pub use dashboard_manager::{
@@ -59,10 +73,12 @@ pub use object_tree::{
     project_object_tree, project_profile_tree,
 };
 pub use saved_chart_manager::SavedChartManager;
+pub use saved_document_queries::SavedDocumentQueriesWarmed;
 pub use saved_document_query_manager::SavedDocumentQueryManager;
 pub use saved_query_manager::{
     ConnectionTableProbe, SavedQueryImportError, SavedQueryManager, TableProbe,
 };
 pub use schema_snapshot_manager::{CaptureOutcome, SchemaSnapshotManager};
 pub use snippet_manager::SnippetManager;
+pub use snippets::SnippetsWarmed;
 pub use user_error::{ErrorKind, UserFacingError, report_error, report_error_async};

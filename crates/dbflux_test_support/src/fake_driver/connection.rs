@@ -7,6 +7,7 @@ pub(super) struct FakeConnection {
     active_database: RwLock<Option<String>>,
     current_region: Option<String>,
     secret_stores: Vec<FakeSecretStore>,
+    root_sections: Option<Arc<super::FakeRootSectionSource>>,
     session_factory: FakeSessionFactory,
 }
 
@@ -27,6 +28,7 @@ impl ExecutionSessionFactory for FakeSessionFactory {
                 active_database: RwLock::new(None),
                 current_region: None,
                 secret_stores: Vec::new(),
+                root_sections: None,
                 session_factory: FakeSessionFactory {
                     kind: self.kind,
                     state: self.state.clone(),
@@ -89,6 +91,8 @@ impl FakeConnection {
             _ => None,
         };
 
+        let root_sections = rwlock_read(&state.root_sections).clone();
+
         Self {
             kind,
             state,
@@ -96,6 +100,7 @@ impl FakeConnection {
             active_database: RwLock::new(active_database_from_profile(profile)),
             current_region,
             secret_stores,
+            root_sections,
             session_factory,
         }
     }
@@ -312,9 +317,11 @@ impl Connection for FakeConnection {
             DbKind::DynamoDB | DbKind::CloudWatchLogs | DbKind::S3 | DbKind::AwsSecrets => {
                 SchemaLoadingStrategy::SingleDatabase
             }
-            DbKind::ClickHouse | DbKind::DuckDB | DbKind::InfluxDB => {
-                SchemaLoadingStrategy::LazyPerDatabase
-            }
+            DbKind::ClickHouse
+            | DbKind::Trino
+            | DbKind::Presto
+            | DbKind::DuckDB
+            | DbKind::InfluxDB => SchemaLoadingStrategy::LazyPerDatabase,
             DbKind::Turso => SchemaLoadingStrategy::SingleDatabase,
         }
     }
@@ -460,6 +467,12 @@ impl Connection for FakeConnection {
             .iter()
             .map(|store| store as &dyn SecretStoreSource)
             .collect()
+    }
+
+    fn root_section_source(&self) -> Option<&dyn dbflux_core::RootSectionSource> {
+        self.root_sections
+            .as_deref()
+            .map(|source| source as &dyn dbflux_core::RootSectionSource)
     }
 }
 

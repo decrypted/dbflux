@@ -100,7 +100,8 @@ fn write_v2_line_protocol(
     bucket: &str,
     lines: &str,
 ) -> Result<(), DbError> {
-    let client = reqwest::blocking::Client::builder()
+    let client = dbflux_egress_http::client::Client::builder()
+        .allow_plain_http()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| DbError::connection_failed(e.to_string()))?;
@@ -133,7 +134,8 @@ fn write_v2_line_protocol(
 
 /// Write line-protocol data to InfluxDB v1 via the `/write` endpoint.
 fn write_v1_line_protocol(endpoint: &str, database: &str, lines: &str) -> Result<(), DbError> {
-    let client = reqwest::blocking::Client::builder()
+    let client = dbflux_egress_http::client::Client::builder()
+        .allow_plain_http()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| DbError::connection_failed(e.to_string()))?;
@@ -166,7 +168,8 @@ fn write_v1_line_protocol(endpoint: &str, database: &str, lines: &str) -> Result
 /// the JSON body, so the status alone does not prove the database exists. A
 /// write sent before the server lists it fails with "database not found".
 fn setup_v1_database(endpoint: &str, database: &str) -> Result<(), DbError> {
-    let client = reqwest::blocking::Client::builder()
+    let client = dbflux_egress_http::client::Client::builder()
+        .allow_plain_http()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|error| DbError::connection_failed(error.to_string()))?;
@@ -189,7 +192,7 @@ fn setup_v1_database(endpoint: &str, database: &str) -> Result<(), DbError> {
 }
 
 fn v1_statement(
-    client: &reqwest::blocking::Client,
+    client: &dbflux_egress_http::client::Client,
     endpoint: &str,
     statement: &str,
 ) -> Result<serde_json::Value, DbError> {
@@ -1067,6 +1070,10 @@ fn v1_rating_refuses_the_influxql_the_server_writes_with() -> Result<(), DbError
 
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn v2_rating_refuses_the_flux_the_server_writes_with() -> Result<(), DbError> {
     containers::with_influxdb_v2(|cfg| {
         write_v2_line_protocol(
@@ -1254,7 +1261,7 @@ fn v1_nothing_rated_a_read_writes() -> Result<(), DbError> {
                             }
 
                             // A refusal is what most of these get.
-                            let _ = connection.execute(&QueryRequest::new(query.clone()));
+                            connection.execute(&QueryRequest::new(query.clone())).ok();
                             sent.push(query);
                         }
                     }
@@ -1286,6 +1293,10 @@ fn v1_nothing_rated_a_read_writes() -> Result<(), DbError> {
 /// The same for Flux, with `--` and `//` around the hidden write.
 #[test]
 #[ignore = "requires Docker daemon"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 fn v2_nothing_rated_a_read_writes() -> Result<(), DbError> {
     const OPENERS: &[&str] = &[
         "",
@@ -1357,7 +1368,7 @@ fn v2_nothing_rated_a_read_writes() -> Result<(), DbError> {
                                     }
 
                                     // A refusal is what most of these get.
-                                    let _ = connection.execute(&flux_query_with_window(&flux));
+                                    connection.execute(&flux_query_with_window(&flux)).ok();
                                     sent.push(flux);
                                 }
                             }
@@ -1402,7 +1413,7 @@ fn v2_nothing_rated_a_read_writes() -> Result<(), DbError> {
                                 continue;
                             }
 
-                            let _ = connection.execute(&flux_query_with_window(&flux));
+                            connection.execute(&flux_query_with_window(&flux)).ok();
                             sent.push(flux);
                         }
                     }

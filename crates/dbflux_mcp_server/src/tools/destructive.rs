@@ -454,11 +454,36 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "telemetry")]
-    #[tokio::test]
-    async fn telemetry_discarded_destructive_results_reject_semantic_failure() {
+    #[test]
+    fn telemetry_discarded_destructive_results_reject_semantic_failure() {
+        // A workspace build unifies features, and with telemetry enabled this
+        // fixture's future is large enough to overflow the default test stack.
+        // Its own thread makes the headroom explicit instead of depending on
+        // what else the build enabled.
+        std::thread::Builder::new()
+            .name("destructive-telemetry".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(telemetry_discarded_destructive_results_body())
+            })
+            .expect("test thread")
+            .join()
+            .expect("test thread");
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
+    async fn telemetry_discarded_destructive_results_body() {
         use crate::{
             connection_cache::CachedConnection,
-            governance::tests::{create_test_state, with_usage_owner},
+            governance::tests::{create_test_state, mcp_tool_credits, with_usage_owner},
             telemetry_usage::scope_call,
         };
         use dbflux_core::{ConnectionProfile, DbConfig, DbKind, QueryResult};
@@ -589,14 +614,14 @@ mod tests {
                 responses
             })
             .await;
-        for responses in responses.chunks_exact(2) {
+        for [first, second] in responses.as_chunks::<2>().0 {
             assert_eq!(
-                serde_json::to_value(&responses[0]).expect("serialize"),
-                serde_json::to_value(&responses[1]).expect("serialize")
+                serde_json::to_value(first).expect("serialize"),
+                serde_json::to_value(second).expect("serialize")
             );
         }
         assert_eq!(finishes, [false, true, false, true, false, true]);
-        assert_eq!(counts, [0, 0, 0, 0, 3, 0]);
+        assert_eq!(counts, mcp_tool_credits(3));
         assert_eq!(leases, 0);
     }
 

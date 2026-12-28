@@ -27,7 +27,7 @@ Open the Connection Manager to create or edit connections:
 The Connection Manager presents a driver picker. Available drivers depend on the
 features the binary was built with; the standard build includes SQLite,
 PostgreSQL, MySQL/MariaDB, Microsoft SQL Server, Amazon Redshift, ClickHouse,
-TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, and
+Trino, Presto, TursoDB, DuckDB, MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, and
 AWS Secrets. The picker groups drivers by category: Relational, Document,
 Key-value, Time series and logs, Object storage, and Secret stores. Externally registered RPC drivers also appear here
 when configured (see `docs/RPC_SERVICES_CONFIG.md`).
@@ -67,6 +67,12 @@ on, that setting alone decides which connections open at startup. The toggle is
 then shown greyed out in both places, with a note naming that setting, and has
 no effect; it keeps its value, which applies again once the setting is turned
 off.
+
+The Main tab also has an **Environment** selector (Development, Staging,
+Production, **None** or a custom environment) and a **Safety rule** row that
+defaults to **Use environment rule**. The environment's rule decides what
+DBFlux does before a statement that changes data runs, and a connection rule
+only makes it stricter. See [Environments and safety rules](ENVIRONMENTS.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/connections/driver-picker-dark.webp">
@@ -119,6 +125,10 @@ row keeps a red error icon. Hover the icon to read the error. Choose **Retry**
 from the row's context menu, or press `Enter` on the row, to connect again. The mark
 clears when a new attempt starts, when the connection succeeds, or when you edit
 the connection.
+
+To find out which step failed and why, run **Diagnose** from the row's context
+menu (**Diagnose…**) or from the error toast. See
+[Connection Diagnostics](CONNECTION_DIAGNOSTICS.md).
 
 ## Disconnecting while a query runs
 
@@ -195,78 +205,54 @@ instead of dialing the bastion directly.
 
 ### Host keys
 
-Before DBFlux logs in to an SSH server, directly or through a `ProxyCommand`,
-it checks the server's host key in two places:
+DBFlux never trusts an SSH server's host key on first use, whether it connects
+directly or through a `ProxyCommand`. Keys are checked against DBFlux's own
+store in its data directory, not your `~/.ssh/known_hosts`, so a host you have
+reached from a terminal for years still asks you to confirm its key the first
+time.
 
-1. Your OpenSSH known_hosts files: `~/.ssh/known_hosts`, `~/.ssh/known_hosts2`
-   and `/etc/ssh/ssh_known_hosts`, or for a host from your SSH config the files
-   its `UserKnownHostsFile` and `GlobalKnownHostsFile` name. The key is looked
-   up the way `ssh` looks it up: under the `HostKeyAlias` if the host sets one,
-   otherwise under the host name, as `[host]:port` for a port other than 22.
-   Hashed entries, wildcards and `@revoked` work as in OpenSSH. `@cert-authority`
-   lines are ignored, since DBFlux does not check host certificates. On Linux
-   and macOS a file owned by another user (other than root) or writable by
-   every user is skipped, and so is a global file that is group-writable;
-   Windows file permissions are not checked. On Windows the default
-   `%ProgramData%\ssh\ssh_known_hosts` is not read, only a
-   `GlobalKnownHostsFile` your SSH config names.
-2. DBFlux's own list in its data directory: `ssh_known_hosts_v2` holds the
-   keys DBFlux trusts, with their type, one per line. `ssh_known_hosts`, the
-   list older DBFlux builds use, is still read but never written, so a
-   stable and a nightly build sharing the directory both keep working.
+- **Unknown host** — the connection is refused before any credential is sent.
+  **Test SSH** and **Test connection** in the Connection Manager then show
+  **Host key unknown** with the presented SHA256 fingerprint. Compare it over a
+  channel you already trust, for example `ssh-keygen -lf
+  /etc/ssh/ssh_host_ed25519_key.pub` on the server's console, then choose
+  **Trust this host**. It records exactly that fingerprint; a key that changes
+  before you click is refused.
+- **Changed key** — the connection is refused and **Host key changed** shows the
+  recorded and the presented fingerprint. There is no trust action there. If you
+  rebuilt the server, remove its old key under
+  [Recorded host keys](#recorded-host-keys) and test the tunnel again. If you did
+  not, treat the connection as intercepted.
+- **From a failed connection** — **Review host key** on the failed connection in
+  the sidebar, also in its context menu, opens the Connection Manager where you
+  can compare and trust the key.
+- **Connections nobody is watching**, such as **Connect on startup** and the MCP
+  server, refuse an unknown or changed key too. Trust the host once in the app
+  first.
 
-Every source has to agree. What happens next:
+### Recorded host keys
 
-- **At least one of them records the key and none records a different one**:
-  DBFlux connects.
-- **Any of them records a different key of the same type for the host, or the
-  key is marked `@revoked`**: the connection fails, even if another source
-  matches, with a warning that the host key has changed, the new key's SHA256
-  fingerprint and every entry that disagrees. A stale line next to the
-  current one in known_hosts, or a DBFlux pin of the same type that differs
-  from known_hosts, therefore fails too. Keys of other types never conflict.
-  A key in `ssh_known_hosts` is stored as a bare fingerprint without a type
-  (unless it holds the whole key): such a key that differs counts as a
-  conflict only when nothing else vouches for the presented key. The warning
-  cannot accept the key. If the key was changed on purpose, check the new
-  fingerprint with the server's administrator, remove each entry the warning
-  names and connect again. The warning gives the command for each file
-  (`ssh-keygen -f <file> -R <host>`, as root for a system-wide file) when the
-  line is the only one for the host there, and otherwise the line to delete
-  by hand, since `-R` would also remove the current key and keys of other
-  types; lines with patterns or several hosts are named for editing too. For
-  DBFlux's list it names the exact line, one key per line in
-  `ssh_known_hosts_v2`; a line in `ssh_known_hosts` holds that file's only key
-  for the host.
-- **A key nobody knows yet**: **Unknown SSH host key** shows the server, the key
-  type and the SHA256 fingerprint. Compare it with the server's own, for
-  example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` run on the
-  server, before you choose **Trust and remember**: DBFlux then adds the key to
-  its own list (never to `~/.ssh/known_hosts`) and connects again. **Cancel**
-  leaves the connection closed. The dialog opens with **Cancel** focused, so
-  Enter cancels. **Trust and remember** is disabled until the dialog has been
-  shown for a second in the active window, and again for a second each time
-  you come back to the window, so keys typed for something else cannot reach
-  it; then reach it with `Tab` and press Enter or Space, or press `Alt+T`
-  (`Option+T` on macOS). `Escape` cancels at any time. The
-  dialog opens when you connect from the sidebar and for **Test SSH** and
-  **Test connection**. Sidebar connects refused while the dialog is open wait
-  and are asked about one after another. A **Test SSH** or **Test connection**
-  refused while its window already shows the dialog keeps the error in its
-  banner; run the test again after answering. Connects nobody is
-  watching, such as **Connect on startup** and the MCP server, refuse an
-  unknown key instead, with a message to connect once by hand.
+A tunnel only connects to a host whose key DBFlux has pinned. **Settings → SSH
+tunnels → Recorded host keys** lists every key this desktop trusts, sorted by
+host and then port, with the total in the header (`· 1,284`).
 
-`StrictHostKeyChecking` on a host from your SSH config is honoured: `yes`
-refuses an unknown key without asking, `accept-new` and `no` trust it without
-asking (a changed key still fails, unlike OpenSSH's `no`), and `ask` asks. A
-value DBFlux cannot read counts as `yes` for that host.
-**Settings → General → Trust new SSH host keys without asking** does what
-`accept-new` does for every tunnel whose host sets no `StrictHostKeyChecking`.
-It is off by default and not recommended. Neither `accept-new` nor the
-setting trusts a key unasked when known_hosts or DBFlux's list already holds a
-key of another type for the host: that asks (or refuses where it cannot ask). The MCP server
-reads the setting when it starts.
+- **Search** — the field above the list keeps the keys whose `host:port` or
+  SHA256 fingerprint contains what you type, ignoring case; typing
+  `bastion.example.com:22` matches that host and port as written. While a query
+  filters, the header reads `· 3 of 1,284`. **Esc** or **Clear filter** empties
+  it.
+- **Long lists** — the list has its own scroll area that grows with the
+  window and draws only the rows in view, so thousands of keys stay as fast as
+  a few.
+- **Keyboard** — **↑ ↓** move, **PgUp PgDn** jump a page, **Enter** removes the
+  key under the cursor, and **↓** in the search field enters the list.
+- **From a changed-key warning** — **Open Settings** on the Connection Manager's
+  changed-key banner opens this list already filtered to that host and port.
+  Removing its key clears the filter, so you see the full list again and can
+  test the tunnel to compare the new fingerprint.
+
+Removing a key makes the next connection to that host refuse it until you trust
+it again.
 
 ### Where SSH secrets live
 
@@ -289,6 +275,7 @@ Settings.
 | **Host** / **Port** | The proxy endpoint. |
 | **Auth** | `None`, or `Basic` with a username (the password is stored in the keyring). |
 | **No Proxy** | Comma-separated hosts/patterns to bypass. Supports `*` (all), exact hosts, and suffix matches (with or without a leading dot), case-insensitive. **CIDR ranges are not supported.** |
+| **CA certificate** | `HTTPS` only, optional. The path of a PEM file (`.pem` or `.crt`, one or more certificates) for a proxy whose certificate your organization issued. The certificates are added to the system's certificates for the connection to that proxy; verification is never turned off. A file that cannot be read or holds no certificate blocks saving, and fails the connection if it breaks later. Exported bundles carry the path, not the file. |
 | **Enabled** | When a proxy profile is disabled, the connection falls back to a **direct** connection (with a warning) instead of failing. |
 
 > **Heads-up:** a disabled proxy, or a remote host that matches **No Proxy**,
@@ -315,6 +302,28 @@ Externally registered RPC auth providers can add more entries here; see
 > AWS profiles that DBFlux reflects live from your `~/.aws/config` appear as
 > **read-only** — you can select them but not edit them here; edit the AWS files
 > directly.
+
+### PostgreSQL on Amazon RDS with IAM
+
+In a build with PostgreSQL and AWS support, select **AWS RDS IAM** under **Main → Authentication**. Enter the real RDS endpoint, database port, database name and IAM-enabled database username. Leave the password empty. On **Access**, select the AWS SSO or shared credentials auth profile to use for signing. With no profile selected for a direct connection, the AWS SDK uses its default credential chain.
+
+For a private endpoint, select **AWS SSM** on **Access** and set its remote port to the database port. The SSM access profile opens the tunnel. It also signs the token unless you select a separate database auth profile or set `awsProfile` in the URI. DBFlux dials the local forwarding port but signs the real RDS endpoint and verifies its TLS hostname. Select **verify-full** to expose the root CA field if you need to supply the RDS CA bundle. IAM always requires verified TLS. The SDK generates a fresh token for each new database connection. Starting an SSM tunnel still uses the existing Session Manager plugin and AWS CLI.
+
+The URI form also accepts the following. Omit `awsProfile` when selecting a DBFlux auth profile. The optional `awsRegion` identifies the region containing the database. Without it, DBFlux uses the region in a standard RDS hostname, then the region configured in the selected auth profile, then the AWS SDK region chain.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
+### MongoDB Atlas with AWS IAM
+
+In a build with MongoDB and AWS support, choose **Connection URI** and **Direct** access. Select an AWS SSO or shared credentials profile on **Access**, or leave it empty to use the AWS SDK default credential chain. Leave the username and password empty. The driver obtains current credentials for each authentication handshake.
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+SRV connections use verified TLS by default. For a `mongodb://` seed list, include `tls=true`. Keep the connection in URI mode to preserve the authentication mechanism and any read preference. SSH, proxy and SSM access are unsupported for MongoDB IAM.
 
 ### Creating an AWS SSO profile
 
@@ -364,10 +373,10 @@ opens a login modal:
 ### Selecting an Auth Profile per connection
 
 - **Direct, SSH Tunnel and Proxy modes** — the Auth Profile is *optional*,
-  shown below the method's own fields. Use it only to resolve
-  Secret/Parameter/Auth value sources (next section); they resolve before the
-  tunnel or proxy opens, so an SSH tunnel to a bastion can still take its
-  database password from Secret Manager.
+  shown below the method's own fields. Use it to authenticate to MongoDB Atlas,
+  sign RDS IAM tokens or resolve Secret/Parameter/Auth value sources (next
+  section); value sources resolve before the tunnel or proxy opens, so an SSH
+  tunnel to a bastion can still take its database password from Secret Manager.
 - **SSM mode** — the Auth Profile is **required**.
 - Switching the access method keeps the selected Auth Profile.
 - If any field uses a Secret/Parameter value source whose provider is an auth
@@ -565,9 +574,9 @@ variables in paths, so enter the expanded absolute path.
 ## Importing a connection bundle
 
 **Import connections** in the Connection Manager reads a connection bundle
-file. A bundle can carry hooks and value references, and both act on your
-machine when you connect, so the import preview lists them before anything is
-saved:
+file. A bundle can carry hooks, value references, statements and auth bindings
+that act on your machine when you connect, so the import preview lists them
+before anything is saved:
 
 - **Hooks** are listed per connection with their phase and the command and
   arguments they run (or the script or Lua source). For a hook whose script or
@@ -575,15 +584,46 @@ saved:
   contents: open that file and read it before you enable the hook. A hook from a
   bundle is always imported **disabled**, whatever the bundle says. Nothing runs
   until you read it and enable it in the connection's Hooks tab.
-- **Value references** are listed per connection with the field they fill, their
-  source (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` or `literal`)
-  and what they read: the variable, the file path, the dotenv key, or the
-  provider and locator. When you connect, each one is read on this machine, and
-  the reference that fills the password is sent to the host the connection uses,
-  which the preview shows when the bundle fixes it.
+- **Value references** that read outside the bundle (`env`, `file`, `dotenv`,
+  `secret`, `parameter` and `auth`) are listed per connection with the field
+  they fill and what they read: the variable, the file path, the dotenv key, or
+  the provider and locator. An allowed connection reads each one on this
+  machine when it connects, and the reference that fills the password is sent to
+  the host the connection uses, which the preview shows when the bundle fixes
+  it.
+- **Fields that run on connect**, such as DuckDB's Init SQL and DuckLake
+  catalog, are listed with their text, shortened when it is long. The driver
+  declares which fields these are.
+- **Values that reach this machine or its credentials** are listed with the way
+  they do. Each driver declares them: a DuckDB database path that is not an
+  ordinary local file (`ducklake:`, `md:`, `https://`, `s3://`, a network
+  share), a SQLite path on a network share, PostgreSQL RDS IAM (the checkbox, or
+  `dbfluxAuth=rds-iam` in a URI), MongoDB `MONGODB-AWS`, `MONGODB-OIDC` and
+  `GSSAPI` sign-in, and a custom endpoint of the DynamoDB, CloudWatch Logs, S3
+  and AWS Secrets Manager drivers. Paths of certificates, keys and local
+  database files are not listed.
+- **[Driver parameters](#driver-parameters)** are part of what is asked when
+  they are not known to be harmless, such as `enable_cleartext_plugin` or the
+  PostgreSQL `options`.
+- **Auth profiles** the bundle binds by itself are listed: a local one named in
+  a connection field, in the access settings or as a reference, and one the
+  bundle brings, shown with its provider and settings, because it can name
+  credentials already on this machine. The bundle's auth profile is imported
+  either way and does nothing until something uses it. A profile you pick
+  yourself in the import dialog needs no further permission.
 
-Import only bundles from people you trust, and read the preview before you
-continue.
+Under each list, a checkbox allows that connection to use them. It is unchecked
+by default. A connection you do not allow is still imported, without any of
+them, and the result lists what changed: the fields left empty, the fields set
+to a driver default instead (such as a port), and references DBFlux could not
+read. Fill what you need in the Connection Manager before you connect. Literal
+values in other fields are not affected, unless the driver refuses them without
+the ones left out: those are then left empty too, and listed.
+
+A connection whose driver is not installed is not imported.
+
+Allow this only for bundles from people you trust, and read the preview before
+you continue.
 
 ---
 
@@ -600,10 +640,13 @@ switches between them.
   fields are ignored; with it **off**, the fields are used.
 - A password embedded in a URI is extracted and stored separately (in the
   keyring when you save it), not kept in the URI text.
-- When you connect through an SSH/proxy/SSM tunnel, DBFlux always uses the
-  field-based config (rewritten to `127.0.0.1:<local port>`), even if you typed a
-  URI. Query options in the URI are not used then; set them as
-  [driver parameters](#driver-parameters), which apply in every mode.
+- When you connect through an SSH, proxy or SSM tunnel, DBFlux uses the
+  field-based config rewritten to the local forwarding address
+  (`127.0.0.1:<local port>`), even if you typed a URI. With RDS IAM over SSM it
+  retains the endpoint from the fields or URI for signing and TLS verification
+  and uses the local port only for the socket. Query options in the URI are not
+  used through a tunnel; set them as [driver parameters](#driver-parameters),
+  which apply in every mode.
 
 ---
 
@@ -690,5 +733,7 @@ uncompressed.
 
 - [Getting Started](GETTING_STARTED.md) — the basic connect/query/results flow.
 - [Settings & Hooks](SETTINGS.md) — managing SSH/proxy/auth profiles and hooks.
+- [Environments and safety rules](ENVIRONMENTS.md) — environments, tags and the rules that gate changes.
 - [Data & Privacy](../PRIVACY.md#your-data-on-this-machine) — where credentials and data are stored.
+- [Connection Diagnostics](CONNECTION_DIAGNOSTICS.md) — a step-by-step report of why a connection fails.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — external drivers and auth providers.

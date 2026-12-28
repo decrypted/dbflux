@@ -40,6 +40,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Repository contracts from AGENTS.md that read files only: manifests, CI,
+  # documentation and source layout. Not gated on the Rust scope, because a
+  # docs-only change is exactly what the translation and link checks guard.
+  contracts:
+    name: Repository contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # docs-translations compares the pull request with its base commit.
+          fetch-depth: 0
+
+      - name: Test the contract checkers
+        run: python3 -m unittest -v scripts/test_repo_contracts.py scripts/test_source_layout.py scripts/test_docs_translations.py scripts/test_release_gpg_signing.py
+
+      - name: Check repository contracts
+        run: python3 scripts/lint.py repo-contracts
+
+      - name: Check source layout
+        run: python3 scripts/lint.py source-layout
+
+      # On a pull request an English page must change together with its
+      # existing translations; other events only check the structure.
+      - name: Check documentation translations
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ]; then
+            python3 scripts/lint.py docs-translations --base "$BASE_SHA"
+          else
+            python3 scripts/lint.py docs-translations
+          fi
+
   changes:
     name: Detect change scope
     runs-on: ubuntu-latest
@@ -144,6 +180,20 @@ jobs:
       - name: Check local socket names
         run: python3 scripts/lint.py abstract-sockets
 
+      # Only dbflux_storage talks to the internal SQLite database; see
+      # scripts/storage_boundary_allowlist.txt for user-file exceptions.
+      - name: Check storage boundary
+        run: python3 scripts/lint.py storage-boundary
+
+      # dbflux-agent must stay a stdio forwarder: no storage, driver, governance
+      # or UI crate in its dependency tree.
+      - name: Check agent dependencies
+        run: python3 scripts/lint.py agent-deps
+
+      # dbflux-server must run without the desktop stack or embedded engines.
+      - name: Check server dependencies
+        run: python3 scripts/lint.py server-deps
+
   # Gated at the job level, unlike cross-platform-check in tests.yml: the
   # required "Clippy" context is carried by clippy-result below, not by these
   # matrix legs. Fail-open like every other gate: `always()` keeps this job
@@ -227,7 +277,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run clippy
-        run: ${{ matrix.python }} scripts/lint.py clippy --locked --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,turso,duckdb,aws,ui-automation${{ matrix.extra_features }}"
+        run: ${{ matrix.python }} scripts/lint.py clippy --locked --features "sqlite,postgres,mysql,mssql,mongodb,redis,dynamodb,cloudwatch,influxdb,clickhouse,trino,presto,turso,duckdb,aws,ui-automation${{ matrix.extra_features }}"
 
   # Aggregate gate. `Clippy` is a required status check in the repository
   # ruleset, and a matrixed job reports one context per platform instead, so

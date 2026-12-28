@@ -27,6 +27,7 @@ use crate::error_formatter::{
     format_redshift_connection_error, format_redshift_query_error, format_redshift_query_error_in,
 };
 use crate::introspection::{get_current_database, get_databases, get_schemas, get_table_details};
+use crate::transport::StreamRoute;
 use crate::types::{decode_defensive_fallback, decode_numeric_fallback, redshift_oid_to_kind};
 
 /// Default connect timeout applied to every direct/tunnel connection, and to
@@ -120,6 +121,17 @@ impl RedshiftSslMode {
         }
     }
 
+    /// The libpq spelling of the mode, for messages.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            RedshiftSslMode::Disable => "disable",
+            RedshiftSslMode::Prefer => "prefer",
+            RedshiftSslMode::Require => "require",
+            RedshiftSslMode::VerifyCa => "verify-ca",
+            RedshiftSslMode::VerifyFull => "verify-full",
+        }
+    }
+
     /// Maps to the protocol-level `postgres::Config` ssl mode. The verify modes
     /// mandate TLS at the protocol level (`Require`) and defer certificate
     /// validation to the native-tls connector built in [`connect_with_ssl_mode`].
@@ -160,7 +172,10 @@ impl RedshiftSslMode {
 /// space, a quote, a backslash, or a substring such as `sslmode=disable` is
 /// carried as an opaque value and can neither break parsing nor inject or
 /// downgrade another connection parameter.
-fn build_base_config(params: &RedshiftConnectParams, ssl_mode: RedshiftSslMode) -> Config {
+pub(crate) fn build_base_config(
+    params: &RedshiftConnectParams,
+    ssl_mode: RedshiftSslMode,
+) -> Config {
     let mut config = Config::new();
 
     // libpq semantics: `hostaddr` is where the socket connects, `host` is the
@@ -204,18 +219,27 @@ pub(crate) fn connect_with_ssl_mode(
     ssl_mode: RedshiftSslMode,
     tls_certs: &RedshiftTlsCerts,
     map_err: impl Fn(&postgres::Error) -> DbError,
-) -> Result<Client, DbError> {
+) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
     if ssl_mode == RedshiftSslMode::Disable {
-        return config.connect(NoTls).map_err(|e| map_err(&e));
+        return config
+            .connect(NoTls)
+            .map(|client| (client, None))
+            .map_err(|e| map_err(&e));
     }
 
-    let connector = build_tls_connector(ssl_mode.tls_verification(), tls_certs)?;
+    // A cancel opens a new socket, so the connector that established the
+    // session is kept: the cancel packet then uses the same trust roots and
+    // hostname verification, and never travels in clear over a TLS session.
+    let tls = MakeTlsConnector::new(build_tls_connector(ssl_mode.tls_verification(), tls_certs)?);
 
-    match config.connect(MakeTlsConnector::new(connector)) {
-        Ok(client) => Ok(client),
+    match config.connect(tls.clone()) {
+        Ok(client) => Ok((client, Some(tls))),
         Err(e) if ssl_mode == RedshiftSslMode::Prefer && is_tls_negotiation_failure(&e) => {
             log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
-            config.connect(NoTls).map_err(|e| map_err(&e))
+            config
+                .connect(NoTls)
+                .map(|client| (client, None))
+                .map_err(|e| map_err(&e))
         }
         Err(e) => Err(map_err(&e)),
     }
@@ -226,7 +250,7 @@ pub(crate) fn connect_with_ssl_mode(
 /// answer (wrong password, unknown database) or a network error is the real
 /// failure: retrying in plaintext would hide it and send the login again
 /// unencrypted.
-fn is_tls_negotiation_failure(error: &postgres::Error) -> bool {
+pub(crate) fn is_tls_negotiation_failure(error: &postgres::Error) -> bool {
     error.as_db_error().is_none()
         && std::error::Error::source(error).is_some_and(|source| source.is::<native_tls::Error>())
 }
@@ -241,7 +265,7 @@ fn is_tls_negotiation_failure(error: &postgres::Error) -> bool {
 /// *added* to the trust store, not substituted for validation. Modes that do
 /// not validate the chain skip the root CA: it would change nothing, and a
 /// stale path hidden by the form in those modes must not break the connection.
-fn build_tls_connector(
+pub(crate) fn build_tls_connector(
     verification: TlsVerification,
     tls_certs: &RedshiftTlsCerts,
 ) -> Result<TlsConnector, DbError> {
@@ -353,7 +377,9 @@ pub(crate) fn load_client_identity(
 
 /// Opens a Redshift connection using the same libpq `sslmode` semantics as
 /// PostgreSQL (see [`RedshiftSslMode`]).
-pub(crate) fn connect_redshift(params: &RedshiftConnectParams) -> Result<Client, DbError> {
+pub(crate) fn connect_redshift(
+    params: &RedshiftConnectParams,
+) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
     let ssl_mode = RedshiftSslMode::parse(params.ssl_mode)?;
     let config = build_base_config(params, ssl_mode);
 
@@ -402,6 +428,17 @@ pub(crate) fn connect_redshift(params: &RedshiftConnectParams) -> Result<Client,
 /// to protect the driver's only safety boundary would silently rot if AWS ever
 /// widened the dialect, so the write keyword is rejected locally instead.
 fn ensure_read_only(sql: &str) -> Result<(), DbError> {
+    ensure_reading_is_read_only(sql)?;
+
+    // Redshift also ends a line comment at a carriage return.
+    if sql.contains('\r') {
+        ensure_reading_is_read_only(&sql.replace('\r', "\n"))?;
+    }
+
+    Ok(())
+}
+
+fn ensure_reading_is_read_only(sql: &str) -> Result<(), DbError> {
     if has_multiple_statements(sql) {
         return Err(DbError::NotSupported(
             "Redshift driver runs a single read-only statement at a time; multiple statements are not supported".to_string(),
@@ -753,15 +790,62 @@ pub struct RedshiftConnection {
     pub(crate) client: Arc<Mutex<OffRuntimeDrop<Client>>>,
     #[allow(dead_code)]
     pub(crate) ssh_tunnel: Option<SshTunnel>,
+    /// The provided stream route the session was made over, when it was: a
+    /// cancel opens its stream through it, and it keeps the hop alive.
+    pub(crate) route: Option<StreamRoute>,
     pub(crate) cancel_token: CancelToken,
+    pub(crate) cancel_tls: Option<MakeTlsConnector>,
     pub(crate) active_query: Arc<RwLock<Option<Uuid>>>,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 struct RedshiftCancelHandle {
     active_query: Arc<RwLock<Option<Uuid>>>,
+    route: Option<StreamRoute>,
     cancel_token: CancelToken,
+    cancel_tls: Option<MakeTlsConnector>,
     cancelled: Arc<AtomicBool>,
+}
+
+impl RedshiftCancelHandle {
+    fn send_cancel(&self) -> Result<(), DbError> {
+        send_cancel(
+            &self.cancel_token,
+            self.cancel_tls.as_ref(),
+            self.route.as_ref(),
+        )
+    }
+}
+
+impl RedshiftConnection {
+    fn send_cancel(&self) -> Result<(), DbError> {
+        send_cancel(
+            &self.cancel_token,
+            self.cancel_tls.as_ref(),
+            self.route.as_ref(),
+        )
+    }
+}
+
+/// Sends a server cancel request. A session made over a provided stream
+/// cancels over one too, through the same hop; any other session reuses the
+/// connector that established it, so a TLS session is never cancelled in
+/// clear.
+fn send_cancel(
+    cancel_token: &CancelToken,
+    tls: Option<&MakeTlsConnector>,
+    route: Option<&StreamRoute>,
+) -> Result<(), DbError> {
+    let sent = match (route, tls) {
+        (Some(route), tls) => route.cancel(cancel_token, tls),
+        (None, Some(tls)) => cancel_token
+            .cancel_query(tls.clone())
+            .map_err(|e| DbError::QueryFailed(format!("Failed to cancel query: {e}").into())),
+        (None, None) => cancel_token
+            .cancel_query(NoTls)
+            .map_err(|e| DbError::QueryFailed(format!("Failed to cancel query: {e}").into())),
+    };
+    sent.inspect_err(|error| log::error!("[CANCEL] Failed to cancel Redshift query: {error}"))
 }
 
 /// Reports whether `execute` is currently running a cancellable query.
@@ -787,10 +871,7 @@ impl QueryCancelHandle for RedshiftCancelHandle {
             return Ok(());
         }
 
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel Redshift query: {e}");
-            DbError::QueryFailed(format!("Failed to cancel query: {e}").into())
-        })?;
+        self.send_cancel()?;
 
         Ok(())
     }
@@ -951,7 +1032,9 @@ impl Connection for RedshiftConnection {
         };
 
         self.execute(
-            &QueryRequest::new(format!("EXPLAIN {query}")).with_database(request.database.clone()),
+            &QueryRequest::new(format!("EXPLAIN {query}"))
+                .with_database(request.database.clone())
+                .with_read_only(request.read_only),
         )
     }
 
@@ -969,10 +1052,7 @@ impl Connection for RedshiftConnection {
 
         drop(active);
 
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel Redshift query: {e}");
-            DbError::QueryFailed(format!("Failed to cancel query: {e}").into())
-        })
+        self.send_cancel()
     }
 
     fn cancel_active(&self) -> Result<(), DbError> {
@@ -983,10 +1063,7 @@ impl Connection for RedshiftConnection {
             return Ok(());
         }
 
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel Redshift query: {e}");
-            DbError::QueryFailed(format!("Failed to cancel query: {e}").into())
-        })
+        self.send_cancel()
     }
 
     fn active_query(&self) -> ActiveQuery {
@@ -997,17 +1074,16 @@ impl Connection for RedshiftConnection {
         cancel_while_running(&self.active_query, query, || {
             self.cancelled.store(true, Ordering::SeqCst);
 
-            self.cancel_token.cancel_query(NoTls).map_err(|e| {
-                log::error!("[CANCEL] Failed to cancel Redshift query: {e}");
-                DbError::QueryFailed(format!("Failed to cancel query: {e}").into())
-            })
+            self.send_cancel()
         })
     }
 
     fn cancel_handle(&self) -> Arc<dyn QueryCancelHandle> {
         Arc::new(RedshiftCancelHandle {
             active_query: self.active_query.clone(),
+            route: self.route.clone(),
             cancel_token: self.cancel_token.clone(),
+            cancel_tls: self.cancel_tls.clone(),
             cancelled: self.cancelled.clone(),
         })
     }
@@ -1254,15 +1330,27 @@ fn redshift_value_to_value(row: &postgres::Row, idx: usize) -> Value {
 }
 
 #[cfg(test)]
-mod prefer_fallback_tests;
-
-#[cfg(test)]
 mod tests {
+    mod prefer_fallback;
+
     use super::{
         RedshiftConnectParams, RedshiftSslMode, RedshiftTlsCerts, TlsVerification,
         build_base_config, build_tls_connector, ensure_read_only, load_client_identity,
         load_root_certificates,
     };
+
+    #[test]
+    fn read_only_check_also_ends_comments_at_a_carriage_return() {
+        for sql in [
+            "-- c\rSELECT * INTO copied FROM t",
+            "SELECT 1 -- c\r INTO copied",
+            "EXPLAIN -- c\r DELETE FROM t",
+        ] {
+            assert!(ensure_read_only(sql).is_err(), "{sql:?}");
+        }
+
+        assert!(ensure_read_only("-- note\r\nSELECT 1\r\n").is_ok());
+    }
     use dbflux_core::DbError;
     use postgres::config::SslMode;
     use std::sync::RwLock;

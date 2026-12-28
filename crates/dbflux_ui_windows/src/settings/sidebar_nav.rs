@@ -14,6 +14,10 @@ impl SettingsCoordinator {
     /// Navigation tree of the settings window, keeping only the entries whose
     /// label, or whose group's label, contains `query` (case-insensitive), and
     /// the groups that still hold an entry. An empty query keeps every entry.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn build_sidebar_tree(query: &str) -> TreeNav {
         let query = query.trim().to_lowercase();
 
@@ -89,6 +93,11 @@ impl SettingsCoordinator {
                 "connection",
                 dbflux_i18n::t!("settings.nav.connection"),
                 vec![
+                    (
+                        "environments",
+                        dbflux_i18n::t!("settings.nav.environments"),
+                        AppIcon::Tag,
+                    ),
                     (
                         "hooks",
                         dbflux_i18n::t!("settings.nav.hooks"),
@@ -180,6 +189,7 @@ impl SettingsCoordinator {
             "ssh-tunnels" => Some(SettingsSectionId::SshTunnels),
             "auth-profiles" => Some(SettingsSectionId::AuthProfiles),
             "services" => Some(SettingsSectionId::Services),
+            "environments" => Some(SettingsSectionId::Environments),
             "hooks" => Some(SettingsSectionId::Hooks),
             "drivers" => Some(SettingsSectionId::Drivers),
             "about" => Some(SettingsSectionId::About),
@@ -206,6 +216,7 @@ impl SettingsCoordinator {
             SettingsSectionId::SshTunnels => "ssh-tunnels",
             SettingsSectionId::AuthProfiles => "auth-profiles",
             SettingsSectionId::Services => "services",
+            SettingsSectionId::Environments => "environments",
             SettingsSectionId::Hooks => "hooks",
             SettingsSectionId::Drivers => "drivers",
             SettingsSectionId::About => "about",
@@ -285,6 +296,7 @@ mod tests {
             SettingsSectionId::SshTunnels,
             SettingsSectionId::AuthProfiles,
             SettingsSectionId::Services,
+            SettingsSectionId::Environments,
             SettingsSectionId::Hooks,
             SettingsSectionId::Drivers,
             SettingsSectionId::About,
@@ -326,6 +338,27 @@ mod tests {
         let ids: Vec<&str> = tree.rows().iter().map(|row| row.id.as_ref()).collect();
 
         assert_eq!(ids, vec!["connection", "hooks"]);
+    }
+
+    #[test]
+    fn environments_opens_the_connections_group_and_maps_to_its_tree_id() {
+        let tree = SettingsCoordinator::build_sidebar_tree("");
+        let ids: Vec<&str> = tree.rows().iter().map(|row| row.id.as_ref()).collect();
+        let connection = ids
+            .iter()
+            .position(|id| *id == "connection")
+            .expect("connection group");
+
+        assert_eq!(ids[connection + 1], "environments");
+        assert_eq!(ids[connection + 2], "hooks");
+        assert_eq!(
+            SettingsCoordinator::tree_id_for_section(SettingsSectionId::Environments),
+            "environments"
+        );
+        assert_eq!(
+            SettingsCoordinator::section_for_tree_id("environments"),
+            Some(SettingsSectionId::Environments)
+        );
     }
 
     #[test]
@@ -414,6 +447,7 @@ mod tests {
         "settings.nav.proxies",
         "settings.nav.auth_profiles",
         "settings.nav.connection",
+        "settings.nav.environments",
         "settings.nav.hooks",
         "settings.nav.drivers",
         "settings.nav.services",

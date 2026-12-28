@@ -12,6 +12,7 @@ window is organized into sections down the left side.
 | [Appearance](#appearance) | Theme, accent color, density, language, fonts and scrollbars. |
 | [Updates & privacy](#updates--privacy) | Update checks, the changelog, and the optional telemetry levels. |
 | [Audit](#audit) | What the audit log captures and how long it's kept. |
+| [Environments](#environments) | Environment names, tones and the safety rule of each. |
 | [Keybindings](#keybindings) | Browse and change the keymap. |
 | [Snippets](#snippets) | Templates inserted into the query editor by prefix or from the picker. |
 | [Updates](#updates) | Update checks at startup and the changelog after an update. |
@@ -140,16 +141,6 @@ apply to SQL `DELETE`/`DROP`/`TRUNCATE`, MongoDB `deleteMany`/`drop`, Redis
 | **Require WHERE for DELETE/UPDATE** | On by default; treat a `DELETE`/`UPDATE` with no `WHERE` as dangerous. |
 | **Always require preview (ignore suppressions)** | Off by default; force the confirm/preview modal even for queries you previously chose to stop confirming. |
 
-**Trust new SSH host keys without asking** (off by default, not recommended)
-lets an SSH tunnel connect to a server whose host key neither your known_hosts
-files nor DBFlux knows, and remember the key, instead of asking you to compare
-its fingerprint first. It also covers connects that cannot ask, such as
-**Connect on startup** and the MCP server, which otherwise refuse such a key. A
-changed key is always refused, and a host whose SSH config sets
-`StrictHostKeyChecking` follows that instead. It does not apply when
-known_hosts or DBFlux's list already holds a key of another type for the host, and the MCP
-server reads it only when it starts. See [Host keys](CONNECTIONS.md#host-keys).
-
 **Editor row limit** (default 10,000) caps how many rows a query run from the
 query editor returns. It is a separate execution-safety setting, not one of the
 three dangerous-query controls above. It accepts any whole number from 1 upward
@@ -212,6 +203,7 @@ Theme, accent color, density, language, fonts and scrollbars. Save works as desc
 | **Data grid font** | Same as editor, or any installed font | Same as editor |
 | **Data grid font size** | 8 to 32 px, decimals allowed | 12.5 |
 | **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+| **Reduce motion** | On, Off | Off |
 
 **Accent color** drives the primary buttons, checked boxes, the progress bar,
 the text cursor, the selection, the focus ring and selected rows (in the sidebar
@@ -377,6 +369,16 @@ key or context predicate with the text field, or show one context with the
 context filter. A context that inherits from another (the Editor inherits from
 Global) also lists the inherited bindings it does not shadow. The full default
 keymap is documented in [Keyboard Reference](KEYBOARD.md).
+
+**Key hints.** The Key hints group at the top of the page configures the
+which-key popup that lists the keys that can come next while a key sequence
+is pending. **Show key hints** turns it on and off, **Style** picks the
+centered island, the full-width bar above the status bar, or the
+single-column corner list, **Delay** sets how long it waits before showing
+(in milliseconds), **Order** keeps the keymap order or sorts the entries
+alphabetically, and **Show for** limits it to the leader key or shows it for
+every pending sequence, such as `d d` and `y y` in the results grid. Every
+change applies and is saved at once.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/settings/keybindings-dark.webp">
@@ -551,6 +553,28 @@ the cursor.
 
 ---
 
+## Environments
+
+**Settings → Environments** names where connections run and decides what DBFlux
+does before a change reaches them. The page lists the **Built-in** environments
+(Development, Staging, Production) and your **Custom** ones, each with a **Tag**,
+**Name**, **Tone** and **Safety rule**.
+
+| Control | What it does |
+|---------|--------------|
+| **Safety rule** | **No rule** (the default for every environment, Production included), **Warn only**, **Require typed confirmation**, **Require approval**, **Block destructive operations** or **Read-only**. It applies to every connection in the environment. |
+| **Tone** | **Neutral**, **Info**, **Success**, **Warning** or **Danger**: the color of the tag. Tones come from the app palette. |
+| **Add environment** | Creates a custom environment from a **Name**, a **Tone** and a **Safety rule**. A name that already exists is refused. |
+| **Delete environment** | Removes a custom environment. It is refused while connections use it: move them to another environment first. Built-in environments cannot be renamed or deleted. |
+
+A connection can add a stricter rule of its own in the Connection Manager. What
+each rule does, and where it applies, is in
+[Environments and safety rules](ENVIRONMENTS.md). The dangerous-query settings
+under [Execution safety](#execution-safety-dangerous-query-confirmation) are
+separate and stay in force.
+
+---
+
 ## Auth Profiles, Proxies, SSH Tunnels
 
 These three sections manage the reusable profiles you then select per connection
@@ -708,5 +732,6 @@ stdout/stderr in the Tasks panel; output is capped at 4 MiB per hook.
 - [Getting Started](GETTING_STARTED.md) — the core workflow.
 - [Keyboard Reference](KEYBOARD.md) — the full default keymap.
 - [Connecting → Advanced Setup](CONNECTIONS.md) — SSH, proxy, auth, value sources.
+- [Environments and safety rules](ENVIRONMENTS.md) — what each safety rule does.
 - [Data & Privacy](../PRIVACY.md#your-data-on-this-machine) — where settings and secrets are stored.
 - [Lua Scripting](LUA.md) — the embedded Lua runtime for hooks.

@@ -64,7 +64,7 @@ pub struct PaletteObjectIndexRepo {
 }
 
 impl PaletteObjectIndexRepo {
-    pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
+    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self { conn }
     }
 
@@ -158,6 +158,14 @@ impl PaletteObjectIndexRepo {
         }
 
         transaction.commit().map_err(sqlite_err)
+    }
+
+    /// Runs `hold` while the repository's connection is held, as a long
+    /// background write holds it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn while_held<R>(&self, hold: impl FnOnce() -> R) -> Result<R, StorageError> {
+        let _held = self.conn.lock().map_err(lock_err)?;
+        Ok(hold())
     }
 
     /// Forgets the rows of every profile not in `profile_ids`, such as one

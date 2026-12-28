@@ -2,12 +2,11 @@
 #![recursion_limit = "256"]
 
 mod app_control;
-mod cli;
 #[cfg(unix)]
 mod shell_path;
 
-use dbflux_app::mcp_command::run_mcp_command;
 use dbflux_audit::AuditService;
+use dbflux_cli::{Cli, Dispatch, Parser};
 use dbflux_core::ShutdownPhase;
 use dbflux_core::observability::actions::{SYSTEM_SHUTDOWN, SYSTEM_STARTUP, SYSTEM_STARTUP_FAILED};
 use dbflux_core::observability::tracing_bridge::{
@@ -16,10 +15,8 @@ use dbflux_core::observability::tracing_bridge::{
 use dbflux_core::observability::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_driver_ipc::shutdown_managed_hosts;
 use dbflux_ipc::{
-    APP_CONTROL_VERSION, app_control_socket, framing, init_process_auth_tokens,
-    protocol::{AppControlRequest, AppControlResponse, IpcMessage, IpcResponse},
-    read_app_control_token, shutdown_managed_auth_provider_hosts,
-    shutdown_managed_secret_provider_hosts,
+    app_control_socket, init_process_auth_tokens, send_focus_request,
+    shutdown_managed_auth_provider_hosts, shutdown_managed_secret_provider_hosts,
 };
 use dbflux_ui::AppStateEntity;
 use dbflux_ui::assets::Assets;
@@ -35,17 +32,14 @@ use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async}
 use dbflux_ui_base::window_state::{self, WindowGeometry};
 use gpui::*;
 use gpui_component::Root;
-use interprocess::local_socket::{Listener as IpcListener, ListenerNonblockingMode, prelude::*};
+use interprocess::local_socket::{Listener as IpcListener, ListenerNonblockingMode};
 use log::info;
-use std::io::{self, Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-/// How long a launch waits for a running instance to answer a focus request.
-const APP_CONTROL_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Global holder for the audit service, used by the panic hook.
 static AUDIT_SERVICE_FOR_PANIC: Mutex<Option<AuditService>> = Mutex::new(None);
@@ -137,7 +131,7 @@ fn install_shutdown_signal_handlers() {
         if result != 0 {
             log::warn!(
                 "Failed to install {name} handler, graceful shutdown on {name} unavailable: {}",
-                io::Error::last_os_error()
+                std::io::Error::last_os_error()
             );
         }
     }
@@ -186,12 +180,17 @@ fn install_panic_hook() {
             match audit_service.record_panic_report_best_effort(&report) {
                 Some(_) => {}
                 None => {
+                    #[expect(clippy::let_underscore_must_use, reason = "legacy discard; handle the Result with ?, log_err or report_error")]
                     let _ = std::io::stderr().write_all(
                         b"[dbflux_audit] panic hook: record_panic_report_best_effort returned None\n",
                     );
                 }
             }
         } else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy discard; handle the Result with ?, log_err or report_error"
+            )]
             let _ = std::io::stderr()
                 .write_all(b"[dbflux_audit] panic hook: audit service not available\n");
         }
@@ -321,54 +320,32 @@ fn main() {
     install_panic_hook();
     install_default_crypto_provider();
 
-    let args: Vec<String> = std::env::args().collect();
-
-    if args.get(1).map(|s| s.as_str()) == Some("mcp") {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "the guard above requires `args[1]` to exist, so \
-                      `args.len() >= 2` and the `[2..]` slice is in range"
-        )]
-        let exit_code = run_mcp_command(&args[2..]);
-        std::process::exit(exit_code);
+    match Cli::parse().run() {
+        Dispatch::Exit(code) => std::process::exit(code),
+        Dispatch::RunGui => run_gui(),
     }
-
-    if args.get(1).map(|s| s.as_str()) == Some("--gui") {
-        run_gui(false);
-        return;
-    }
-
-    if args.len() == 1 {
-        if focus_running_instance() {
-            return;
-        }
-
-        run_gui(true);
-        return;
-    }
-
-    std::process::exit(cli::run(&args));
 }
 
-/// Asks an already running GUI to come to the front. Uses the token file of
-/// that instance, so it must run before this process writes its own token.
-fn focus_running_instance() -> bool {
-    let Ok(socket) = app_control_socket() else {
-        return false;
-    };
-
-    // A peer that is not this user is refused before the token is sent.
-    let Ok(mut stream) = socket.connect() else {
-        return false;
-    };
-
-    // A peer that accepts but never answers must not hang the launch. Windows
-    // named pipes have no timeouts and report an error.
-    if let Err(error) = stream.set_recv_timeout(Some(APP_CONTROL_REPLY_TIMEOUT)) {
-        log::debug!("app-control reply timeout not applied: {error}");
+/// Hands off to an instance that is already running: focuses it and exits, or
+/// exits when it is running but does not answer. Runs before this process
+/// publishes its own app-control token, because the probe authenticates with
+/// the running instance's token and replacing it would lock clients out of
+/// that instance.
+fn exit_if_instance_running() {
+    match send_focus_request() {
+        Ok(()) => std::process::exit(0),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            eprintln!("A running DBFlux instance did not respond ({error}); not replacing it.");
+            std::process::exit(1);
+        }
+        // The name is taken by something that is not provably this user's
+        // DBFlux, so binding it would fail too, after the token was replaced.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("DBFlux cannot start: {error}");
+            std::process::exit(1);
+        }
+        Err(_) => {}
     }
-
-    send_focus_request(&mut stream, 1).is_ok()
 }
 
 fn bind_ipc_socket() -> Result<IpcListener, ()> {
@@ -381,32 +358,6 @@ fn bind_ipc_socket() -> Result<IpcListener, ()> {
     })
 }
 
-fn send_focus_request<S: Read + Write>(stream: &mut S, request_id: u64) -> io::Result<()> {
-    let auth_token = read_app_control_token()?;
-    let request = AppControlRequest::new(request_id, Some(auth_token), IpcMessage::Focus);
-    framing::send_msg(&mut *stream, &request)?;
-
-    let response: AppControlResponse = framing::recv_msg(&mut *stream)?;
-
-    if !response
-        .protocol_version
-        .is_compatible_with(APP_CONTROL_VERSION)
-    {
-        return Err(io::Error::other(
-            "incompatible app-control protocol version",
-        ));
-    }
-
-    if response.request_id != request_id {
-        return Err(io::Error::other("mismatched app-control response id"));
-    }
-
-    match response.body {
-        IpcResponse::Error { message } => Err(io::Error::other(message)),
-        _ => Ok(()),
-    }
-}
-
 /// Runs the GPUI application: tracing, IPC listener, main window, shutdown
 /// wiring. Process-global state lives in the module-level `Mutex<Option<_>>`
 /// holders.
@@ -416,7 +367,11 @@ fn send_focus_request<S: Read + Write>(stream: &mut S, request_id: u64) -> io::R
               process-global locks; bridge initialization runs under its \
               guard, so panic-freedom is an assumption, not a mutex guarantee"
 )]
-fn run_gui(running_instance_checked: bool) {
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
+fn run_gui() {
     // Runs first: it sets PATH, which is only sound before any other thread
     // exists, and the tracing bridge below may start one.
     #[cfg(unix)]
@@ -447,12 +402,7 @@ fn run_gui(running_instance_checked: bool) {
     #[cfg(unix)]
     shell_path_import.log();
 
-    // Before the token is rewritten: the running instance only accepts the
-    // token it wrote itself. A plain launch already asked, so a window that
-    // accepts but never answers costs one reply timeout, not two.
-    if !running_instance_checked && focus_running_instance() {
-        std::process::exit(0);
-    }
+    exit_if_instance_running();
 
     let (listener, auth_token) =
         match app_control::claim_app_control(|| bind_ipc_socket().ok(), init_process_auth_tokens) {
@@ -527,6 +477,8 @@ fn run_gui(running_instance_checked: bool) {
         let font_settings =
             dbflux_ui_base::app_state_entity::resolve_font_settings(&general_settings, cx);
         dbflux_ui::theme::init_with_settings(theme_setting, style_setting, font_settings, cx);
+        cx.set_reduce_motion(general_settings.reduce_motion);
+        dbflux_ui_base::app_state_entity::publish_key_hint_settings(&app_state, cx);
 
         let channel = dbflux_core::ReleaseChannel::current();
 
@@ -571,7 +523,8 @@ fn run_gui(running_instance_checked: bool) {
         // AeroSpace, Spaces and Stage Manager.
         platform::apply_main_window_options(&mut main_window_options, 800.0, 600.0);
 
-        let window_result = cx.open_window(main_window_options, |window, cx| {
+        let app_state_for_open = app_state.clone();
+        let window_task = cx.open_window(main_window_options, move |window, cx| {
             let workspace = cx.new(|cx| Workspace::new(app_state.clone(), window, cx));
             workspace.update(cx, |workspace, cx| workspace.start_update_flow(cx));
 
@@ -673,92 +626,107 @@ fn run_gui(running_instance_checked: bool) {
             cx.new(|cx| Root::new(workspace, window, cx))
         });
 
-        let window_handle = match window_result {
-            Ok(handle) => handle,
-            Err(error) => {
-                log::error!("Failed to open main window: {error:#}");
-                eprintln!(
-                    "DBFlux: failed to open the main window: {error:#}\n\
-                     If this mentions GPU adapters, check that a Vulkan driver works on this \
-                     system, for example with `vulkaninfo --summary`."
-                );
-                shutdown_all_managed_hosts();
-                cx.quit();
-                return;
-            }
-        };
-
-        *MAIN_WINDOW_FOR_SHUTDOWN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(window_handle);
-
-        let app_state_for_close = app_state.clone();
-        window_handle
-            .update(cx, |_root, window, cx| {
-                window.on_window_should_close(cx, move |window, cx| {
-                    // The window is in hand here and out of `App` until this
-                    // callback returns, so this is the one place the geometry
-                    // can be read on the way out.
-                    record_main_window_geometry(window);
-
-                    let already_shutting_down = app_state_for_close.read(cx).is_shutting_down();
-                    if already_shutting_down {
-                        let phase = app_state_for_close.read(cx).shutdown_phase();
-                        if matches!(phase, ShutdownPhase::Complete | ShutdownPhase::Failed) {
-                            return true;
-                        }
-                        return false;
-                    }
-
-                    // A running query, then unsaved changes the quit cannot
-                    // save on its own, ask first; the shutdown then starts
-                    // from the answer that quits instead of from here.
-                    let workspace = WORKSPACE_FOR_SHUTDOWN
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .as_ref()
-                        .and_then(|weak| weak.upgrade());
-
-                    if let Some(workspace) = workspace
-                        && !workspace.update(cx, |workspace, cx| workspace.request_quit(window, cx))
-                    {
-                        return false;
-                    }
-
-                    initiate_graceful_shutdown(&app_state_for_close, cx);
-
-                    false
-                });
-            })
-            .unwrap_or_else(|error| {
-                log::warn!("Failed to install window close handler: {:?}", error);
-            });
-
-        install_shutdown_signal_handlers();
-
-        #[cfg(unix)]
-        {
-            let app_state_for_signal = app_state.clone();
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor().timer(SIGNAL_POLL_INTERVAL).await;
-
-                    if !SHUTDOWN_SIGNAL_RECEIVED.load(Ordering::SeqCst) {
-                        continue;
-                    }
-
-                    info!("Received shutdown signal from terminal");
-
-                    cx.update(|cx| {
-                        initiate_graceful_shutdown(&app_state_for_signal, cx);
-                    });
-
-                    break;
-                }
-            })
-            .detach();
-        }
+        cx.spawn(async move |cx| {
+            let window_result = window_task.await;
+            cx.update(|cx| finish_main_window_open(window_result, &app_state_for_open, cx));
+        })
+        .detach();
     });
+}
+
+/// Completes startup once the main window exists: publishes its handle for
+/// shutdown, installs the close handler and starts the signal poller. A window
+/// that failed to open ends the process.
+fn finish_main_window_open(
+    window_result: gpui::Result<WindowHandle<Root>>,
+    app_state: &Entity<AppStateEntity>,
+    cx: &mut App,
+) {
+    let window_handle = match window_result {
+        Ok(handle) => handle,
+        Err(error) => {
+            log::error!("Failed to open main window: {error:#}");
+            eprintln!(
+                "DBFlux: failed to open the main window: {error:#}\n\
+                 If this mentions GPU adapters, check that a Vulkan driver works on this \
+                 system, for example with `vulkaninfo --summary`."
+            );
+            shutdown_all_managed_hosts();
+            cx.quit();
+            return;
+        }
+    };
+
+    *MAIN_WINDOW_FOR_SHUTDOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(window_handle);
+
+    let app_state_for_close = app_state.clone();
+    window_handle
+        .update(cx, |_root, window, cx| {
+            window.on_window_should_close(cx, move |window, cx| {
+                // The window is in hand here and out of `App` until this
+                // callback returns, so this is the one place the geometry
+                // can be read on the way out.
+                record_main_window_geometry(window);
+
+                let already_shutting_down = app_state_for_close.read(cx).is_shutting_down();
+                if already_shutting_down {
+                    let phase = app_state_for_close.read(cx).shutdown_phase();
+                    if matches!(phase, ShutdownPhase::Complete | ShutdownPhase::Failed) {
+                        return true;
+                    }
+                    return false;
+                }
+
+                // A running query, then unsaved changes the quit cannot
+                // save on its own, ask first; the shutdown then starts
+                // from the answer that quits instead of from here.
+                let workspace = WORKSPACE_FOR_SHUTDOWN
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .and_then(|weak| weak.upgrade());
+
+                if let Some(workspace) = workspace
+                    && !workspace.update(cx, |workspace, cx| workspace.request_quit(window, cx))
+                {
+                    return false;
+                }
+
+                initiate_graceful_shutdown(&app_state_for_close, cx);
+
+                false
+            });
+        })
+        .unwrap_or_else(|error| {
+            log::warn!("Failed to install window close handler: {:?}", error);
+        });
+
+    install_shutdown_signal_handlers();
+
+    #[cfg(unix)]
+    {
+        let app_state_for_signal = app_state.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(SIGNAL_POLL_INTERVAL).await;
+
+                if !SHUTDOWN_SIGNAL_RECEIVED.load(Ordering::SeqCst) {
+                    continue;
+                }
+
+                info!("Received shutdown signal from terminal");
+
+                cx.update(|cx| {
+                    initiate_graceful_shutdown(&app_state_for_signal, cx);
+                });
+
+                break;
+            }
+        })
+        .detach();
+    }
 }
 
 /// Records the geometry of the main window, to be written when it shuts down.
@@ -892,6 +860,10 @@ async fn flush_document_edits(cx: &mut AsyncApp) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
 async fn run_shutdown_sequence(app_state: Entity<AppStateEntity>, cx: &mut AsyncApp) {
     let start = Instant::now();
 

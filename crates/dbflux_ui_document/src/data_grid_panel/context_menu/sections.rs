@@ -520,9 +520,7 @@ impl DataGridPanel {
                 // The overlay covers the grid, so a wheel here would scroll
                 // nothing; closing instead keeps the menu from hanging over a
                 // grid that has scrolled away from under it.
-                .on_scroll_wheel(
-                    cx.listener(|this, _, window, cx| this.dismiss_context_menu(window, cx)),
-                )
+                .on_scroll(cx.listener(|this, _, window, cx| this.dismiss_context_menu(window, cx)))
                 .child(
                     anchored()
                         .position(placement.origin)
@@ -536,7 +534,7 @@ impl DataGridPanel {
                                 // A menu taller than the window scrolls; the
                                 // wheel over it must not reach the overlay,
                                 // which closes the menu.
-                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(level_rows(
                                     0,
                                     placement.max_height,

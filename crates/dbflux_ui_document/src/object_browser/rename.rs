@@ -158,6 +158,10 @@ impl ObjectBrowserDocument {
         !state.submitting && rename_name_error(&current_leaf, &self.rename_new_name(cx)).is_none()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(super) fn submit_rename_object(&mut self, cx: &mut Context<Self>) {
         if !self.can_rename_object(cx) {
             return;
@@ -176,6 +180,18 @@ impl ObjectBrowserDocument {
         state.submitting = true;
         state.error = None;
         cx.notify();
+
+        // The rename copies the object and then deletes the source, so the
+        // rules judge it by the delete: destructive.
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
+            self.apply_rename_outcome(
+                source_key,
+                new_key,
+                Err(dbflux_i18n::t!("environment_safety.not_run_title")),
+                cx,
+            );
+            return;
+        }
 
         let Some(connection) = self.get_connection(cx) else {
             let message = dbflux_i18n::t!("document.object_browser.error.connection_unavailable");

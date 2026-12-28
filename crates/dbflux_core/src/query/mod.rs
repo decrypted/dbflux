@@ -23,6 +23,9 @@ pub(crate) mod tx_vocab;
 pub(crate) mod types;
 pub(crate) mod visual_query;
 
+#[cfg(test)]
+mod tests;
+
 pub use column_kind::{infer_column_kind, project_aggregate_kinds};
 pub use document_query::{
     DocumentAccumulator, DocumentAccumulatorKind, DocumentCombinator, DocumentCondition,
@@ -95,8 +98,9 @@ pub use tsql_safety::{
 };
 pub use tx_vocab::TransactionVocab;
 pub use types::{
-    ActiveQuery, ColumnKind, ColumnMeta, QueryHandle, QueryRequest, QueryResult, QueryResultShape,
-    ResolvedWindow, Row, SERVER_NOTICES_METADATA_KEY, ServerNotice,
+    AUDIT_GAP_METADATA_KEY, ActiveQuery, AuditGap, ColumnKind, ColumnMeta, QueryHandle,
+    QueryRequest, QueryResult, QueryResultShape, ResolvedWindow, Row, SERVER_NOTICES_METADATA_KEY,
+    ServerNotice,
 };
 pub use visual_query::AggregateSpec as VisualAggregateSpec;
 pub use visual_query::SortDirection as VisualSortDirection;

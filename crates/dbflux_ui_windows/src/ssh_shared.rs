@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use dbflux_core::{SshAuthMethod, SshTunnelConfig};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -8,14 +6,7 @@ pub enum SshAuthSelection {
     Password,
 }
 
-pub fn expand_path(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
-    {
-        return home.join(rest);
-    }
-    PathBuf::from(path)
-}
+pub use dbflux_core::expand_home_path as expand_path;
 
 pub fn build_ssh_config(
     host: &str,
@@ -86,18 +77,6 @@ pub fn get_ssh_secret(
         None
     } else {
         Some(secret)
-    }
-}
-
-/// What the host key prompt shows for a key a connect was refused for.
-pub fn host_key_confirm_request(
-    key: &dbflux_ssh::UnknownHostKey,
-) -> dbflux_components::modals::HostKeyConfirmRequest {
-    dbflux_components::modals::HostKeyConfirmRequest {
-        host: key.host.clone(),
-        key_type: key.key_type.clone(),
-        fingerprint: key.fingerprint.clone(),
-        other_key_types: key.other_key_types.clone(),
     }
 }
 

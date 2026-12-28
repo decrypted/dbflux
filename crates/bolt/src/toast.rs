@@ -23,6 +23,7 @@ use gpui_component::IconName;
 use crate::controls::Button;
 use crate::fonts;
 use crate::icon::IconSource;
+use crate::motion::Entrance;
 use crate::primitives::{Chamfer, Icon};
 use crate::semantic::BannerColors;
 use crate::strings;
@@ -806,6 +807,10 @@ impl Render for ToastHost {
 }
 
 impl ToastHost {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn render_toast(&self, toast: &StoredToast, cx: &Context<Self>) -> gpui::AnyElement {
         let toast_id = toast.id;
         let has_progress = toast.progress.is_some();
@@ -889,6 +894,7 @@ impl ToastHost {
         // empty toast area do not leak through to the surface underneath.
         let mut card = gpui::div()
             .id(("toast", toast_id))
+            .debug_selector(move || format!("toast-{toast_id}"))
             .occlude()
             .relative()
             .flex()
@@ -1028,7 +1034,8 @@ impl ToastHost {
             card = card.child(action_row);
         }
 
-        card.into_any_element()
+        // Keyed by the toast id, so a re-render of the stack never replays it.
+        card.appear(("toast-enter", toast_id)).into_any_element()
     }
 
     /// The compact entry that stands in for the toasts the stack is hiding.

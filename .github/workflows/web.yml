@@ -51,7 +51,7 @@ jobs:
       # near-identical ~170 MB entry that pushes the repository past its 10 GB
       # cache limit and evicts the Rust build caches. A frozen install from the
       # registry takes seconds.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: 24
 

@@ -247,6 +247,11 @@ silenced, so **Don't ask again** on one never hides another. A further `DELETE`,
 WHERE id = 1 DELETE FROM u`. On InfluxDB the check finds `DROP`, `ALTER` and a `DELETE` without a
 `WHERE` behind comments and in any statement of a batch.
 
+A connection's environment can add its own rule on top of this: refuse every
+change, refuse destructive statements, ask you to type the connection name, or
+queue the statement for approval. Those rules apply even when dangerous-query
+confirmation is off. See [Environments and safety rules](ENVIRONMENTS.md).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/editor/dangerous-query-dark.webp">
   <img src="images/editor/dangerous-query-light.webp" alt="The dangerous-query confirmation for a DELETE without a WHERE clause">

@@ -131,7 +131,9 @@ impl TransactionVocab {
             | DbKind::Redshift
             | DbKind::S3
             | DbKind::AwsSecrets
-            | DbKind::ClickHouse => None,
+            | DbKind::ClickHouse
+            | DbKind::Trino
+            | DbKind::Presto => None,
         }
     }
 

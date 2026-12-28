@@ -35,10 +35,14 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 
 mod connection;
 mod metadata;
+mod root_sections;
 mod secret_store;
 
 use connection::FakeConnection;
 use metadata::*;
+use root_sections::FakeRootSectionSource;
+
+pub use root_sections::fake_section_item;
 use secret_store::{FakeSecretStore, fake_secret_stores};
 
 pub use secret_store::{
@@ -170,6 +174,7 @@ struct FakeDriverState {
     /// What an analyzed request answers, when it differs from `plan_outcome`.
     analyzed_plan_outcome: RwLock<Option<FakePlanOutcome>>,
     query_plan_requests: Mutex<Vec<dbflux_core::QueryPlanRequest>>,
+    root_sections: RwLock<Option<Arc<FakeRootSectionSource>>>,
 }
 
 #[derive(Clone)]
@@ -493,6 +498,54 @@ impl FakeDriver {
         mutex_lock(&self.state.secret_store_calls).clone()
     }
 
+    /// Declares root sections and advertises `ROOT_SECTIONS`, so a test can
+    /// drive the sidebar path and the governed MCP tools end to end.
+    ///
+    /// `pages` maps a section id to its pages in display order; the token of
+    /// page `n` is `page-{n}` so a listing can be walked.
+    pub fn with_root_sections(
+        self,
+        sections: Vec<dbflux_core::RootSectionDef>,
+        pages: HashMap<String, Vec<dbflux_core::RootSectionPage>>,
+    ) -> Self {
+        self.declare_root_sections(FakeRootSectionSource::new(sections, pages))
+    }
+
+    /// [`Self::with_root_sections`] where every listing fails with `message`,
+    /// the way an unreachable cloud host does.
+    pub fn with_root_sections_listing_error(
+        self,
+        sections: Vec<dbflux_core::RootSectionDef>,
+        pages: HashMap<String, Vec<dbflux_core::RootSectionPage>>,
+        message: impl Into<String>,
+    ) -> Self {
+        self.declare_root_sections(
+            FakeRootSectionSource::new(sections, pages).with_listing_error(message),
+        )
+    }
+
+    /// Advertises `ROOT_SECTIONS` and stores the source connections read.
+    fn declare_root_sections(mut self, source: FakeRootSectionSource) -> Self {
+        let mut metadata = (*self.metadata).clone();
+        metadata
+            .capabilities
+            .insert(DriverCapabilities::ROOT_SECTIONS);
+        self.metadata = Arc::new(metadata);
+
+        *rwlock_write(&self.state.root_sections) = Some(Arc::new(source));
+
+        self
+    }
+
+    /// Every item action the connection actually ran, as
+    /// `(section_id, item_id, action_id)`.
+    pub fn executed_root_section_actions(&self) -> Vec<(String, String, String)> {
+        match rwlock_read(&self.state.root_sections).as_ref() {
+            Some(source) => source.executed(),
+            None => Vec::new(),
+        }
+    }
+
     pub fn as_driver_arc(self) -> Arc<dyn DbDriver> {
         Arc::new(self)
     }
@@ -522,6 +575,10 @@ impl DbDriver for FakeDriver {
         form_for_kind(self.kind)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
         let config = match self.kind {
             DbKind::Postgres => DbConfig::Postgres {
@@ -669,6 +726,24 @@ impl DbDriver for FakeDriver {
                     .get("request_timeout_seconds")
                     .and_then(|value| value.parse().ok()),
             },
+            DbKind::Trino => DbConfig::Trino {
+                url: get_string(values, "url", "http://localhost:8080"),
+                user: get_string(values, "user", "dbflux"),
+                catalog: get_optional_string(values, "catalog"),
+                schema: get_optional_string(values, "schema"),
+                request_timeout_seconds: values
+                    .get("request_timeout_seconds")
+                    .and_then(|value| value.parse().ok()),
+            },
+            DbKind::Presto => DbConfig::Presto {
+                url: get_string(values, "url", "http://localhost:8080"),
+                user: get_string(values, "user", "dbflux"),
+                catalog: get_optional_string(values, "catalog"),
+                schema: get_optional_string(values, "schema"),
+                request_timeout_seconds: values
+                    .get("request_timeout_seconds")
+                    .and_then(|value| value.parse().ok()),
+            },
             DbKind::Turso => DbConfig::Turso {
                 url: get_string(values, "url", ""),
             },
@@ -683,6 +758,10 @@ impl DbDriver for FakeDriver {
         Ok(config)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn extract_values(&self, config: &DbConfig) -> FormValues {
         let mut values = FormValues::new();
 
@@ -847,6 +926,31 @@ impl DbDriver for FakeDriver {
                         .unwrap_or_default(),
                 );
             }
+            DbConfig::Trino {
+                url,
+                user,
+                catalog,
+                schema,
+                request_timeout_seconds,
+            }
+            | DbConfig::Presto {
+                url,
+                user,
+                catalog,
+                schema,
+                request_timeout_seconds,
+            } => {
+                values.insert("url".to_string(), url.clone());
+                values.insert("user".to_string(), user.clone());
+                values.insert("catalog".to_string(), catalog.clone().unwrap_or_default());
+                values.insert("schema".to_string(), schema.clone().unwrap_or_default());
+                values.insert(
+                    "request_timeout_seconds".to_string(),
+                    request_timeout_seconds
+                        .map(|timeout| timeout.to_string())
+                        .unwrap_or_default(),
+                );
+            }
             DbConfig::Turso { url } => {
                 values.insert("url".to_string(), url.clone());
             }
@@ -931,6 +1035,7 @@ fn active_database_from_profile(profile: &ConnectionProfile) -> Option<String> {
         DbConfig::Redshift { database, .. } => Some(database.clone()),
         DbConfig::S3 { .. } | DbConfig::AwsSecrets { .. } => None,
         DbConfig::ClickHouse { database, .. } => Some(database.clone()),
+        DbConfig::Trino { catalog, .. } | DbConfig::Presto { catalog, .. } => catalog.clone(),
         DbConfig::Turso { .. } => None,
         DbConfig::External { values, .. } => values.get("database").cloned(),
     }
@@ -956,6 +1061,8 @@ fn metadata_for_kind(kind: DbKind) -> &'static DriverMetadata {
         DbKind::S3 => &FAKE_S3_METADATA,
         DbKind::AwsSecrets => &FAKE_AWS_SECRETS_METADATA,
         DbKind::ClickHouse => &FAKE_CLICKHOUSE_METADATA,
+        DbKind::Trino => &FAKE_TRINO_METADATA,
+        DbKind::Presto => &FAKE_PRESTO_METADATA,
         DbKind::Turso => &FAKE_TURSO_METADATA,
         // DuckDB is an embedded SQL engine; the SQLite fake covers it.
         DbKind::DuckDB => &FAKE_SQLITE_METADATA,
@@ -978,6 +1085,7 @@ fn form_for_kind(kind: DbKind) -> &'static DriverFormDef {
         // static-credential fields as S3.
         DbKind::S3 | DbKind::AwsSecrets => &S3_FORM,
         DbKind::ClickHouse => &CLICKHOUSE_FORM,
+        DbKind::Trino | DbKind::Presto => &TRINO_FORM,
         DbKind::Turso => &TURSO_FORM,
     }
 }

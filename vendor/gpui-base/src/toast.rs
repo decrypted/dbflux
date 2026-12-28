@@ -339,10 +339,11 @@ impl Styled for ToastStack {
 
 impl ParentElement for ToastStack {
     fn extend(&mut self, children: impl IntoIterator<Item = AnyElement>) {
+        let first = self.children.len();
         self.children
             .extend(children.into_iter().enumerate().map(|(index, child)| {
                 (
-                    ElementId::NamedInteger("toast-stack-child".into(), index as u64),
+                    ElementId::NamedInteger("toast-stack-child".into(), (first + index) as u64),
                     child,
                 )
             }));
@@ -413,6 +414,9 @@ fn stack_geometry(
 
 impl RenderOnce for ToastStack {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Measurements and hover are read by the view that draws the stack, so
+        // only that view re-renders when they change.
+        let view = window.current_view();
         let focused = self
             .focus_handle
             .as_ref()
@@ -523,7 +527,7 @@ impl RenderOnce for ToastStack {
                     cx,
                 );
                 div()
-                    .id(item_id.clone())
+                    .id(item_id)
                     .absolute()
                     .top_0()
                     .left_0()
@@ -535,11 +539,13 @@ impl RenderOnce for ToastStack {
                     .when(!expanded && rank >= collapsed_visible, |this| {
                         this.invisible()
                     })
-                    .on_prepaint(move |bounds, _, cx| {
+                    .on_prepaint(move |bounds, window, cx| {
                         let mut heights = measured.borrow_mut();
                         if heights.get(&measured_id).copied() != Some(bounds.size.height) {
                             heights.insert(measured_id.clone(), bounds.size.height);
-                            cx.refresh_windows();
+                            // A notify during the draw is dropped, so it waits
+                            // until the draw ends.
+                            window.defer(cx, move |_, cx| cx.notify(view));
                         }
                     })
                     .child(child)
@@ -556,7 +562,7 @@ impl RenderOnce for ToastStack {
                     |_, _, _| {},
                     move |mut bounds, _, window, cx| {
                         if measured_width.replace(bounds.size.width) != bounds.size.width {
-                            cx.refresh_windows();
+                            window.defer(cx, move |_, cx| cx.notify(view));
                         }
                         if !expanded {
                             if anchored_bottom {
@@ -564,11 +570,10 @@ impl RenderOnce for ToastStack {
                             }
                             bounds.size.height = collapsed_height;
                         }
-                        let hovered_state = hovered_state.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
                             let hovered = bounds.contains(&event.position);
                             if hovered_state.replace(hovered) != hovered {
-                                cx.refresh_windows();
+                                cx.notify(view);
                             }
                         });
                     },
@@ -1007,6 +1012,26 @@ mod tests {
         assert_eq!(
             cx.debug_bounds("bottom-first-toast").unwrap().origin.y,
             initial_y - px(14.)
+        );
+    }
+
+    #[test]
+    fn separately_extended_stack_children_keep_distinct_ids() {
+        let stack = ToastStack::new("stack", ToastStackState::default())
+            .children([div().h(px(10.)), div().h(px(20.))])
+            .child(div().h(px(30.)))
+            .children([div().h(px(40.))]);
+        let ids = stack
+            .children
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 4);
+        let distinct = ids.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            distinct.len(),
+            ids.len(),
+            "children added by separate extend calls must not share one id: {ids:?}"
         );
     }
 }

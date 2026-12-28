@@ -765,6 +765,10 @@ impl Sidebar {
         self.track_operation_task(task_id, operation_task);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn refresh_current_database_connection(
         &mut self,
         item_id: &str,
@@ -920,6 +924,10 @@ impl Sidebar {
         self.rebuild_tree_with_overrides(cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn handle_connection_per_database_click(
         &mut self,
         profile_id: Uuid,
@@ -1048,6 +1056,30 @@ impl Sidebar {
         .detach();
     }
 
+    /// Reloads one database's tables and views in the tree, as the Refresh
+    /// action of its row does. Returns `false` when the connection's driver
+    /// has no per-database refresh (the caller reloads the connection schema).
+    pub fn refresh_database_schema(
+        &mut self,
+        profile_id: Uuid,
+        database: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .resolve_database_refresh_mode(profile_id, database, cx)
+            .is_none()
+        {
+            return false;
+        }
+        let item_id = SchemaNodeId::Database {
+            profile_id,
+            name: database.to_string(),
+        }
+        .to_string();
+        self.refresh_schema_database(&item_id, cx);
+        true
+    }
+
     pub(crate) fn refresh_schema_database(&mut self, item_id: &str, cx: &mut Context<Self>) {
         let Some(SchemaNodeId::Database {
             profile_id,
@@ -1105,6 +1137,10 @@ impl Sidebar {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     pub(crate) fn refresh_schema_object(&mut self, item_id: &str, cx: &mut Context<Self>) {
         if matches!(parse_node_id(item_id), Some(SchemaNodeId::Table { .. })) {
             self.refresh_table_details_via_coordinator(item_id, cx);

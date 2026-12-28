@@ -148,6 +148,7 @@ impl AppAccessManager {
         Ok(AccessHandle::tunnel(local_port, Box::new(tunnel)))
     }
 
+    #[allow(clippy::result_large_err)]
     async fn open_managed(
         &self,
         provider: &str,
@@ -323,6 +324,7 @@ mod tests {
             no_proxy: Some("localhost,127.0.0.1,.internal".to_string()),
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
         let resolved = ResolvedProxy {
             profile,
@@ -362,6 +364,7 @@ mod tests {
             no_proxy: None,
             enabled: false,
             save_secret: false,
+            ca_certificate_path: None,
         };
         let resolved = ResolvedProxy {
             profile,
@@ -401,6 +404,7 @@ mod tests {
             no_proxy: None,
             enabled: true,
             save_secret: false,
+            ca_certificate_path: None,
         };
         let resolved = ResolvedProxy {
             profile,

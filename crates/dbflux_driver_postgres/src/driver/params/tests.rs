@@ -5,7 +5,7 @@ use postgres::config::TargetSessionAttrs;
 use uuid::Uuid;
 
 use super::super::{
-    PostgresConnectParams, direct_conn_string, extract_postgres_config, parse_pg_sslmode,
+    PostgresConnectParams, extract_postgres_config, final_keyword_conn_string, parse_pg_sslmode,
     uri_conn_string,
 };
 use super::*;
@@ -54,10 +54,10 @@ fn fields_config(profile: &ConnectionProfile) -> postgres::Config {
         ssl_mode: &config.ssl_mode,
         tls_files: &tls_files,
         driver_params: &driver_params,
-        tls_server_name: None,
+        tunnel_local_port: None,
     };
 
-    direct_conn_string(
+    final_keyword_conn_string(
         &connect,
         parse_pg_sslmode(&config.ssl_mode).expect("known sslmode"),
     )

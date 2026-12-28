@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aws_config::{AppName, BehaviorVersion, Region};
+#[cfg(test)]
+use aws_config::{BehaviorVersion, Region};
 use aws_sdk_cloudwatch::config::Builder as CloudWatchMetricsConfigBuilder;
 use aws_sdk_cloudwatch::error::ProvideErrorMetadata as CloudWatchProvideErrorMetadata;
 use aws_sdk_cloudwatch::primitives::DateTime as MetricsDateTime;
@@ -10,6 +11,7 @@ use aws_sdk_cloudwatch::types::{Dimension, Metric, MetricDataQuery, MetricStat};
 use aws_sdk_cloudwatchlogs::Client;
 use aws_sdk_cloudwatchlogs::config::{Builder as CloudWatchConfigBuilder, Credentials};
 use aws_sdk_cloudwatchlogs::error::ProvideErrorMetadata as CloudWatchLogsProvideErrorMetadata;
+use dbflux_aws::egress::AwsEgress;
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
     CollectionBrowseRequest, CollectionChildInfo, CollectionChildrenPage,
@@ -18,8 +20,8 @@ use dbflux_core::{
     DbConfig, DbDriver, DbError, DbKind, DeploymentClass, DocumentSchema, DriverCapabilities,
     DriverFormDef, DriverMetadata, EventActorType, EventCategory, EventPage, EventQuery,
     EventRecord, EventSeverity, EventSourceId, EventStreamTarget, ExecutionSourceContext,
-    FormFieldKind, FormSection, FormTab, FormValues, FormattedError, Icon, MetricCatalog,
-    MetricQuerySeries, QueryLanguage, QueryRequest, QueryResult, SchemaFeatures,
+    FormFieldKind, FormSection, FormTab, FormValues, FormattedError, Icon, LocalAccess,
+    MetricCatalog, MetricQuerySeries, QueryLanguage, QueryRequest, QueryResult, SchemaFeatures,
     SchemaLoadingStrategy, SchemaSnapshot, SourceContextSpec, SourceQueryMode, TableInfo,
     TransferFamily, Value, field, field_required,
 };
@@ -43,7 +45,8 @@ pub static CLOUDWATCH_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| Driv
         .union(DriverCapabilities::DASHBOARD_IMPORT)
         .union(DriverCapabilities::DASHBOARD_SYNC)
         .union(DriverCapabilities::CHART_AUTHORING)
-        .union(DriverCapabilities::REQUEST_ROW_LIMIT),
+        .union(DriverCapabilities::REQUEST_ROW_LIMIT)
+        .union(DriverCapabilities::PROVIDED_STREAM),
     default_port: None,
     uri_scheme: "cloudwatch".into(),
     icon: Icon::Logs,
@@ -145,6 +148,17 @@ impl Default for CloudWatchDriver {
 }
 
 impl DbDriver for CloudWatchDriver {
+    fn daemon_egress_refusal(
+        &self,
+        profile: &ConnectionProfile,
+        mode: dbflux_core::DaemonEgressMode,
+    ) -> Option<String> {
+        dbflux_core::daemon_egress::gated_refusal(self, profile, mode, |hardened| {
+            let config = profile_config(&hardened.config)?;
+            AwsEgress::strict().check_endpoint(config.endpoint.as_deref())
+        })
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::CloudWatchLogs
     }
@@ -171,6 +185,15 @@ impl DbDriver for CloudWatchDriver {
 
     fn requires_password(&self) -> bool {
         false
+    }
+
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        values
+            .get("endpoint")
+            .filter(|endpoint| !endpoint.trim().is_empty())
+            .map(|_| ("endpoint", LocalAccess::CustomEndpoint))
+            .into_iter()
+            .collect()
     }
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
@@ -223,35 +246,51 @@ impl DbDriver for CloudWatchDriver {
         _password: Option<&SecretString>,
         _ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let config = profile_config(&profile.config)?;
-        let (client, metrics_client) = build_clients(&config)?;
+        connect(profile, &AwsEgress::from_profile(profile)?)
+    }
 
-        probe_connection(&client, &config)?;
-
-        let metric_catalog_impl = CloudWatchMetricCatalog::new(Box::new(
-            RealCloudWatchClient::new(metrics_client.clone()),
-        ));
-
-        let dashboard_source_impl = CloudWatchDashboardSource::new(Box::new(
-            RealCloudWatchDashboardApi::new(metrics_client.clone()),
-        ));
-
-        Ok(Box::new(CloudWatchConnection {
-            client,
-            metrics_client,
-            config,
-            metric_catalog_impl,
-            dashboard_importer_impl: CloudWatchDashboardImporter,
-            dashboard_source_impl,
-        }))
+    fn connect_with_transport(
+        &self,
+        profile: &ConnectionProfile,
+        _password: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
+        transport: Arc<dyn dbflux_core::StreamDialer>,
+    ) -> Result<Box<dyn Connection>, DbError> {
+        connect(profile, &AwsEgress::through(transport))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
         let config = profile_config(&profile.config)?;
-        let (client, _) = build_clients(&config)?;
+        let (client, _) = build_clients(&config, &AwsEgress::from_profile(profile)?)?;
 
         probe_connection(&client, &config)
     }
+}
+
+fn connect(
+    profile: &ConnectionProfile,
+    egress: &AwsEgress,
+) -> Result<Box<dyn Connection>, DbError> {
+    let config = profile_config(&profile.config)?;
+    let (client, metrics_client) = build_clients(&config, egress)?;
+
+    probe_connection(&client, &config)?;
+
+    let metric_catalog_impl =
+        CloudWatchMetricCatalog::new(Box::new(RealCloudWatchClient::new(metrics_client.clone())));
+
+    let dashboard_source_impl = CloudWatchDashboardSource::new(Box::new(
+        RealCloudWatchDashboardApi::new(metrics_client.clone()),
+    ));
+
+    Ok(Box::new(CloudWatchConnection {
+        client,
+        metrics_client,
+        config,
+        metric_catalog_impl,
+        dashboard_importer_impl: CloudWatchDashboardImporter,
+        dashboard_source_impl,
+    }))
 }
 
 impl Connection for CloudWatchConnection {
@@ -279,6 +318,10 @@ impl Connection for CloudWatchConnection {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         if req.statement_timeout.is_some() {
             return Err(DbError::NotSupported(
@@ -503,6 +546,10 @@ impl Connection for CloudWatchConnection {
         }])
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn browse_collection(&self, request: &CollectionBrowseRequest) -> Result<QueryResult, DbError> {
         let started = Instant::now();
         let filter = CloudWatchCollectionFilter::from_json(request.filter.as_ref())?;
@@ -879,6 +926,10 @@ impl CloudWatchConnection {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn fetch_recent_stream_events(
         &self,
         log_group_name: &str,
@@ -1198,20 +1249,12 @@ fn profile_config(config: &DbConfig) -> Result<CloudWatchProfileConfig, DbError>
 /// a redundant async config-load.
 fn build_clients(
     config: &CloudWatchProfileConfig,
+    egress: &AwsEgress,
 ) -> Result<(Client, aws_sdk_cloudwatch::Client), DbError> {
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(config.region.clone()));
+    egress.check_endpoint(config.endpoint.as_deref())?;
 
-    match AppName::new(dbflux_core::client_identity_token()) {
-        Ok(app_name) => loader = loader.app_name(app_name),
-        Err(error) => log::warn!("failed to set AWS SDK app name: {error}"),
-    }
-
-    if let Some(profile) = &config.profile {
-        loader = loader.profile_name(profile);
-    }
-
-    let sdk_config = runtime().block_on(loader.load());
+    let sdk_config =
+        runtime().block_on(egress.load_sdk_config(&config.region, config.profile.as_deref()))?;
 
     if config.endpoint.is_none() {
         let logs_client = Client::new(&sdk_config);
@@ -1696,6 +1739,8 @@ where
             svc.message().unwrap_or("CloudWatch Logs service error"),
             config,
         )
+    } else if let Some(failure) = dbflux_aws::egress::egress_failure(error) {
+        failure
     } else {
         let formatted = classify_cw(None, &transport_error_chain(error), config);
         with_transport_debug(formatted, format!("{error:?}"))
@@ -1718,6 +1763,8 @@ where
             svc.message().unwrap_or("CloudWatch service error"),
             config,
         )
+    } else if let Some(failure) = dbflux_aws::egress::egress_failure(error) {
+        failure
     } else {
         let formatted = classify_cw(None, &transport_error_chain(error), config);
         with_transport_debug(formatted, format!("{error:?}"))
@@ -1959,8 +2006,8 @@ mod tests {
         }
     }
     use super::{
-        BehaviorVersion, Client, CloudWatchConfigBuilder, CloudWatchMetricsConfigBuilder,
-        Credentials, Region,
+        AwsEgress, BehaviorVersion, Client, CloudWatchConfigBuilder,
+        CloudWatchMetricsConfigBuilder, Credentials, Region,
     };
     use super::{
         CLOUDWATCH_FORM, CLOUDWATCH_METADATA, CloudWatchCollectionFilter, CloudWatchConnection,
@@ -2031,6 +2078,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
     fn cloudwatch_query_safety() {
         use dbflux_core::{DbError, ExecutionContext, ExecutionSourceContext, QueryRequest};
 
@@ -2941,8 +2992,8 @@ mod tests {
             profile: None,
             endpoint: None,
         };
-        let (client, metrics_client) =
-            build_clients(&config).expect("client construction is local and requires no network");
+        let (client, metrics_client) = build_clients(&config, &AwsEgress::desktop())
+            .expect("client construction is local and requires no network");
 
         let connection = CloudWatchConnection {
             client,
@@ -2958,5 +3009,137 @@ mod tests {
         };
 
         assert!(Connection::query_generator(&connection).is_none());
+    }
+
+    mod strict_egress {
+        use std::sync::Arc;
+
+        use dbflux_aws::egress::{AwsEgress, STRICT_EGRESS_TLS_SETTING};
+        use dbflux_core::{
+            ConnectionProfile, DbConfig, DbDriver, DbError, DriverCapabilities, FormValues,
+            ProvidedStream, StreamDialer, TransportKind, TransportRoute,
+        };
+
+        use super::super::{CLOUDWATCH_METADATA, CloudWatchDriver, build_clients, profile_config};
+
+        struct NeverDialer;
+
+        impl StreamDialer for NeverDialer {
+            fn dial(&self, _host: &str, _port: u16) -> Result<ProvidedStream, DbError> {
+                panic!("a profile that is refused must not use the hop");
+            }
+
+            fn route(&self) -> TransportRoute {
+                TransportRoute {
+                    kind: TransportKind::Proxy,
+                    via: "test".to_string(),
+                }
+            }
+        }
+
+        fn profile(endpoint: Option<&str>, setting: Option<&str>) -> ConnectionProfile {
+            let mut profile = ConnectionProfile::new(
+                "aws",
+                DbConfig::CloudWatchLogs {
+                    region: "us-east-1".to_string(),
+                    profile: None,
+                    endpoint: endpoint.map(str::to_string),
+                },
+            );
+            if let Some(value) = setting {
+                profile.connection_settings = Some(FormValues::from([(
+                    STRICT_EGRESS_TLS_SETTING.to_string(),
+                    value.to_string(),
+                )]));
+            }
+            profile
+        }
+
+        fn message(error: DbError) -> String {
+            assert!(matches!(error, DbError::InvalidProfile(_)), "{error:?}");
+            error.to_string()
+        }
+
+        #[test]
+        fn the_driver_advertises_the_provided_stream_transport_and_the_shared_gate() {
+            assert!(
+                CLOUDWATCH_METADATA
+                    .capabilities
+                    .contains(DriverCapabilities::PROVIDED_STREAM)
+            );
+            assert_eq!(crate::STRICT_EGRESS_TLS_SETTING, "egress_tls");
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_a_plain_http_endpoint_on_every_connect_path() {
+            let strict = profile(Some("http://localhost:4566"), Some("true"));
+            let driver = CloudWatchDriver::new();
+
+            let direct = driver.connect_with_secrets(&strict, None, None).err();
+            assert!(message(direct.expect("refused")).contains("https"));
+            let tested = driver.test_connection(&strict).err();
+            assert!(message(tested.expect("refused")).contains("https"));
+            let routed = driver
+                .connect_with_transport(&strict, None, None, Arc::new(NeverDialer))
+                .err();
+            assert!(message(routed.expect("refused")).contains("https"));
+        }
+
+        #[test]
+        fn a_hop_makes_the_profile_strict_without_the_setting() {
+            let routed =
+                driver_connect_with_transport_on(&profile(Some("http://example.com"), None));
+            assert!(message(routed).contains("https"));
+        }
+
+        fn driver_connect_with_transport_on(profile: &ConnectionProfile) -> DbError {
+            CloudWatchDriver::new()
+                .connect_with_transport(profile, None, None, Arc::new(NeverDialer))
+                .err()
+                .expect("refused")
+        }
+
+        #[test]
+        fn a_strict_profile_refuses_an_address_or_localhost_endpoint() {
+            for endpoint in [
+                "https://127.0.0.1:8000",
+                "https://10.0.0.5",
+                "https://169.254.169.254",
+                "https://[::1]:8000",
+                "https://localhost:4566",
+            ] {
+                let strict = profile(Some(endpoint), Some("true"));
+                let error = CloudWatchDriver::new()
+                    .connect_with_secrets(&strict, None, None)
+                    .err()
+                    .expect("refused");
+                assert!(message(error).contains("DNS name"), "{endpoint}");
+            }
+        }
+
+        #[test]
+        fn a_malformed_gate_value_refuses_the_connection() {
+            let error = CloudWatchDriver::new()
+                .connect_with_secrets(&profile(None, Some("yes")), None, None)
+                .err()
+                .expect("refused");
+            let text = message(error);
+            assert!(text.contains(STRICT_EGRESS_TLS_SETTING), "{text}");
+        }
+
+        #[test]
+        fn without_the_gate_the_desktop_keeps_its_endpoints() {
+            for setting in [None, Some("false")] {
+                let desktop = profile(Some("http://localhost:4566"), setting);
+                let egress = AwsEgress::from_profile(&desktop).expect("policy");
+                assert!(!egress.is_strict());
+                egress
+                    .check_endpoint(Some("http://localhost:4566"))
+                    .expect("the desktop accepts a local endpoint");
+                let config = profile_config(&desktop.config).expect("config");
+                build_clients(&config, &egress)
+                    .expect("a desktop client builds against a local endpoint");
+            }
+        }
     }
 }

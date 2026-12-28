@@ -5,11 +5,12 @@
 //! parameters, hooks, RPC services, MCP governance, saved queries or saved
 //! audit filters. Keyring secrets live outside this database entirely.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::ui_state::keys;
 use crate::bootstrap::OwnedConnection;
-use crate::error::StorageError;
+use crate::error::{RepositoryError, StorageError};
+use crate::repositories::audit_chain;
 
 /// One kind of stored state that Settings → Reset clears as a unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,7 +131,7 @@ pub struct StateResetRepository {
 }
 
 impl StateResetRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 
@@ -182,7 +183,21 @@ impl StateResetRepository {
     /// Clears every category in `categories` in one transaction: either all
     /// of them are cleared or none is.
     pub fn reset_all(&self, categories: &[ResetCategory]) -> Result<u64, StorageError> {
-        let tx = self.conn().unchecked_transaction().map_err(sqlite_err)?;
+        let clears_audit = categories.contains(&ResetCategory::AuditLog);
+        if clears_audit {
+            // Rows from before the hash chain must be chained before they go, or
+            // the pending backfill would chain nothing after the anchor.
+            audit_chain::finish_backfill(self.conn(), None).map_err(audit_err)?;
+        }
+
+        // The audit clear reads the chain's head before it writes, so it takes
+        // the write lock up front.
+        let behavior = if clears_audit {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let tx = Transaction::new_unchecked(self.conn(), behavior).map_err(sqlite_err)?;
 
         let mut removed = 0;
         for category in categories {
@@ -294,8 +309,19 @@ fn clear(tx: &Transaction<'_>, category: ResetCategory) -> Result<u64, StorageEr
             // table without the cascade on some databases.
             execute("DELETE FROM aud_audit_event_attributes")?;
             execute("DELETE FROM aud_audit_event_entities")?;
-            execute("DELETE FROM aud_audit_events")
+            let events = count_rows(tx, "SELECT COUNT(*) FROM aud_audit_events")?;
+            // Moves the hash chain's anchor and records the clear; a plain delete
+            // would read as tampering when the log is verified.
+            audit_chain::clear_chain(tx).map_err(audit_err)?;
+            Ok(events)
         }
+    }
+}
+
+fn audit_err(error: RepositoryError) -> StorageError {
+    match error {
+        RepositoryError::Sqlite { source } => sqlite_err(source),
+        other => StorageError::Data(other.to_string()),
     }
 }
 
@@ -479,12 +505,14 @@ mod tests {
 
             let removed = repo.reset(category).expect("reset");
             assert_eq!(removed, stats.count, "{category:?} removes what it counted");
-            assert_eq!(repo.stats(category).expect("stats").count, 0);
+            // A cleared audit log starts with the record of the clear.
+            let left = u64::from(category == ResetCategory::AuditLog);
+            assert_eq!(repo.stats(category).expect("stats").count, left);
 
             let after = snapshot(&runtime);
             for ((sql, was), (_, now)) in before.iter().zip(after.iter()) {
                 if owned_tables(category).contains(sql) {
-                    assert_eq!(*now, 0, "{category:?} empties `{sql}`");
+                    assert_eq!(*now, left as i64, "{category:?} empties `{sql}`");
                 } else {
                     assert_eq!(was, now, "{category:?} leaves `{sql}` alone");
                 }
@@ -545,6 +573,55 @@ mod tests {
             assert!(remaining.iter().any(|k| k == key), "{key} survives");
         }
         assert_eq!(remaining.len(), UNOWNED_UI_KEYS.len());
+    }
+
+    #[test]
+    fn a_cleared_audit_log_still_verifies_and_takes_new_events() {
+        let runtime = StorageRuntime::in_memory().expect("runtime");
+        let audit = runtime.audit().expect("audit repository");
+        let append = || {
+            audit
+                .append_extended(crate::repositories::audit::AppendAuditEventExtended {
+                    actor_id: "user",
+                    tool_id: "query",
+                    decision: "allow",
+                    created_at_epoch_ms: 1_760_000_000_000,
+                    reason: None,
+                    profile_id: None,
+                    classification: None,
+                    duration_ms: None,
+                    level: None,
+                    category: None,
+                    action: None,
+                    outcome: None,
+                    actor_type: None,
+                    source_id: None,
+                    summary: None,
+                    connection_id: None,
+                    database_name: None,
+                    driver_id: None,
+                    object_type: None,
+                    object_id: None,
+                    details_json: None,
+                    error_code: None,
+                    error_message: None,
+                    session_id: None,
+                    correlation_id: None,
+                })
+                .expect("append")
+        };
+        append();
+        append();
+
+        let removed = runtime
+            .state_reset()
+            .reset(ResetCategory::AuditLog)
+            .expect("reset");
+        assert_eq!(removed, 2);
+        append();
+
+        let verified = audit.verify_chain(None).expect("the chain is intact");
+        assert_eq!(verified.verified_rows, 2, "the clear and the new event");
     }
 
     #[test]
